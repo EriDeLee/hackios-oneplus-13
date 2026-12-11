@@ -88,11 +88,33 @@ def parse_image(image):
     return Image(image[:4096], raw, gz.unused_data, tail, fd, pay_at, payload[:end], loader, ticket)
 
 
+def outer_file(fd, guid, file_type):
+    """Read one file from dodge's fixed 3 MiB outer firmware volume."""
+    require(len(fd) == 0x300000 and fd[40:44] == b"_FVH" and
+            struct.unpack_from("<Q", fd, 32)[0] == len(fd), "invalid dodge firmware volume")
+    pos = (struct.unpack_from("<H", fd, 48)[0] + 7) & ~7
+    require(56 <= pos <= len(fd) - 24, "invalid outer firmware header length")
+    name = uuid.UUID(guid).bytes_le
+    while pos + 24 <= len(fd) and fd[pos:pos + 24] != b"\xff" * 24:
+        size = int.from_bytes(fd[pos + 20:pos + 23], "little")
+        require(24 <= size <= len(fd) - pos, "invalid outer firmware file length")
+        if fd[pos:pos + 16] == name and fd[pos + 18] == file_type:
+            return fd[pos + 24:pos + size]
+        pos += (size + 7) & ~7
+    raise ValueError(f"missing outer firmware file {guid}")
+
+
 def firmware_modules(fd):
-    """Read the actual compressed PI firmware volume, not strings in the build tree."""
-    pos = fd.index(bytes.fromhex("5d00000001"))
+    """Read the LZMA-guided FV section declared by dodge.fdf."""
+    section = outer_file(fd, "9e21fd93-9c72-4c15-8c4b-e77f1db2d792", 0x0b)
+    size = int.from_bytes(section[:3], "little")
+    require(24 <= size <= len(section) and section[3] == 2 and
+            section[4:20] == uuid.UUID("ee4e5898-3914-4259-9d6e-dc7bd79403cf").bytes_le,
+            "invalid LZMA-guided firmware section")
+    offset = struct.unpack_from("<H", section, 20)[0]
+    require(24 <= offset < size, "invalid LZMA firmware offset")
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
-    data = decoder.decompress(fd[pos:], max_length=16 << 20)
+    data = decoder.decompress(section[offset:size], max_length=16 << 20)
     require(decoder.eof, "truncated LZMA firmware volume")
     base = data.index(b"_FVH") - 40
     end = base + struct.unpack_from("<Q", data, base + 32)[0]
@@ -125,6 +147,23 @@ def firmware_modules(fd):
     return modules
 
 
+def verify_probe_firmware(fd):
+    modules = firmware_modules(fd)
+    require(not {"UFSDxe", "SdccDxe"}.intersection(modules), "storage driver found in diagnostic firmware")
+    require(b"RR_Ramoops" in fd and all(b"DGP1:" in modules.get(n, b"") for n in
+            ("DxeCore", "RamManagerDxe", "BdsDxe")), "instrumented firmware or reservation missing")
+    return modules
+
+
+def verify_screen_firmware(fd):
+    modules = verify_probe_firmware(fd)
+    sec = outer_file(fd, "9affb503-e643-4141-8b90-17e8588b1d35", 3)
+    require(b"Project Silicium for %a %a" in sec,
+            "firmware lacks the early DEBUG screen banner")
+    require(modules.get("SimpleFbDxe") and b"DODGE EFI BEFORE USB:" in modules["RamManagerDxe"],
+            "firmware lacks the screen memory report")
+
+
 def verify_bundle(directory):
     manifest = {}
     for line in (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines():
@@ -138,26 +177,34 @@ def verify_bundle(directory):
     img = parse_image(blobs[TEMPLATE])
     require(img.ticket == EMPTY and img.payload == blobs["usb-payload.bin"] and img.loader == blobs["loader.efi"]
             and img.fd == blobs["SILICIUM_UEFI.fd"], "embedded probe components differ")
-    modules = firmware_modules(img.fd)
-    require(not {"UFSDxe", "SdccDxe"}.intersection(modules), "storage driver found in diagnostic firmware")
-    require(b"RR_Ramoops" in img.fd and all(b"DGP1:" in modules.get(n, b"") for n in
-            ("DxeCore", "RamManagerDxe", "BdsDxe")), "instrumented firmware or reservation missing")
+    verify_probe_firmware(img.fd)
     return img
 
 
-def prepare(directory, output):
+def prepare(directory, output, screen_firmware=None, screen_sha256=None):
     original = verify_bundle(directory)
+    fd = original.fd
+    if screen_firmware is not None or screen_sha256 is not None:
+        require(screen_firmware is not None and re.fullmatch("[0-9a-f]{64}", screen_sha256 or ""),
+                "supply both the screen firmware file and its CI SHA-256")
+        with screen_firmware.open("rb") as stream:
+            fd = stream.read(len(original.fd) + 1)
+        require(len(fd) == len(original.fd), "screen firmware must be a 3 MiB dodge FD")
+        require(sha(fd) == screen_sha256, "screen firmware SHA-256 differs from CI")
+        verify_screen_firmware(fd)
     token = secrets.token_hex(16).encode()
     require(token != EMPTY, "empty trial ID")
     offset = original.payload_offset + 32
-    raw = original.raw[:offset] + token + original.raw[offset + 32:]
+    fd_at = original.payload_offset - len(original.fd)
+    raw = (original.raw[:fd_at] + fd + original.raw[original.payload_offset:offset] +
+           token + original.raw[offset + 32:])
     kernel = gzip.compress(raw, compresslevel=6, mtime=0) + original.dtb
     header = bytearray(original.header)
     struct.pack_into("<I", header, 8, len(kernel))
     image = bytes(header) + kernel + bytes(page(len(kernel)) - len(kernel)) + original.tail
     verified = parse_image(image)
     require(verified.ticket == token and verified.raw == raw and verified.dtb == original.dtb and
-            verified.tail == original.tail and verified.fd == original.fd and verified.loader == original.loader,
+             verified.tail == original.tail and verified.fd == fd and verified.loader == original.loader,
             "personalized image verification failed")
     staged = None
     try:

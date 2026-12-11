@@ -37,3 +37,24 @@ payload exclusion. The pre-USB and post-USB results are labeled separately. Two 
 CRC-checked replicas or a CRC-checked majority from distinct replicas are required for
 a memory result. A missing record does not identify a stall, and a reported span is not
 an allocation. `decode local/trial.img CONSOLE_FILE` also works offline.
+
+If RR discards the previous console, `screen-firmware-only` builds Mu's **DEBUG**
+firmware for the same diagnostic loader. Its first `Project Silicium` banner is
+after platform setup and before memory initialization. `DODGE EFI BEFORE USB`
+reports the largest aligned single descriptor after RAM registration (`status=0`,
+`base/detail` and `bytes` in hex). This is a pre-USB snapshot, not a reservation.
+The DEBUG build also changes assertions and timing; a screen that stays on the
+previous logo does not locate a stall.
+
+Extract `dodge-screen-firmware` separately. Use the **FD** SHA-256 printed by
+the CI verification step and the existing `dodge-memprobe-template` directory:
+
+```text
+python tools/memprobe.py prepare BUNDLE local/screen-trial.img --screen-firmware SCREEN/SILICIUM_UEFI.fd --screen-sha256 FD_SHA256
+```
+
+The packer keeps the original BootShim, device tree, Android ramdisk and
+`loader.efi`, issues a new trial ID and prints the final boot-image hash.
+Screen output requires no `arm`. For an approved boot, record the phone screen
+from before handoff; if `xnuloader` connects, query `oem memmap` for the
+post-USB map.

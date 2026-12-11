@@ -1,9 +1,38 @@
 /* Host checks for the actual freestanding producer; no physical addresses are accessed. */
-#define DODGE_PROBE_HOST 1
-#include "DodgeProbe.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+#define DODGE_PROBE_HOST 1
+#define DODGE_PROBE_MAP 1
+#define DP_UINTN unsigned long long
+#define DP_UINT32 unsigned int
+#define DP_GET_MAP test_get_map
+#define DP_SHOW_MAP test_screen
+
+static DP_UINTN dp_map[65536 / sizeof(DP_UINTN)];
+static DP_UINTN firmware_status;
+static DP_UINT32 descriptor_version = 1;
+static DP_UINTN reported_base, reported_size;
+static unsigned int screen_calls, reported_status;
+static DP_UINTN test_get_map(DP_UINTN *, void *, DP_UINTN *, DP_UINTN *, DP_UINT32 *);
+
+static void test_screen(unsigned int status, DP_UINTN base, DP_UINTN size)
+{
+    ++screen_calls;
+    reported_status = status;
+    reported_base = base;
+    reported_size = size;
+}
+
+/* No Android ring in this fixture. The display must already have the result. */
+static void dp_record(unsigned int stage, unsigned int status, DP_UINTN base, DP_UINTN size)
+{
+    assert(stage == 4 && screen_calls == 1);
+    assert(status == reported_status && base == reported_base && size == reported_size);
+}
+
+#include "DodgeProbe.h"
 
 static void put64(dp_byte *p, dp_u64 v)
 {
@@ -17,8 +46,30 @@ static void descriptor(dp_byte *p, unsigned type, dp_u64 start, dp_u64 length)
     put64(p + 24, length >> 12);
 }
 
+static DP_UINTN test_get_map(DP_UINTN *bytes, void *buf, DP_UINTN *key, DP_UINTN *stride, DP_UINT32 *version)
+{
+    assert(*bytes >= 48);
+    *key = 0;
+    *bytes = *stride = 48;
+    *version = descriptor_version;
+    memset(buf, 0, 48);
+    descriptor(buf, 7, 0xa00001000ULL, (13ULL << 30) + 0x01fff000);
+    return firmware_status;
+}
+
 int main(void)
 {
+    dp_snapshot(4);
+    assert(reported_status == 0 && reported_base == 0xa02000000ULL && reported_size == (13ULL << 30));
+    screen_calls = 0;
+    descriptor_version = 2;
+    dp_snapshot(4);
+    assert(reported_status == 2 && !reported_base && !reported_size);
+    screen_calls = 0;
+    firmware_status = 0x8000000000000005ULL;
+    dp_snapshot(4);
+    assert(reported_status == 1 && reported_base == firmware_status && !reported_size);
+
     const dp_byte trial[] = "ab9e1c0d7f460285bc3172a846ee5d90";
     dp_byte payload[96] = "XNUP";
     dp_byte copied[32];

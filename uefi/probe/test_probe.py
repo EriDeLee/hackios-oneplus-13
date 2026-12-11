@@ -48,7 +48,7 @@ def main():
                                       input=fixture, capture_output=True, check=True,
                                       timeout=15).stdout.decode("ascii").strip()
         assert device_frames(PipeOnly(), "fixture", trial) == damaged
-    print("PASS: reservation, XNUP opt-in, EFI alignment and bounds, no merging, "
+    print("PASS: live screen snapshot without an Android log, reservation, XNUP opt-in, EFI alignment and bounds, no merging, "
           "guarded writes, CRC interop, corruption recovery, stale, duplicate and conflicting records")
 
 

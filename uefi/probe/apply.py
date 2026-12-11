@@ -28,7 +28,7 @@ def after(anchor, code):
     return anchor, anchor + "\n" + code
 
 
-def firmware(mu):
+def firmware(mu, screen=False):
     core = mu / "Mu_Basecore"
     pkg = mu / "Silicon/Silicium/SiliciumPkg"
     shutil.copyfile(HEADER, core / "MdePkg/Include/Library/DodgeProbe.h")
@@ -48,8 +48,14 @@ def firmware(mu):
         after('#include "DxeMain.h"', dxe),
     ])
     ram = pkg / "Drivers/RamManagerDxe/RamManager.c"
+    screen_output = (
+        '#define DP_SHOW_MAP(status, base, bytes) DEBUG ((EFI_D_WARN, '
+        '"DODGE EFI BEFORE USB: status=%u base/detail=0x%Lx bytes=0x%Lx\\n", '
+        '(UINT32)(status), (UINT64)(base), (UINT64)(bytes)))\n'
+        if screen else ""
+    )
     edit(ram, [
-        after("#include <Library/SortLib.h>", "#define DODGE_PROBE_MAP 1\n" + edk),
+        after("#include <Library/SortLib.h>", "#define DODGE_PROBE_MAP 1\n" + screen_output + edk),
         before("  // Get EFI Memory Map\n  Status = GetEfiMemoryMap ();", "  dp_record (2, 0, 0, 0);"),
         after("    FreePool (MemoryRange);\n  }", """
   dp_record (3, EFI_ERROR (Status) ? 1 : 0, (dp_u64)Status, 0);
@@ -108,5 +114,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("part", choices=["firmware", "loader"])
     parser.add_argument("tree", type=Path)
+    parser.add_argument("--screen", action="store_true", help="print the measured pre-USB range on DEBUG firmware")
     args = parser.parse_args()
-    (firmware if args.part == "firmware" else loader)(args.tree)
+    if args.part == "firmware":
+        firmware(args.tree, screen=args.screen)
+    elif args.screen:
+        parser.error("--screen applies to firmware only")
+    else:
+        loader(args.tree)

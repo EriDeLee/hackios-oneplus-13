@@ -297,10 +297,19 @@ dp_snapshot(unsigned int stage)
     DP_UINT32 version = 0;
     dp_u64 base = 0, size = 0;
     dp_u64 s = DP_GET_MAP(&bytes, dp_map, &key, &stride, &version);
-    if (s != 0) dp_record(stage, 1, s, 0);
-    else if (!dp_window((const dp_byte *)dp_map, bytes, stride, version, &base, &size))
-        dp_record(stage, 2, 0, 0);
-    else dp_record(stage, 0, base, size);
+    unsigned int status = 0;
+    if (s != 0) {
+        status = 1;
+        base = s;
+    } else if (!dp_window((const dp_byte *)dp_map, bytes, stride, version, &base, &size)) {
+        status = 2;
+        base = size = 0;
+    }
+#ifdef DP_SHOW_MAP
+    /* The live display works even when RR supplied no slots or rejects its old log. */
+    DP_SHOW_MAP(status, base, size);
+#endif
+    dp_record(stage, status, base, size);
 }
 #endif
 #endif

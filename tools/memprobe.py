@@ -154,6 +154,8 @@ def main():
     make = commands.add_parser("prepare", help="verify the CI bundle and create a fresh image offline")
     make.add_argument("bundle", type=Path)
     make.add_argument("output", type=Path)
+    make.add_argument("--screen-firmware", type=Path, help="use a screen-firmware-only FD with the original loader")
+    make.add_argument("--screen-sha256", help="SHA-256 of that FD from its Actions build")
     for action in ("inspect", "arm", "collect"):
         sub = commands.add_parser(action)
         sub.add_argument("--adb", default="adb")
@@ -165,7 +167,7 @@ def main():
     local.add_argument("log", type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.bundle, args.output)
+        prepare(args.bundle, args.output, args.screen_firmware, args.screen_sha256)
     elif args.command == "decode":
         trial, _ = image_ticket(args.image)
         opener = gzip.open if args.log.suffix == ".gz" else open

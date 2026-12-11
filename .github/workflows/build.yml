@@ -18,7 +18,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, boot-only, memprobe-only, macos-only]
+        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only]
 
 permissions:
   contents: read
@@ -30,11 +30,12 @@ env:
 
 jobs:
   boot-dodge-zero-write:
-    if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only'
+    if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      MEMPROBE: ${{ inputs.targets == 'memprobe-only' && '1' || '0' }}
+      MEMPROBE: ${{ (inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only') && '1' || '0' }}
+      UEFI_BUILD: ${{ inputs.targets == 'screen-firmware-only' && 'DEBUG' || 'RELEASE' }}
     defaults:
       run:
         shell: bash
@@ -45,6 +46,7 @@ jobs:
           persist-credentials: false
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        if: inputs.targets != 'screen-firmware-only'
         with:
           repository: iola1999/hackios-xnu-kernel
           ref: 6d823338cce25fc60fc82036db2eb1f57197d63b
@@ -59,6 +61,7 @@ jobs:
             clang lld llvm nasm uuid-dev gawk
 
       - name: Build zero-write dodge xnuloader (loader.efi)
+        if: inputs.targets != 'screen-firmware-only'
         run: |
           mkdir -p dist-boot dist-boot-logs
           {
@@ -89,6 +92,7 @@ jobs:
 
       - name: Build zero-write OnePlus 13 UEFI (dodgePkg)
         run: |
+          mkdir -p dist-boot-logs
           {
             if [ "${{ steps.uefi-cache.outputs.cache-hit }}" != "true" ]; then
               rm -rf Mu-Silicium
@@ -102,9 +106,14 @@ jobs:
               cmp "repo/uefi/files/$stage0/$source" "Mu-Silicium/$stage0/$source"
             done
             if [ "$MEMPROBE" = 1 ]; then
-              python3 repo/uefi/probe/apply.py firmware Mu-Silicium
+              args=()
+              if [ "$UEFI_BUILD" = DEBUG ]; then
+                args+=(--screen)
+                python3 repo/uefi/probe/test_probe.py
+              fi
+              python3 repo/uefi/probe/apply.py firmware Mu-Silicium "${args[@]}"
               # The baseline cache may also contain compiled, uninstrumented modules.
-              rm -rf -- Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB
+              rm -rf -- "Mu-Silicium/Build/dodgePkg/${UEFI_BUILD}_CLANGPDB"
             fi
             if grep -En "WriteBlocks|FlushBlocks|XNU_LOG_PARTITION|rawdump" \
                 "Mu-Silicium/$stage0/XnuLoader.c" "Mu-Silicium/$stage0/XnuLoader.h"; then
@@ -119,20 +128,21 @@ jobs:
             echo 'version: 20016.1.1' > "$D/extdep_state.yaml"
             ln -sf /usr/bin/nasm "$D/Linux-x-64/nasm"
             ln -sf /usr/bin/ndisasm "$D/Linux-x-64/ndisasm"
-            (cd Mu-Silicium && ../uefi-venv/bin/python3 build_uefi.py -d dodge -r RELEASE)
-            fd=Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd
+            (cd Mu-Silicium && ../uefi-venv/bin/python3 build_uefi.py -d dodge -r "$UEFI_BUILD")
+            fd="Mu-Silicium/Build/dodgePkg/${UEFI_BUILD}_CLANGPDB/FV/SILICIUM_UEFI.fd"
             test -s "$fd"
             ls -la "$fd"
           } > dist-boot-logs/uefi.log 2>&1
 
       - name: Save Mu-Silicium dodgePkg cache
-        if: steps.uefi-cache.outputs.cache-hit != 'true' && inputs.targets != 'memprobe-only'
+        if: steps.uefi-cache.outputs.cache-hit != 'true' && env.MEMPROBE != '1'
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
           key: ${{ steps.uefi-cache.outputs.cache-primary-key }}
 
       - name: Pack zero-write dodge boot.img (header v4) and verify
+        if: inputs.targets != 'screen-firmware-only'
         run: |
           {
             ln -sfn "$GITHUB_WORKSPACE/Mu-Silicium" k90-kernel/Mu-Silicium
@@ -178,9 +188,28 @@ jobs:
           } > dist-boot-logs/pack.log 2>&1
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: inputs.targets != 'screen-firmware-only'
         with:
           name: ${{ inputs.targets == 'memprobe-only' && 'dodge-memprobe-template' || 'dodge-boot-zero-write' }}-${{ github.run_attempt }}
           path: dist-boot/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Verify screen firmware for assembly with an existing diagnostic loader
+        if: inputs.targets == 'screen-firmware-only'
+        run: |
+          mkdir -p dist-screen
+          cp "Mu-Silicium/Build/dodgePkg/${UEFI_BUILD}_CLANGPDB/FV/SILICIUM_UEFI.fd" dist-screen/
+          cd dist-screen
+          PYTHONPATH="$GITHUB_WORKSPACE/repo/tools" python3 -c \
+            'from pathlib import Path; from memprobe_image import verify_screen_firmware; verify_screen_firmware(Path("SILICIUM_UEFI.fd").read_bytes())'
+          sha256sum SILICIUM_UEFI.fd | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: inputs.targets == 'screen-firmware-only'
+        with:
+          name: dodge-screen-firmware-${{ github.run_attempt }}
+          path: dist-screen/
           if-no-files-found: error
           retention-days: 7
 
