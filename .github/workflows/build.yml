@@ -1,0 +1,308 @@
+name: Build iOS 26.6.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Hosted macOS runner image
+        type: choice
+        required: true
+        default: xcode-27
+        options: [xcode-27, macos-26, macos-15]
+      wifi:
+        description: Compile and link ath12k from source (no firmware)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  LC_ALL: C
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  MESA_SHA: 794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5
+
+jobs:
+  build:
+    runs-on: ${{ inputs.image }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [kernel, userland-graphics]
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: iola1999/hackios-redmi-k90-annibale
+          ref: 6a349d3de611c093f19ed38d89c5dce9752eada3
+          path: baseline
+          persist-credentials: false
+          submodules: false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: iola1999/hackios-xnu-kernel
+          ref: 6d823338cce25fc60fc82036db2eb1f57197d63b
+          path: baseline/hackios-xnu-kernel
+          persist-credentials: false
+
+      - if: matrix.part == 'userland-graphics'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: iola1999/hackios-xnu-userland
+          ref: 3de9c7b4ff3dbb46be4c4963634c4e17e69427b2
+          path: baseline/hackios-xnu-userland
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13.17'
+
+      - name: Confirm image, Xcode and disk
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          mkdir -p dist-out dist-logs
+          case "$IMAGE" in
+            xcode-27) xcode=27.1; build=27A9275; sdk=27.1 ;;
+            macos-26) xcode=26.5; build=17F42; sdk=26.5 ;;
+            macos-15) xcode=26.3; build=17C529; sdk=26.2 ;;
+            *) exit 1 ;;
+          esac
+          export DEVELOPER_DIR="/Applications/Xcode_${xcode}.app/Contents/Developer"
+          {
+            printf 'image=%s version=%s\n' "$IMAGE" "${ImageVersion:-unknown}"
+            sw_vers
+            test "$(uname -m)" = arm64
+            df -h "$GITHUB_WORKSPACE"
+            free_kib=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 {print $4}')
+            test "$free_kib" -ge 8388608 || { echo "Less than 8 GiB free"; exit 1; }
+            test -d "$DEVELOPER_DIR"
+            ver=$(xcodebuild -version)
+            printf '%s\n' "$ver"
+            grep -Fx "Build version $build" <<< "$ver"
+            test "$(xcrun --sdk iphoneos --show-sdk-version)" = "$sdk"
+            xcrun --sdk iphoneos --show-sdk-path
+            xcrun --sdk iphoneos clang --version
+            xcrun --sdk macosx --show-sdk-version
+            python3 --version
+            cd baseline
+            for repo in . hackios-xnu-kernel hackios-xnu-userland; do
+              if [ -e "$repo/.git" ]; then
+                printf '%s ' "$repo"
+                git -C "$repo" rev-parse HEAD
+              fi
+            done
+          } 2>&1 | tee dist-logs/toolchain.txt
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
+      - name: Install host tools
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          bin="$RUNNER_TEMP/build-bin"
+          mkdir -p "$bin"
+          if [ "$PART" = kernel ]; then
+            brew install make coreutils gpatch bison flex m4
+            if ! command -v unifdef >/dev/null; then
+              brew install unifdef
+              ln -s "$(brew --prefix unifdef)/bin/unifdef" "$bin/unifdef"
+            fi
+          else
+            brew install coreutils gpatch bison flex ninja
+          fi
+          # Keep BSD stat on PATH because build-macos.sh uses stat -f %m.
+          for tool in nproc sha256sum; do
+            ln -s "$(brew --prefix coreutils)/libexec/gnubin/$tool" "$bin/$tool"
+          done
+          {
+            echo "$bin"
+            echo "$(brew --prefix gpatch)/libexec/gnubin"
+            echo "$(brew --prefix flex)/bin"
+          } >> "$GITHUB_PATH"
+          brew list --versions >> dist-logs/toolchain.txt
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Cache Wi-Fi source archives
+        if: matrix.part == 'kernel' && inputs.wifi
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: |
+            baseline/hackios-xnu-kernel/xnu-deps/build/ath12k/linux-7.0.14.tar.xz
+            baseline/hackios-xnu-kernel/xnu-deps/build/ath12k/freebsd-15.1-src.txz
+          key: ath12k-linux-7.0.14-de9999b7-freebsd-15.1-cf5762da-v1
+
+      - name: Cache Mesa source archive
+        if: matrix.part == 'userland-graphics'
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        with:
+          path: baseline/hackios-xnu-kernel/xnu-deps/build/mesa/mesa-26.2.5.tar.xz
+          key: mesa-26.2.5-${{ env.MESA_SHA }}
+
+      - name: Build XNU 12377.121.6
+        if: matrix.part == 'kernel'
+        working-directory: baseline/hackios-xnu-kernel
+        env:
+          WITH_WIFI: ${{ inputs.wifi }}
+        run: |
+          dist="$GITHUB_WORKSPACE/dist-out"
+          unset KDKROOT
+          opts=("MAKEJOBS=--jobs=2"
+                "HOST_BISON=$(brew --prefix bison)/bin/bison"
+                "HOST_FLEX=$(brew --prefix flex)/bin/flex"
+                "HOST_GM4=$(brew --prefix m4)/bin/m4"
+                "UNIFDEF=$(command -v unifdef)")
+          {
+            bash xnu26/apply.sh
+            bash xnu26/deps-macos.sh --stage1
+            for spec in \
+              AvailabilityVersions:149b1777f3e8c2133042d8e188f72e3adf6a7110 \
+              libdispatch:701f4d1a24ae9c6863901bbbb22624b7d1b87321 \
+              libpthread:1f4f5265b319111142f1bf3a27d4484ef5a98314 \
+              theo-xnu:54ea37c23af20f9d0354c0d758eb51dc68dbcd81; do
+              name=${spec%%:*}
+              have=$(git -C "xnu-deps/26/src/$name" rev-parse HEAD)
+              printf '%s %s\n' "$name" "$have"
+              test "$have" = "${spec#*:}"
+            done
+            NO_WIFI=1 bash xnu26/build-macos.sh "${opts[@]}" exporthdrs installhdrs
+            bash xnu26/deps-macos.sh --stage2
+            wifi_obj=xnu-deps/build/ath12k/out/ath12k.o
+            if [ "$WITH_WIFI" = true ]; then
+              MAX_JOBS=2 bash tools/mk-ath12k.sh
+              test -s "$wifi_obj"
+            else
+              test ! -e "$wifi_obj"
+            fi
+            # build-macos.sh still links an existing ath12k.o when NO_WIFI=1 skips rebuilding it.
+            NO_WIFI=1 bash xnu26/build-macos.sh "${opts[@]}"
+            src=xnu-src/xnu-12377.121.6
+            kernel="$src/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+            test -s "$kernel"
+            test "$(xcrun lipo -archs "$kernel")" = arm64
+            cp "$kernel" "$dist/xnu12377-local.bin"
+            {
+              echo "ath12k=$WITH_WIFI"
+              git -C "$src" rev-parse HEAD
+              xcrun otool -hv "$kernel"
+            } > "$dist/kernel-build.txt"
+            du -sh "$src/BUILD" xnu-deps
+            df -h "$GITHUB_WORKSPACE"
+          } > "$GITHUB_WORKSPACE/dist-logs/kernel.log" 2>&1
+
+      - name: Build arm64e userland, Metal, AIR and OSMesa
+        if: matrix.part == 'userland-graphics'
+        working-directory: baseline
+        run: |
+          dist="$GITHUB_WORKSPACE/dist-out"
+          K="$PWD/hackios-xnu-kernel"
+          U="$PWD/hackios-xnu-userland"
+          tree="$K/out/ios26-resume/mesa-arm64e"
+          obj="$RUNNER_TEMP/userland-obj"
+          {
+            for target in input26-service libannibale.dylib \
+                libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
+                libannibale-app.dylib libannibale-tweaks.dylib \
+                libannibale-media.dylib libannibale-vt.dylib \
+                libannibalemetal.dylib AnnibaleMetal; do
+              python3 "$U/userland/compile_targets.py" \
+                --drv-dir "$K/tools/userland-driver" --obj-dir "$obj" --target "$target"
+            done
+            bundle="$dist/AnnibaleMetal.bundle"
+            mkdir -p "$bundle"
+            cp "$obj/"*.dylib "$obj/input26-service" "$dist/"
+            cp "$obj/AnnibaleMetal" "$bundle/"
+            cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
+
+            python3 -m venv "$RUNNER_TEMP/mesa-venv"
+            export AIR_VENV="$RUNNER_TEMP/mesa-venv/bin"
+            export AIR_BISON="$(brew --prefix bison)/bin"
+            export NINJA_REAL="$(command -v ninja)"
+            export AIR_NINJA="$RUNNER_TEMP/air-ninja"
+            "$AIR_VENV/python3" -m pip install --only-binary=:all: \
+              meson==1.12.1 mako==1.4.3 PyYAML==6.0.3 packaging==26.0 MarkupSafe==3.0.3
+            cat > "$AIR_NINJA" <<'BASH'
+          #!/bin/bash
+          args=()
+          for arg in "$@"; do
+            if [ "$arg" = -j8 ]; then arg=-j2; fi
+            args+=("$arg")
+          done
+          exec "$NINJA_REAL" "${args[@]}"
+          BASH
+            chmod +x "$AIR_NINJA"
+            export PATH="$AIR_VENV:$AIR_BISON:$PATH" PYTHONHASHSEED=0
+            ln -sfn "$(xcrun --find ld)" "$K/xnu-deps/host/bin/ld64"
+            (cd "$U" && PREPARE=1 REBASE=26 VERSION=26.2.5 SHA256="$MESA_SHA" bash tools/mk-mesa.sh)
+            python3 tools/k90auto/setup-mesa-arm64e.py
+            python3 tools/k90auto/build-air.py
+            cp "$K/out/ios26-resume/bbmetal-device/libannibaleair.dylib" "$dist/"
+            cp "$tree/air-build-record.json" "$dist/"
+
+            target=src/gallium/targets/osmesa/libOSMesa.8.dylib
+            "$NINJA_REAL" -C "$tree/build" -j2 "$target"
+            osmesa="$dist/libOSMesa.8.dylib"
+            xcrun strip -x -o "$osmesa" "$tree/build/$target"
+            xcrun install_name_tool -id /annibale/lib/libOSMesa.8.dylib "$osmesa"
+            test "$(xcrun otool -D "$osmesa" | sed -n '2p')" = /annibale/lib/libOSMesa.8.dylib
+            /usr/bin/codesign --force --sign - "$osmesa"
+            xcrun nm -gU "$osmesa" | awk '$NF ~ /^_gl/ { print substr($NF, 2) }' > "$dist/exported-gl.txt"
+            grep -Fx glDrawArrays "$dist/exported-gl.txt"
+
+            for f in "$dist/"*.dylib "$dist/input26-service" "$bundle/AnnibaleMetal"; do
+              /usr/bin/codesign --verify --strict "$f"
+            done
+            python3 - "$dist" "$K/tools/userland-driver/air_metal_reflection.h" <<'PY'
+          import hashlib, json, struct, sys
+          from pathlib import Path
+
+          d, header = map(Path, sys.argv[1:])
+          for p in [*d.glob("*.dylib"), d / "input26-service",
+                    d / "AnnibaleMetal.bundle/AnnibaleMetal"]:
+              with p.open("rb") as f:
+                  actual = struct.unpack("<III", f.read(12))
+              assert actual == (0xfeedfacf, 0x0100000c, 0x80000002), (p, actual)
+          record = json.loads((d / "air-build-record.json").read_text())
+          assert hashlib.sha256(header.read_bytes()).hexdigest() == record[
+              "tree_sha256:air_metal_reflection.h"], "Metal/AIR reflection headers differ"
+          assert hashlib.sha256((d / "libannibaleair.dylib").read_bytes()).hexdigest() == record[
+              "library_sha256"], "AIR artifact differs from signed build record"
+          PY
+            du -sh "$tree" "$K/xnu-deps/build/mesa"
+            df -h "$GITHUB_WORKSPACE"
+          } > "$GITHUB_WORKSPACE/dist-logs/userland-graphics.log" 2>&1
+
+      - name: Hash and archive binaries
+        run: |
+          cp dist-logs/toolchain.txt dist-out/
+          (
+            cd dist-out
+            find . -type f ! -name SHA256SUMS | sort |
+              while IFS= read -r f; do shasum -a 256 "$f"; done > SHA256SUMS
+          )
+          tar -czf ios26-dist.tar.gz -C dist-out .
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ios26-${{ matrix.part }}-${{ inputs.image }}-${{ github.run_attempt }}
+          path: ios26-dist.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios26-logs-${{ matrix.part }}-${{ inputs.image }}-${{ github.run_attempt }}
+          path: |
+            dist-logs/
+            baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log
+            baseline/hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/setup.log
+            baseline/hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/build/meson-logs/meson-log.txt
+          if-no-files-found: ignore
+          retention-days: 7
