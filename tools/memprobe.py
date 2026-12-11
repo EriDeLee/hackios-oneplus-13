@@ -111,8 +111,9 @@ def device_frames(phone, path, trial):
     awk = r'''
 BEGIN { total=split(starts, offsets, " "); index_now=1; pos=0 }
 {
-    for (j=1; j<=NF; j++,pos++) {
+    for (j=1; j<=NF; j++) {
         rel=pos-offsets[index_now]
+        pos++
         if (rel<0) continue
         if (rel==0) { hex=""; id="" }
         hex=hex sprintf("%02x",$j)

@@ -8,6 +8,7 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "tools"))
+from memprobe import device_frames
 from memprobe_records import BODY, checked, decode, prefix, records_in, seed
 
 
@@ -38,6 +39,15 @@ def main():
     other += f"{zlib.crc32(prefix(trial, 15) + other):08x}".encode()
     conflicting = rows[0][:BODY] + other + rows[0][-4:]
     assert decode(trial, rows + [conflicting])[15] == ("conflict", None)
+    if os.name == "posix":
+        class PipeOnly:
+            def shell(self, command, *, root):
+                assert command.startswith("cat fixture ") and root
+                fixture = b"unrelated\0" + b"\0\n".join(damaged) + b"\n"
+                return subprocess.run(["sh", "-c", command.replace("cat fixture ", "cat ", 1)],
+                                      input=fixture, capture_output=True, check=True,
+                                      timeout=15).stdout.decode("ascii").strip()
+        assert device_frames(PipeOnly(), "fixture", trial) == damaged
     print("PASS: reservation, XNUP opt-in, EFI alignment and bounds, no merging, "
           "guarded writes, CRC interop, corruption recovery, stale, duplicate and conflicting records")
 

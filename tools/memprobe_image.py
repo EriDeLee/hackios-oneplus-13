@@ -2,9 +2,11 @@
 import gzip
 import hashlib
 import lzma
+import os
 import re
 import secrets
 import struct
+import tempfile
 import uuid
 import zlib
 from dataclasses import dataclass
@@ -157,13 +159,19 @@ def prepare(directory, output):
     require(verified.ticket == token and verified.raw == raw and verified.dtb == original.dtb and
             verified.tail == original.tail and verified.fd == original.fd and verified.loader == original.loader,
             "personalized image verification failed")
-    with output.open("xb") as stream:
-        try:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".memprobe-", delete=False) as stream:
+            staged = Path(stream.name)
             stream.write(image)
             stream.flush()
-        except BaseException:
-            stream.close()
-            output.unlink()
-            raise
-    require(sha(output.read_bytes()) == sha(image), "disk readback differs")
+            os.fsync(stream.fileno())
+        require(sha(staged.read_bytes()) == sha(image), "disk readback differs")
+        if os.name == "nt":
+            os.rename(staged, output)  # Windows refuses an existing destination.
+        else:
+            os.link(staged, output)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     print(f"{output.resolve()}\nSHA256 {sha(image)}\ntrial {token.decode()}")
