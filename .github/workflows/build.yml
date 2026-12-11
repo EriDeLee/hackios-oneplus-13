@@ -195,7 +195,7 @@ jobs:
             df -h "$GITHUB_WORKSPACE"
           } > "$GITHUB_WORKSPACE/dist-logs/kernel.log" 2>&1
 
-      - name: Build arm64e userland, Metal, AIR and OSMesa
+      - name: Build arm64e userland, Metal and AIR
         if: matrix.part == 'userland-graphics'
         working-directory: baseline
         run: |
@@ -243,16 +243,6 @@ jobs:
             python3 tools/k90auto/build-air.py
             cp "$K/out/ios26-resume/bbmetal-device/libannibaleair.dylib" "$dist/"
             cp "$tree/air-build-record.json" "$dist/"
-
-            target=src/gallium/targets/osmesa/libOSMesa.8.dylib
-            "$NINJA_REAL" -C "$tree/build" -j2 "$target"
-            osmesa="$dist/libOSMesa.8.dylib"
-            xcrun strip -x -o "$osmesa" "$tree/build/$target"
-            xcrun install_name_tool -id /annibale/lib/libOSMesa.8.dylib "$osmesa"
-            test "$(xcrun otool -D "$osmesa" | sed -n '2p')" = /annibale/lib/libOSMesa.8.dylib
-            /usr/bin/codesign --force --sign - "$osmesa"
-            xcrun nm -gU "$osmesa" | awk '$NF ~ /^_gl/ { print substr($NF, 2) }' > "$dist/exported-gl.txt"
-            grep -Fx glDrawArrays "$dist/exported-gl.txt"
 
             for f in "$dist/"*.dylib "$dist/input26-service" "$bundle/AnnibaleMetal"; do
               /usr/bin/codesign --verify --strict "$f"
