@@ -107,22 +107,23 @@ jobs:
           bin="$RUNNER_TEMP/build-bin"
           mkdir -p "$bin"
           if [ "$PART" = kernel ]; then
-            brew install make coreutils gpatch bison flex m4
+            brew install make coreutils gpatch bison m4
             if ! command -v unifdef >/dev/null; then
               brew install unifdef
               ln -s "$(brew --prefix unifdef)/bin/unifdef" "$bin/unifdef"
             fi
           else
-            brew install coreutils gpatch bison flex ninja
+            brew install coreutils gpatch bison ninja
           fi
-          # Keep BSD stat on PATH because build-macos.sh uses stat -f %m.
+          # Keep BSD stat and Apple /usr/bin/flex on PATH:
+          # - build-macos.sh uses BSD stat -f %m
+          # - Homebrew flex defines _POSIX_C_SOURCE=1, which hides BSD u_char/Dl_info in XNU SETUP/config and Mesa ir3_lexer
           for tool in nproc sha256sum; do
             ln -s "$(brew --prefix coreutils)/libexec/gnubin/$tool" "$bin/$tool"
           done
           {
             echo "$bin"
             echo "$(brew --prefix gpatch)/libexec/gnubin"
-            echo "$(brew --prefix flex)/bin"
           } >> "$GITHUB_PATH"
           brew list --versions >> dist-logs/toolchain.txt
           df -h "$GITHUB_WORKSPACE"
@@ -153,7 +154,7 @@ jobs:
           unset KDKROOT
           opts=("MAKEJOBS=--jobs=2"
                 "HOST_BISON=$(brew --prefix bison)/bin/bison"
-                "HOST_FLEX=$(brew --prefix flex)/bin/flex"
+                "HOST_FLEX=/usr/bin/flex"
                 "HOST_GM4=$(brew --prefix m4)/bin/m4"
                 "UNIFDEF=$(command -v unifdef)")
           {
