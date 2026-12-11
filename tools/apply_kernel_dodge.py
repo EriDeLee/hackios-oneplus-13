@@ -761,11 +761,15 @@ annibale_buttons_init(void)
     fb_cpp = iokit / "MiniIOMobileFramebuffer.cpp"
     replace_once(
         fb_cpp,
+        'extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */',
+        'extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */\nextern "C" bool annibale_platform_is_annibale(void);\nextern "C" bool annibale_platform_is_dodge(void);',
+    )
+    replace_once(
+        fb_cpp,
         """\tfWidth = gFBWidth ? gFBWidth : fPanelWidth;
 \tfHeight = gFBHeight ? gFBHeight : fPanelHeight;
 \tif (gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
-        """\textern "C" bool annibale_platform_is_dodge(void);
-\tuint32_t explicitW = 0, explicitH = 0;
+        """\tuint32_t explicitW = 0, explicitH = 0;
 \tif (annibale_platform_is_dodge()) {
 \t\tbool hasW = PE_parse_boot_argn("fbwidth", &explicitW, sizeof(explicitW)) && explicitW != 0;
 \t\tbool hasH = PE_parse_boot_argn("fbheight", &explicitH, sizeof(explicitH)) && explicitH != 0;
@@ -787,10 +791,11 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \tuint64_t b;
 
 \tif ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||""",
-        """static void
+        """extern "C" bool annibale_platform_is_dodge(void);
+
+static void
 flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 {
-\textern "C" bool annibale_platform_is_dodge(void);
 \tuint64_t b;
 
 \tif (annibale_platform_is_dodge()) {
@@ -809,7 +814,6 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \t\t}""",
         """\tcase kFBMethodRequestPowerChange:
 \t\tif (args->scalarInputCount == 1 && in[0] <= 1) {
-\t\t\textern "C" bool annibale_platform_is_annibale(void);
 \t\t\tif (annibale_platform_is_annibale()) {
 \t\t\t\tannibale_touch_display_power(in[0] == 1);
 \t\t\t}
