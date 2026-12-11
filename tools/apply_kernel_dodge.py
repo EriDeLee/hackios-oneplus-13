@@ -383,6 +383,11 @@ annibale_battery_init(void)
     adreno8_c = xfiles / "bsd" / "dev" / "adreno8" / "adreno8.c"
     replace_once(
         adreno8_c,
+        '#include "adreno8_zap_private.h"\n',
+        '#include "adreno8_zap_private.h"\n#include <sys/annibale_input.h>\n',
+    )
+    replace_once(
+        adreno8_c,
         """\tif (!PE_parse_boot_argn("adreno8", &asked, sizeof(asked)) || asked == 0) {
 \t\tadreno8_init_done = true;
 \t\treturn;
