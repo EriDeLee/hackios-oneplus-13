@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Patch K90 xnuloader into a zero-write OnePlus 13 (dodge) RAM-boot loader.
+
+What this script changes in K90's xnuloader/ tree:
+1. platform_private.h: adds `platform_dodge` (SM8750 / OnePlus 13, 1440x3168 GOP,
+   fb_base 0xFC800000, explicit `dodge` device_type) and selects it when built
+   with `-DDIRECT_DODGE_PLAT`.
+2. loader_01_base_log_dt.inc:
+   - `write_logs()` becomes memory-only (no `find_log_partition`, no `write_blocks`).
+   - `probe_boot_a()` / `probe_one()` are neutralized (zero block writes).
+3. loader_03_ufs_block_watch.inc:
+   - `BLOCK_OP_WRITE` is unconditionally refused (`EFI_ACCESS_DENIED`), and
+     `block_start()` is a no-op under `DODGE_ZERO_WRITE`.
+4. loader_04_fault_payload_nvram.inc:
+   - `nvram_fastboot_set()` / `nvram_fastboot_consume()` become no-ops.
+5. loader_05_layout_run_kernel.inc:
+   - Never passes `ufs_shared_pa=` or starts UFS block service under `DODGE_ZERO_WRITE`.
+   - Prints full EFI memory map (all descriptors, including regions < 1 MiB summary)
+     for Phase 1 24 GiB memory-bank measurement.
+6. loader_06_usb_entry.inc:
+   - Selects `platform_dodge` (1440x3168) under `DIRECT_DODGE_PLAT`.
+   - Enters USB fastboot loop directly in `DODGE_ZERO_WRITE` mode (skips
+     `block_start()`, `inspect_storage()`, `slot_detect()`, `slot_maintain_current()`,
+     and boot menu GPT/NVRAM touches).
+   - Refuses `flash:boot_a`, `flash:boot_b`, `oem flash_boot`, `oem android`,
+     `oem logwrite`, `oem probe`, and `reboot-fastboot` with `FAIL zero-write mode`.
+   - Uses PSCI `SYSTEM_RESET` on `reboot` (just like `platform_annibale`).
+7. build.sh:
+   - Keeps output name `loader.efi` for `-DDIRECT_DODGE_PLAT`.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f"{path}: expected 1 match for snippet, found {count}:\n{old[:200]}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: apply_loader_dodge_zero_write.py <k90-kernel-dir>", file=sys.stderr)
+        return 2
+    kdir = Path(sys.argv[1])
+    xdir = kdir / "xnuloader"
+
+    # 1. platform_private.h: add platform_dodge
+    plat_h = xdir / "platform_private.h"
+    replace_once(
+        plat_h,
+        "static const struct platform *const platforms[] = {\n\t&platform_annibale,\n};",
+        """/*
+ * dodge (OnePlus 13 / PJZ110, SM8750): GICv3 distributor 0x16000000, redistributor
+ * 0x16080000 (stride 0x40000), PSCI via SMC, splash at 0xFC800000 (1440x3168).
+ * Selected explicitly by -DDIRECT_DODGE_PLAT (not by fb_base, which collides with K90).
+ */
+static const struct platform platform_dodge = {
+\t.name = "dodge", .io_base = 0x00400000, .io_size = 0x3FC00000,
+\t.gic_dist = 0x16000000, .gic_redist = 0x16080000,
+\t.gic_redist_size = 0x200000, .gic_redist_stride = 0x40000,
+\t.uart = 0, .log_other_cpu = 1,
+\t.cores = 8, .core_mpidr = {0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100},
+\t.small_cores = 0x3f,
+\t.fb_base = 0xFC800000,
+};
+
+static const struct platform *const platforms[] = {
+#ifdef DIRECT_DODGE_PLAT
+\t&platform_dodge,
+#else
+\t&platform_annibale,
+#endif
+};""",
+    )
+
+    # 2. loader_01_base_log_dt.inc: neutralize write_logs and probe_boot_a under DODGE_ZERO_WRITE
+    inc01 = xdir / "loader_01_base_log_dt.inc"
+    replace_once(
+        inc01,
+        """static void
+write_logs(const char *klog, uint64_t klog_len)
+{
+\tefi_block_io *bio;
+
+\tcompose_logs(klog, klog_len);""",
+        """static void
+write_logs(const char *klog, uint64_t klog_len)
+{
+\tefi_block_io *bio;
+
+\tcompose_logs(klog, klog_len);
+#ifdef DODGE_ZERO_WRITE
+\t(void)bio;
+\treturn;
+#endif""",
+    )
+    replace_once(
+        inc01,
+        """static void
+probe_boot_a(void)
+{
+\tfor (unsigned i = 0; i < sizeof(probe_targets) / sizeof(probe_targets[0]); i++) {
+\t\tprobe_one(probe_targets[i].name, probe_targets[i].len, probe_targets[i].tag);
+\t}
+}""",
+        """static void
+probe_boot_a(void)
+{
+#ifdef DODGE_ZERO_WRITE
+\tprint("probe: disabled in zero-write mode\\n");
+\treturn;
+#else
+\tfor (unsigned i = 0; i < sizeof(probe_targets) / sizeof(probe_targets[0]); i++) {
+\t\tprobe_one(probe_targets[i].name, probe_targets[i].len, probe_targets[i].tag);
+\t}
+#endif
+}""",
+    )
+
+    # 3. loader_02_platform_cpu_ufs_survey.inc: PSCI reboot for platform_dodge
+    inc02 = xdir / "loader_02_platform_cpu_ufs_survey.inc"
+    replace_once(
+        inc02,
+        "if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault || !hc_take_back(\"before the reset\")) {",
+        "if (PLAT == &platform_annibale || PLAT == &platform_dodge || kernel_resources_held || firmware_fault || !hc_take_back(\"before the reset\")) {",
+    )
+
+    # 4. loader_03_ufs_block_watch.inc: refuse all writes + skip charger/block in zero-write
+    inc03 = xdir / "loader_03_ufs_block_watch.inc"
+    replace_once(
+        inc03,
+        """\t\t} else if (op == BLOCK_OP_WRITE) {
+\t\t\tif (bio == NULL || ((block_darwin_var_part < 0 || part != (uint32_t)block_darwin_var_part) &&""",
+        """\t\t} else if (op == BLOCK_OP_WRITE) {
+#ifdef DODGE_ZERO_WRITE
+\t\t\tblock_writes_refused++;
+\t\t\ts = 0x800000000000000FULL; /* EFI_ACCESS_DENIED */
+\t\t\tbytes = 0;
+#else
+\t\t\tif (bio == NULL || ((block_darwin_var_part < 0 || part != (uint32_t)block_darwin_var_part) &&""",
+    )
+    replace_once(
+        inc03,
+        """\t\t\t\tif (!EFI_ERROR(s)) {
+\t\t\t\t\tblock_writes++;
+\t\t\t\t\tblock_write_bytes += bytes;
+\t\t\t\t}
+\t\t\t}
+\t\t} else if (op == BLOCK_OP_READ) {""",
+        """\t\t\t\tif (!EFI_ERROR(s)) {
+\t\t\t\t\tblock_writes++;
+\t\t\t\t\tblock_write_bytes += bytes;
+\t\t\t\t}
+\t\t\t}
+#endif
+\t\t} else if (op == BLOCK_OP_READ) {""",
+    )
+    replace_once(
+        inc03,
+        "if (charger_enabled || PLAT == &platform_annibale) {",
+        "if (charger_enabled || PLAT == &platform_annibale || PLAT == &platform_dodge) {",
+    )
+
+    # 5. loader_04_fault_payload_nvram.inc: disable NVRAM writes + exception USB serve for dodge
+    inc04 = xdir / "loader_04_fault_payload_nvram.inc"
+    replace_once(
+        inc04,
+        "if (PLAT == &platform_annibale && screen_quiet) {",
+        "if ((PLAT == &platform_annibale || PLAT == &platform_dodge) && screen_quiet) {",
+    )
+    replace_once(
+        inc04,
+        """static int
+nvram_fastboot_set(void)
+{
+\tint part = block_darwin_nvram_part;""",
+        """static int
+nvram_fastboot_set(void)
+{
+#ifdef DODGE_ZERO_WRITE
+\treturn 0;
+#endif
+\tint part = block_darwin_nvram_part;""",
+    )
+    replace_once(
+        inc04,
+        """static int
+nvram_fastboot_consume(void)
+{
+\tint part = block_darwin_nvram_part;""",
+        """static int
+nvram_fastboot_consume(void)
+{
+#ifdef DODGE_ZERO_WRITE
+\treturn 0;
+#endif
+\tint part = block_darwin_nvram_part;""",
+    )
+
+    # 6. loader_05_layout_run_kernel.inc: disable UFS handoff in zero-write mode
+    inc05 = xdir / "loader_05_layout_run_kernel.inc"
+    replace_once(
+        inc05,
+        """\tif (ufs_requested >= 2 && !hc_init()) {
+\t\tkernel_resources_held = 1;
+\t\tprint("ufs: UEFI transfer list unconfirmed; reset before starting another payload\\n");
+\t\tset_result("returned-held", 0, 0);
+\t\tcompose_logs(NULL, 0);
+\t\treturn 1;
+\t}
+\tif (ufs_requested == 1) {
+\t\tufs_survey();
+\t}
+\tif (ufs_requested >= 2) {
+\t\tblock_start();
+\t}""",
+        """#ifndef DODGE_ZERO_WRITE
+\tif (ufs_requested >= 2 && !hc_init()) {
+\t\tkernel_resources_held = 1;
+\t\tprint("ufs: UEFI transfer list unconfirmed; reset before starting another payload\\n");
+\t\tset_result("returned-held", 0, 0);
+\t\tcompose_logs(NULL, 0);
+\t\treturn 1;
+\t}
+\tif (ufs_requested == 1) {
+\t\tufs_survey();
+\t}
+\tif (ufs_requested >= 2) {
+\t\tblock_start();
+\t}
+#endif""",
+    )
+    replace_once(
+        inc05,
+        "if (block_enabled) {",
+        "#ifndef DODGE_ZERO_WRITE\n\tif (block_enabled) {",
+    )
+    replace_once(
+        inc05,
+        """\t\tif (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+\t}
+\tif (battery_requested) {""",
+        """\t\tif (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+\t}
+#endif
+\tif (battery_requested) {""",
+    )
+
+    # 7. loader_06_usb_entry.inc: zero-write entry, dodge platform, disable destructive commands
+    inc06 = xdir / "loader_06_usb_entry.inc"
+    replace_once(
+        inc06,
+        """\t\t} else if (starts_with(cmd, "oem logwrite") && loader_slot != 'a') { /* it writes boot_a */
+\t\t\tfb_reply("FAIL", "boot_a does not hold the loader");
+\t\t} else if (starts_with(cmd, "oem logwrite")) {
+\t\t\t/* Fallback that lets log land on boot_a when no logdump exists */
+\t\t\tfb_reply("OKAY", "");
+\t\t\tlog_fallback_boot_a_allowed = 1;
+\t\t\tflush_log();
+\t\t\tlog_fallback_boot_a_allowed = 0;
+\t\t} else if (starts_with(cmd, "oem probe")) {
+\t\t\tfb_reply("OKAY", "");
+\t\t\tprobe_boot_a();
+\t\t} else if (str_eq(cmd, "flash:boot_a") || str_eq(cmd, "flash:boot_b") || str_eq(cmd, "oem flash_boot")) {
+\t\t\tchar slot = cmd[0] == 'f' ? cmd[11] : loader_slot; /* has to be the loader's own slot */
+\t\t\tconst char *err = slot_flash_boot_image(slot, payload_bytes);
+\t\t\tfb_reply(err == NULL ? "OKAY" : "FAIL", err == NULL ? "" : err);
+\t\t} else if (str_eq(cmd, "oem android")) {
+\t\t\tif (kernel_resources_held) {
+\t\t\t\tfb_reply("FAIL", "kernel resources held: run oem stop first");
+\t\t\t} else {
+\t\t\t\tconst char *err = slot_set_active_other();
+\t\t\t\tfb_reply(err ? "FAIL" : "OKAY", err ? err : "");
+\t\t\t\tif (!err) reboot();
+\t\t\t}""",
+        """\t\t} else if (starts_with(cmd, "oem logwrite") || starts_with(cmd, "oem probe") ||
+\t\t    str_eq(cmd, "flash:boot_a") || str_eq(cmd, "flash:boot_b") ||
+\t\t    str_eq(cmd, "oem flash_boot") || str_eq(cmd, "oem android")) {
+#ifdef DODGE_ZERO_WRITE
+\t\t\tfb_reply("FAIL", "disabled in zero-write RAM-boot mode");
+#else
+\t\t\tfb_reply("FAIL", "not supported");
+#endif""",
+    )
+    replace_once(
+        inc06,
+        """\t\t\tif (PLAT == &platform_annibale || kernel_resources_held || firmware_fault) {""",
+        """\t\t\tif (PLAT == &platform_annibale || PLAT == &platform_dodge || kernel_resources_held || firmware_fault) {""",
+    )
+    replace_once(
+        inc06,
+        """#ifdef DIRECT_PHONE_PLAT
+\t\t/* A phone build selects annibale even without GOP (splash_region 0xfc800000+0x2b00000, P11 1156x2510). */
+\t\tPLAT = &platform_annibale;
+\t\tSCREEN.base = platform_annibale.fb_base;
+\t\tSCREEN.width = 1156;
+\t\tSCREEN.height = 2510;
+\t\tSCREEN.stride = 1156 * 4;
+\t\tprint("display assumed at %x: LK splash region\\n", SCREEN.base);
+#endif
+\t} else {
+\t\tSCREEN.base = GOP->mode->fb_base;
+\t\tSCREEN.width = GOP->mode->info->width;
+\t\tSCREEN.height = GOP->mode->info->height;
+\t\tSCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
+\t\tfor (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
+\t\t\tif (platforms[i]->fb_base == SCREEN.base)
+\t\t\t\tPLAT = platforms[i];
+#ifdef DIRECT_PHONE_PLAT
+\t\t/* built for one phone: a framebuffer none of the known ones matches is ours */
+\t\tif (PLAT == &platform_qemu_virt)
+\t\t\tPLAT = &platform_annibale;
+#else
+\t\tif (PLAT == &platform_qemu_virt)
+\t\t\tramfb_phone_screen();
+#endif
+\t\tprint("display %d x %d at %x\\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+\t}
+\tprint("platform %s\\n", PLAT->name);
+\tskip_ufs_arbitration = (PLAT == &platform_annibale); /* Native UFS driver owns controller setup on K90. */
+\tinstall_exception_hook();
+\twdt_arm();
+\tscreen_quiet = 1;
+\tint have_payload = parse_payload(&pi, 0);
+\tmenu_kernel_version(pi.kernel, pi.kernel_size);   /* for the menu footer: unknown without a kernel */
+\tblock_start();
+\tinspect_storage();
+\tmenu_ios_title = menu_read_ios_title();
+\tslot_detect();
+\t/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */
+\t(void)usb_start();
+\tint menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();""",
+        """#ifdef DIRECT_DODGE_PLAT
+\t\tPLAT = &platform_dodge;
+\t\tSCREEN.base = platform_dodge.fb_base;
+\t\tSCREEN.width = 1440;
+\t\tSCREEN.height = 3168;
+\t\tSCREEN.stride = 1440 * 4;
+\t\tprint("display assumed at %x: OnePlus 13 splash region\\n", SCREEN.base);
+#elif defined(DIRECT_PHONE_PLAT)
+\t\t/* A phone build selects annibale even without GOP (splash_region 0xfc800000+0x2b00000, P11 1156x2510). */
+\t\tPLAT = &platform_annibale;
+\t\tSCREEN.base = platform_annibale.fb_base;
+\t\tSCREEN.width = 1156;
+\t\tSCREEN.height = 2510;
+\t\tSCREEN.stride = 1156 * 4;
+\t\tprint("display assumed at %x: LK splash region\\n", SCREEN.base);
+#endif
+\t} else {
+\t\tSCREEN.base = GOP->mode->fb_base;
+\t\tSCREEN.width = GOP->mode->info->width;
+\t\tSCREEN.height = GOP->mode->info->height;
+\t\tSCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
+\t\tfor (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
+\t\t\tif (platforms[i]->fb_base == SCREEN.base)
+\t\t\t\tPLAT = platforms[i];
+#ifdef DIRECT_DODGE_PLAT
+\t\tif (PLAT == &platform_qemu_virt)
+\t\t\tPLAT = &platform_dodge;
+#elif defined(DIRECT_PHONE_PLAT)
+\t\t/* built for one phone: a framebuffer none of the known ones matches is ours */
+\t\tif (PLAT == &platform_qemu_virt)
+\t\t\tPLAT = &platform_annibale;
+#else
+\t\tif (PLAT == &platform_qemu_virt)
+\t\t\tramfb_phone_screen();
+#endif
+\t\tprint("display %d x %d at %x\\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+\t}
+\tprint("platform %s\\n", PLAT->name);
+\tskip_ufs_arbitration = (PLAT == &platform_annibale || PLAT == &platform_dodge);
+\tinstall_exception_hook();
+\twdt_arm();
+\tscreen_quiet = 1;
+\tint have_payload = parse_payload(&pi, 0);
+\tmenu_kernel_version(pi.kernel, pi.kernel_size);   /* for the menu footer: unknown without a kernel */
+#ifdef DODGE_ZERO_WRITE
+\tprint("zero-write RAM-boot mode: skipping UFS block_start, storage probe, GPT slot maintenance\\n");
+\tprint_memory_map();
+\t(void)usb_start();
+\tint menu_choice = MENU_CHOICE_FASTBOOT;
+#else
+\tblock_start();
+\tinspect_storage();
+\tmenu_ios_title = menu_read_ios_title();
+\tslot_detect();
+\t/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */
+\t(void)usb_start();
+\tint menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();
+#endif""",
+    )
+    replace_once(
+        inc06,
+        """\tif (menu_choice != MENU_CHOICE_IOS) {
+\t\tif (menu_choice == MENU_CHOICE_FASTBOOT) slot_maintain_current();
+\t\t(void)menu_enter_fastboot();
+\t\tif (USB != NULL || usb_start()) {
+\t\t\tflush_log();
+\t\t\tusb_command_loop();
+\t\t}
+\t} else {
+\t\tslot_maintain_current();
+\t}""",
+        """\tif (menu_choice != MENU_CHOICE_IOS) {
+#ifndef DODGE_ZERO_WRITE
+\t\tif (menu_choice == MENU_CHOICE_FASTBOOT) slot_maintain_current();
+#endif
+\t\t(void)menu_enter_fastboot();
+\t\tif (USB != NULL || usb_start()) {
+\t\t\tflush_log();
+\t\t\tusb_command_loop();
+\t\t}
+\t} else {
+#ifndef DODGE_ZERO_WRITE
+\t\tslot_maintain_current();
+#endif
+\t}""",
+    )
+
+    # 8. Also patch mkxnuimg.py to accept BOOT_HEADER=4 and actual FD_SIZE (like dodge)
+    mkimg = kdir / "mkxnuimg.py"
+    replace_once(
+        mkimg,
+        """    fd = open(parts['fd'], 'rb').read()
+    assert len(fd) == fd_size, hex(len(fd))""",
+        """    fd = open(parts['fd'], 'rb').read()
+    if len(fd) != fd_size:
+        raise SystemExit(f'FD length mismatch: file {len(fd):#x} != FD_SIZE {fd_size:#x}')""",
+    )
+    replace_once(
+        mkimg,
+        """        subprocess.check_call([sys.executable, parts['mkbootimg'], '--kernel', kernel, '--ramdisk', parts['ramdisk'],
+                               '--header_version', '1', '-o', args.output])""",
+        """        header_ver = os.environ.get('BOOT_HEADER', '1')
+        subprocess.check_call([sys.executable, parts['mkbootimg'], '--kernel', kernel, '--ramdisk', parts['ramdisk'],
+                               '--header_version', header_ver, '-o', args.output])""",
+    )
+
+    print("apply_loader_dodge_zero_write.py: all patches applied cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

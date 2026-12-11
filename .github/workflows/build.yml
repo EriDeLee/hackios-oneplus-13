@@ -13,6 +13,12 @@ on:
         description: Compile and link ath12k from source (no firmware)
         type: boolean
         default: true
+      targets:
+        description: Which jobs to run
+        type: choice
+        required: true
+        default: all
+        options: [all, boot-only, macos-only]
 
 permissions:
   contents: read
@@ -23,7 +29,142 @@ env:
   MESA_SHA: 794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5
 
 jobs:
+  boot-dodge-zero-write:
+    if: inputs.targets == 'all' || inputs.targets == 'boot-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: repo
+          persist-credentials: false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: iola1999/hackios-xnu-kernel
+          ref: 6d823338cce25fc60fc82036db2eb1f57197d63b
+          path: k90-kernel
+          persist-credentials: false
+
+      - name: Install UEFI and EFI loader build packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl python3 python3-venv python3-pip \
+            clang lld llvm nasm uuid-dev gawk
+
+      - name: Build zero-write dodge xnuloader (loader.efi)
+        run: |
+          mkdir -p dist-boot dist-boot-logs
+          {
+            python3 repo/tools/apply_loader_dodge_zero_write.py k90-kernel
+            (
+              cd k90-kernel
+              BUILD_ID="$(git -C "$GITHUB_WORKSPACE/repo" rev-parse HEAD)" \
+              LOADER_VERSION="dodge-zw-${GITHUB_RUN_NUMBER}" \
+              EXTRA_CFLAGS="-DDIRECT_DODGE_PLAT -DDODGE_ZERO_WRITE" \
+                bash xnuloader/build.sh
+            )
+            test -s k90-kernel/xnuloader/loader.efi
+            cp k90-kernel/xnuloader/loader.efi dist-boot/loader.efi
+          } > dist-boot-logs/loader.log 2>&1
+
+      - name: Restore Mu-Silicium dodgePkg cache
+        id: uefi-cache
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        with:
+          path: Mu-Silicium
+          key: uefi-dodge-zw-${{ hashFiles('uefi/**') }}
+
+      - name: Build zero-write OnePlus 13 UEFI (dodgePkg)
+        run: |
+          {
+            if [ "${{ steps.uefi-cache.outputs.cache-hit }}" != "true" ]; then
+              rm -rf Mu-Silicium
+              ZERO_WRITE=1 bash repo/uefi/apply.sh "$GITHUB_WORKSPACE/Mu-Silicium"
+            fi
+            # Always re-verify zero-write invariants before building
+            grep -q "^# \[zero-write\].*UFSDxe/UFSDxe.inf" Mu-Silicium/Platforms/OnePlus/dodgePkg/Include/DXE.inc
+            grep -q "^# \[zero-write\].*UFSDxe/UFSDxe.inf" Mu-Silicium/Platforms/OnePlus/dodgePkg/Include/APRIORI.inc
+            ! grep -En "WriteBlocks|FlushBlocks|XNU_LOG_PARTITION|rawdump" \
+              Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c \
+              Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h
+
+            python3 -m venv uefi-venv
+            uefi-venv/bin/pip -q install -r Mu-Silicium/pip-requirements.txt
+            D=Mu-Silicium/Mu_Basecore/BaseTools/Bin/mu_nasm_extdep
+            mkdir -p "$D/Linux-x-64"
+            echo 'version: 20016.1.1' > "$D/extdep_state.yaml"
+            ln -sf /usr/bin/nasm "$D/Linux-x-64/nasm"
+            ln -sf /usr/bin/ndisasm "$D/Linux-x-64/ndisasm"
+            (cd Mu-Silicium && ../uefi-venv/bin/python3 build_uefi.py -d dodge -r RELEASE)
+            fd=Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd
+            test -s "$fd"
+            ls -la "$fd"
+          } > dist-boot-logs/uefi.log 2>&1
+
+      - name: Save Mu-Silicium dodgePkg cache
+        if: steps.uefi-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        with:
+          path: Mu-Silicium
+          key: uefi-dodge-zw-${{ hashFiles('uefi/**') }}
+
+      - name: Pack zero-write dodge boot.img (header v4) and verify
+        run: |
+          {
+            ln -sfn "$GITHUB_WORKSPACE/Mu-Silicium" k90-kernel/Mu-Silicium
+            cd k90-kernel
+            python3 xnuloader/mkpayload.py -o usb-payload.bin loader.efi=xnuloader/loader.efi --usb
+            fd="Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd"
+            fd_size=$(stat -c %s "$fd")
+            UEFI_TARGET=dodge \
+            UEFI_FD="$fd" \
+            DTB="Mu-Silicium/Resources/DTBs/dodge.dtb" \
+            FD_BASE=0xA7100000 \
+            FD_SIZE="$fd_size" \
+            PAYLOAD_BASE=0xF0000000 \
+            BOOT_HEADER=4 \
+              python3 mkxnuimg.py -p usb-payload.bin -o "$GITHUB_WORKSPACE/dist-boot/boot-dodge-zero-write.img"
+            cp "$fd" "$GITHUB_WORKSPACE/dist-boot/SILICIUM_UEFI.fd"
+            cp usb-payload.bin "$GITHUB_WORKSPACE/dist-boot/usb-payload.bin"
+
+            python3 - "$GITHUB_WORKSPACE/dist-boot/boot-dodge-zero-write.img" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          assert data[:8] == b"ANDROID!", f"bad boot magic: {data[:8]!r}"
+          ksize, rsize, os_ver, hdr_size = struct.unpack_from("<IIII", data, 8)
+          hdr_ver = struct.unpack_from("<I", data, 40)[0]
+          assert hdr_ver == 4, f"expected Android boot header v4, got {hdr_ver}"
+          assert ksize > 0, "empty kernel payload in boot.img"
+          print(f"boot.img OK: header_v={hdr_ver} kernel_size={ksize} ramdisk_size={rsize} total={len(data)}")
+          PY
+            cd "$GITHUB_WORKSPACE/dist-boot"
+            sha256sum boot-dodge-zero-write.img loader.efi SILICIUM_UEFI.fd usb-payload.bin > SHA256SUMS
+            cat SHA256SUMS
+          } > dist-boot-logs/pack.log 2>&1
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dodge-boot-zero-write-${{ github.run_attempt }}
+          path: dist-boot/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload boot diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: dodge-boot-logs-${{ github.run_attempt }}
+          path: dist-boot-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
   build:
+    if: inputs.targets == 'all' || inputs.targets == 'macos-only'
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
     strategy:
@@ -205,7 +346,7 @@ jobs:
           tree="$K/out/ios26-resume/mesa-arm64e"
           obj="$RUNNER_TEMP/userland-obj"
           {
-            for target in input26-service libannibale.dylib \
+            for target in hello_dyn input26-service libannibale.dylib \
                 libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
                 libannibale-app.dylib libannibale-tweaks.dylib \
                 libannibale-media.dylib libannibale-vt.dylib \
@@ -213,9 +354,31 @@ jobs:
               python3 "$U/userland/compile_targets.py" \
                 --drv-dir "$K/tools/userland-driver" --obj-dir "$obj" --target "$target"
             done
+            # Also compile static arm64 boot binaries (stage0, init, child) and minimal flashboot.apfs
+            (
+              cd "$U/userland"
+              CC="/usr/bin/xcrun -sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+              LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
+              mkdir -p "$obj/boot"
+              $CC -Ilibmini -c libmini/mini.c -o "$obj/boot/mini.o"
+              $CC -c libmini/start.S -o "$obj/boot/start.o"
+              for prog in stage0 init child; do
+                $CC -Ilibmini $LD -o "$obj/boot/$prog" "src/boot/$prog.c" "$obj/boot/mini.o" "$obj/boot/start.o"
+                /usr/bin/codesign --force --sign - "$obj/boot/$prog"
+                /usr/bin/codesign --verify --strict "$obj/boot/$prog"
+                cp "$obj/boot/$prog" "$dist/$prog"
+              done
+              fb_root="$obj/flashboot-root"
+              rm -rf "$fb_root"
+              mkdir -p "$fb_root"/{sbin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
+              cp "$obj/boot/stage0" "$fb_root/sbin/launchd"
+              /usr/bin/codesign --force --sign - "$fb_root/sbin/launchd"
+              python3 ../tools/apfs/mkapfs.py -z -o "$dist/flashboot.apfs" "Boot=$fb_root"
+              test -s "$dist/flashboot.apfs"
+            )
             bundle="$dist/AnnibaleMetal.bundle"
             mkdir -p "$bundle"
-            cp "$obj/"*.dylib "$obj/input26-service" "$dist/"
+            cp "$obj/"*.dylib "$obj/input26-service" "$obj/hello_dyn" "$dist/"
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
             /usr/bin/codesign --force --sign - "$bundle"
@@ -245,7 +408,7 @@ jobs:
             cp "$K/out/ios26-resume/bbmetal-device/libannibaleair.dylib" "$dist/"
             cp "$tree/air-build-record.json" "$dist/"
 
-            for f in "$dist/"*.dylib "$dist/input26-service" "$bundle/AnnibaleMetal"; do
+            for f in "$dist/"*.dylib "$dist/input26-service" "$dist/hello_dyn" "$bundle/AnnibaleMetal"; do
               /usr/bin/codesign --verify --strict "$f"
             done
             python3 - "$dist" "$K/tools/userland-driver/air_metal_reflection.h" <<'PY'
@@ -253,11 +416,15 @@ jobs:
           from pathlib import Path
 
           d, header = map(Path, sys.argv[1:])
-          for p in [*d.glob("*.dylib"), d / "input26-service",
+          for p in [*d.glob("*.dylib"), d / "input26-service", d / "hello_dyn",
                     d / "AnnibaleMetal.bundle/AnnibaleMetal"]:
               with p.open("rb") as f:
                   actual = struct.unpack("<III", f.read(12))
               assert actual == (0xfeedfacf, 0x0100000c, 0x80000002), (p, actual)
+          for p in [d / "stage0", d / "init", d / "child"]:
+              with p.open("rb") as f:
+                  actual = struct.unpack("<III", f.read(12))
+              assert actual == (0xfeedfacf, 0x0100000c, 0x00000000), (p, actual)
           record = json.loads((d / "air-build-record.json").read_text())
           assert hashlib.sha256(header.read_bytes()).hexdigest() == record[
               "tree_sha256:air_metal_reflection.h"], "Metal/AIR reflection headers differ"
