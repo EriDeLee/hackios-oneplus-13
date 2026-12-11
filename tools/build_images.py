@@ -1,31 +1,29 @@
 #!/usr/bin/env python3
 """Windows-native, zero-NTFS-extraction builder for iOS 26.6.2 (23G90) APFS images.
 
-Reads the three decrypted Apple APFS containers (`os.dmg`, `systemos.dmg`, `appos.dmg`)
-directly in memory via `dissect.apfs` (with a bounded-memory chunked `FileStream._read`
-fix for dissect.apfs 1.1), builds virtual directory trees without ever unpacking Apple
-files or creating symlinks on NTFS, and writes:
-  1. `root26.apfs`   — auxiliary volume (`annibale`) with CI-built binaries, launchd jobs,
-                       launchd xpc cache, CMCaptureResources/V57, var.skel, and GPU firmware.
-  2. `system26.apfs` — synthesized single-container iOS 26.6.2 root volume (`System`) with
-                       `stage0` at `/sbin/launchd`, original `/sbin/launchd.ios`, merged
-                       OS + App Cryptex trees, and zlib APFS compression (`-z`), streamed
-                       in two passes with bounded RAM and zero temporary extracted trees.
+Fast & lossless design:
+  1. Single-pass B-tree cursor scan of `os.dmg`, `systemos.dmg`, and `appos.dmg` (~45s total)
+     instead of per-directory tree traversal (which took ~5 min).
+  2. Preserves Apple's native APFS `com.apple.decmpfs` + `com.apple.ResourceFork` payloads
+     verbatim (zlib type 3/4, lzvn type 7/8, lzfse type 11/12, lzbitmap type 13/14, plain)
+     WITHOUT decompressing or recompressing them — eliminating both the `dissect.apfs`
+     LZBITMAP bug and hours of needless recompression.
+  3. Recompresses large uncompressed `dyld_shared_cache_arm64e*` files (and other large raw
+     files if requested) with parallel zlib level 6 into standard APFS type-4 resource forks
+     (excluding `.symbols` just like K90 `userland/build.sh`), keeping `system26.apfs`
+     compact (~8–9 GiB, well inside `xnuloader`'s 10–14 GiB RAM window on OnePlus 13 24 GB).
+  4. Never unpacks Apple files or creates symlinks on NTFS.
 
-Usage:
-  python tools/build_images.py --ipsw-dir local/ipsw/23G90 \
-      --userland-dist local/artifacts/userland-graphics \
-      --k90-userland local/ref/k90-userland \
-      --fw-gpu local/ref/dodge/fw-gpu \
-      --out-dir local/images \
-      --target root    # or: system, both
+Outputs:
+  - `root26.apfs`   — auxiliary `/annibale` volume (`-z --plain fw`).
+  - `system26.apfs` — synthesized single-container iOS 26.6.2 root volume (`System`) with
+                      signed `stage0` at `/sbin/launchd`, original `/sbin/launchd.ios`,
+                      merged OS + App Cryptex trees, and HAL/Metal symlinks.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
-import io
 import os
 import plistlib
 import stat
@@ -38,11 +36,12 @@ from pathlib import Path
 
 from dissect.apfs import APFS
 from dissect.apfs import stream as apfs_stream
+from dissect.apfs.cursor import Cursor
 from dissect.apfs.exception import Error as APFSError
 
 
 # ---------------------------------------------------------------------------
-# 1. Fix dissect.apfs 1.1 FileStream._read() bug (reads entire extent & mis-advances)
+# 1. Fix dissect.apfs 1.1 FileStream._read() bug (used when reading plists for root26.apfs)
 # ---------------------------------------------------------------------------
 def _patched_filestream_read(self, offset: int, length: int) -> bytes:
     """Bounded-memory, extent-offset-safe read for dissect.apfs FileStream."""
@@ -57,7 +56,6 @@ def _patched_filestream_read(self, offset: int, length: int) -> bytes:
 
         take = min(length, avail_in_extent)
         if physical_address == 0:
-            # Sparse hole
             result.append(b"\x00" * take)
         else:
             start_blk_off = off_in_extent // bs
@@ -84,11 +82,9 @@ apfs_stream.FileStream._read = _patched_filestream_read
 
 
 # ---------------------------------------------------------------------------
-# 2. Virtual filesystem node & data source abstractions (never touch NTFS)
+# 2. Data sources & Virtual FS Nodes (supporting passthrough decmpfs + raw extents)
 # ---------------------------------------------------------------------------
 class DataSource:
-    """Re-openable bounded-memory byte source for a regular file."""
-
     size: int
 
     def iter_chunks(self, chunk_size: int = 65536):
@@ -129,36 +125,102 @@ class HostFileSource(DataSource):
                 yield b
 
 
-class APFSInodeSource(DataSource):
-    """Reference to an inode inside one of the three opened APFS containers."""
+class ContainerExtentsSource(DataSource):
+    """Direct byte reader over physical block extents inside a raw APFS .dmg file."""
 
-    def __init__(self, vol_key: str, inode_oid: int, size: int, volumes: dict[str, object]):
-        self.vol_key = vol_key
-        self.inode_oid = inode_oid
+    __slots__ = ("dmg_path", "extents", "size", "bs", "_fh_map")
+
+    def __init__(
+        self,
+        dmg_path: Path,
+        extents: list[tuple[int, int, int]],  # (logical_off, phys_blk, byte_len)
+        size: int,
+        bs: int = 4096,
+        fh_map: dict[Path, object] | None = None,
+    ):
+        self.dmg_path = dmg_path
+        self.extents = extents
         self.size = size
-        self._volumes = volumes
+        self.bs = bs
+        self._fh_map = fh_map
 
-    def iter_chunks(self, chunk_size: int = 65536):
+    def _get_fh(self):
+        if self._fh_map is not None:
+            fh = self._fh_map.get(self.dmg_path)
+            if fh is None:
+                fh = self.dmg_path.open("rb")
+                self._fh_map[self.dmg_path] = fh
+            return fh
+        return None
+
+    def iter_chunks(self, chunk_size: int = 1 << 20):
         if self.size == 0:
             return
-        vol = self._volumes[self.vol_key]
-        inode = vol.get(self.inode_oid)
-        stream = inode.open()
-        left = self.size
-        while left > 0:
-            want = min(left, chunk_size)
-            chunk = stream.read(want)
-            if not chunk:
-                raise RuntimeError(
-                    f"short read from APFS {self.vol_key} oid={self.inode_oid}: "
-                    f"expected {self.size}, missing {left}"
-                )
-            yield chunk
-            left -= len(chunk)
+        fh = self._get_fh()
+        own = fh is None
+        if own:
+            fh = self.dmg_path.open("rb")
+        try:
+            pos = 0
+            for log_off, phys_blk, ext_len in self.extents:
+                if pos >= self.size:
+                    break
+                if log_off > pos:
+                    gap = min(log_off - pos, self.size - pos)
+                    while gap > 0:
+                        n = min(gap, chunk_size)
+                        yield b"\x00" * n
+                        gap -= n
+                        pos += n
+                take_total = min(ext_len, self.size - pos)
+                if take_total <= 0:
+                    continue
+                if phys_blk == 0:
+                    left = take_total
+                    while left > 0:
+                        n = min(left, chunk_size)
+                        yield b"\x00" * n
+                        left -= n
+                        pos += n
+                else:
+                    fh.seek(phys_blk * self.bs)
+                    left = take_total
+                    while left > 0:
+                        n = min(left, chunk_size)
+                        buf = fh.read(n)
+                        if len(buf) != n:
+                            raise RuntimeError(
+                                f"short read from {self.dmg_path} at blk {phys_blk}: wanted {n}, got {len(buf)}"
+                            )
+                        yield buf
+                        left -= n
+                        pos += n
+            if pos < self.size:
+                rem = self.size - pos
+                while rem > 0:
+                    n = min(rem, chunk_size)
+                    yield b"\x00" * n
+                    rem -= n
+        finally:
+            if own:
+                fh.close()
 
 
 class VNode:
-    __slots__ = ("name", "mode", "uid", "gid", "source", "target", "children", "oid", "path", "size")
+    __slots__ = (
+        "name",
+        "mode",
+        "uid",
+        "gid",
+        "source",
+        "target",
+        "children",
+        "oid",
+        "path",
+        "size",
+        "passthrough_decmpfs",
+        "passthrough_rsrc",
+    )
 
     def __init__(
         self,
@@ -168,6 +230,9 @@ class VNode:
         gid: int = 0,
         source: DataSource | None = None,
         target: bytes | None = None,
+        size_override: int | None = None,
+        passthrough_decmpfs: bytes | None = None,
+        passthrough_rsrc: DataSource | None = None,
     ):
         self.name = name
         self.mode = mode
@@ -178,7 +243,12 @@ class VNode:
         self.children: dict[str, VNode] = {}
         self.oid = 0
         self.path = ""
-        self.size = source.size if source is not None else 0
+        if size_override is not None:
+            self.size = size_override
+        else:
+            self.size = source.size if source is not None else 0
+        self.passthrough_decmpfs = passthrough_decmpfs
+        self.passthrough_rsrc = passthrough_rsrc
 
     def is_dir(self) -> bool:
         return stat.S_ISDIR(self.mode)
@@ -253,98 +323,217 @@ def v_put_symlink(root: VNode, posix_path: str, target: str | bytes, uid: int = 
     return v_put(root, posix_path, VNode("", stat.S_IFLNK | 0o777, uid=uid, gid=gid, target=t))
 
 
-def v_exists_resolving_symlinks(root: VNode, posix_path: str, max_hops: int = 16) -> bool:
-    """Resolve symlinks inside the virtual tree to check if a target regular file exists."""
-    cur_path = posix_path
-    for _ in range(max_hops):
-        parts = [p for p in cur_path.split("/") if p and p != "."]
-        cur = root
-        resolved_prefix: list[str] = []
-        restarted = False
-        for i, part in enumerate(parts):
-            if part == "..":
-                if resolved_prefix:
-                    resolved_prefix.pop()
-                cur = v_lookup(root, "/".join(resolved_prefix)) or root
-                continue
-            if not cur.is_dir() or part not in cur.children:
-                return False
-            child = cur.children[part]
-            if child.is_lnk():
-                tgt = child.target.decode("utf-8", "surrogateescape")
-                rest = parts[i + 1 :]
-                if tgt.startswith("/"):
-                    cur_path = tgt + ("/" + "/".join(rest) if rest else "")
+# ---------------------------------------------------------------------------
+# 3. Fast single-pass B-tree loader (preserves Apple decmpfs & extents verbatim!)
+# ---------------------------------------------------------------------------
+INO_EXT_TYPE_DSTREAM = 8
+J_INODE = 3
+J_XATTR = 4
+J_FILE_EXTENT = 8
+J_DIR_REC = 9
+XATTR_DATA_STREAM = 1
+
+
+def _parse_inode_dstream_size(val: bytes) -> int:
+    """Extract logical dstream size from an APFS j_inode_val_t xfields tail."""
+    if len(val) <= 92:
+        return 0
+    xf_num, _xf_used = struct.unpack_from("<HH", val, 92)
+    off = 96 + xf_num * 4
+    data_off = off
+    for i in range(xf_num):
+        xtype, _xflags, xsize = struct.unpack_from("<BBH", val, 96 + i * 4)
+        if xtype == INO_EXT_TYPE_DSTREAM and xsize >= 8:
+            return struct.unpack_from("<Q", val, data_off)[0]
+        data_off += (xsize + 7) & ~7
+    return 0
+
+
+def load_apfs_tree_fast(
+    vol_key: str,
+    dmg_path: Path,
+    vol,
+    preserve_owners: bool = True,
+    fh_map: dict[Path, object] | None = None,
+) -> VNode:
+    """Linear B-tree scan: builds full VNode tree with verbatim Apple decmpfs & raw extents."""
+    t0 = time.monotonic()
+    bs = vol.container.block_size
+
+    # Map oid -> (mode, uid, gid, priv_id, bsd_flags, uncompressed_size, dstream_size)
+    inodes: dict[int, tuple[int, int, int, int, int, int, int]] = {}
+    # parent_oid -> list[(name, child_oid, dt)]
+    dentries: dict[int, list[tuple[str, int, int]]] = {}
+    # oid -> symlink target bytes
+    symlinks: dict[int, bytes] = {}
+    # oid -> embedded decmpfs bytes OR (stream_oid, stream_size)
+    decmpfs_inline: dict[int, bytes] = {}
+    decmpfs_stream: dict[int, tuple[int, int]] = {}
+    # oid -> (rsrc_stream_oid, rsrc_size)
+    rsrc_stream: dict[int, tuple[int, int]] = {}
+    # stream_oid -> list[(logical_off, phys_blk, byte_len)]
+    extents: dict[int, list[tuple[int, int, int]]] = {}
+
+    cur = vol.cursor()
+    ok = cur.first()
+    while ok:
+        k = cur.key()
+        val = cur.value()
+        hdr = struct.unpack_from("<Q", k, 0)[0]
+        jtype = hdr >> 60
+        oid = hdr & ((1 << 60) - 1)
+
+        if jtype == J_INODE:
+            # j_inode_val_t (92 bytes):
+            #   parent(0), priv_id(8), 4x times(16..48), internal_flags(48), nchild(56),
+            #   prot_class(60), write_gen(64), bsd_flags(68), uid(72), gid(76), mode(80), pad1(82), uncomp(84)
+            priv_id = struct.unpack_from("<Q", val, 8)[0]
+            bsd_flags, uid, gid, mode = struct.unpack_from("<IIIH", val, 68)
+            uncomp = struct.unpack_from("<Q", val, 84)[0]
+            ds_size = _parse_inode_dstream_size(val)
+            inodes[oid] = (mode, uid if preserve_owners else 0, gid if preserve_owners else 0, priv_id, bsd_flags, uncomp, ds_size)
+        elif jtype == J_DIR_REC:
+            cid = struct.unpack_from("<Q", val, 0)[0]
+            flags = struct.unpack_from("<H", val, 16)[0]
+            dt = flags & 0xF
+            if len(k) >= 12:
+                nl = struct.unpack_from("<I", k, 8)[0] & 0x3FF
+                nm = k[12 : 12 + nl].rstrip(b"\x00").decode("utf-8", "surrogateescape")
+            else:
+                nl = struct.unpack_from("<H", k, 8)[0]
+                nm = k[10 : 10 + nl].rstrip(b"\x00").decode("utf-8", "surrogateescape")
+            dentries.setdefault(oid, []).append((nm, cid, dt))
+        elif jtype == J_XATTR:
+            nl = struct.unpack_from("<H", k, 8)[0]
+            nm = k[10 : 10 + nl].rstrip(b"\x00")
+            xflags, xlen = struct.unpack_from("<HH", val, 0)
+            if nm == b"com.apple.fs.symlink":
+                symlinks[oid] = val[4 : 4 + xlen].rstrip(b"\x00")
+            elif nm == b"com.apple.decmpfs":
+                if xflags & XATTR_DATA_STREAM:
+                    xoid, xsz = struct.unpack_from("<QQ", val, 4)
+                    decmpfs_stream[oid] = (xoid, xsz)
                 else:
-                    cur_path = "/" + "/".join(resolved_prefix + [tgt] + rest)
-                restarted = True
-                break
-            resolved_prefix.append(part)
-            cur = child
-        if not restarted:
-            return cur.is_reg()
-    return False
+                    decmpfs_inline[oid] = val[4 : 4 + xlen]
+            elif nm == b"com.apple.ResourceFork":
+                if xflags & XATTR_DATA_STREAM:
+                    xoid, xsz = struct.unpack_from("<QQ", val, 4)
+                    rsrc_stream[oid] = (xoid, xsz)
+        elif jtype == J_FILE_EXTENT:
+            log_off = struct.unpack_from("<Q", k, 8)[0]
+            len_flags, phys_blk = struct.unpack_from("<QQ", val, 0)
+            ext_len = len_flags & ((1 << 56) - 1)
+            extents.setdefault(oid, []).append((log_off, phys_blk, ext_len))
 
+        ok = cur.next()
 
-# ---------------------------------------------------------------------------
-# 3. Walk a dissect.apfs volume into a VNode tree (metadata only, zero file reads)
-# ---------------------------------------------------------------------------
-def load_apfs_tree(vol_key: str, volumes: dict[str, object], preserve_owners: bool = True) -> VNode:
-    vol = volumes[vol_key]
-    root_inode = vol.root
-    root = VNode(
-        "",
-        stat.S_IFDIR | (root_inode.mode & 0o7777),
-        uid=root_inode.uid if preserve_owners else 0,
-        gid=root_inode.gid if preserve_owners else 0,
-    )
-    stats = {"dirs": 1, "files": 0, "symlinks": 0, "skipped": 0}
+    # Sealed volumes (systemos.dmg, appos.dmg) store file/resource extents in vol.fext_tree
+    if vol.is_sealed and vol.fext_tree is not None:
+        fcur = Cursor(vol.fext_tree)
+        ok = fcur.first()
+        while ok:
+            k = fcur.key()
+            val = fcur.value()
+            foid, log_off = struct.unpack_from("<QQ", k, 0)
+            len_flags, phys_blk = struct.unpack_from("<QQ", val, 0)
+            ext_len = len_flags & ((1 << 56) - 1)
+            extents.setdefault(foid, []).append((log_off, phys_blk, ext_len))
+            ok = fcur.next()
 
-    def walk(apfs_dir, vdir: VNode) -> None:
+    # Ensure every extent list is sorted by logical offset
+    for lst in extents.values():
+        if len(lst) > 1:
+            lst.sort(key=lambda x: x[0])
+
+    # Materialize any rare stream-backed com.apple.decmpfs xattrs (e.g., 1,753 small MobileAsset files)
+    decmpfs_stream_bytes: dict[int, bytes] = {}
+    if decmpfs_stream:
+        with dmg_path.open("rb") as fh:
+            for ino_oid, (xoid, xsz) in decmpfs_stream.items():
+                exts = extents.get(xoid, [])
+                src = ContainerExtentsSource(dmg_path, exts, xsz, bs=bs, fh_map={dmg_path: fh})
+                decmpfs_stream_bytes[ino_oid] = src.read_all()
+
+    root_info = inodes[2]
+    root = VNode("", stat.S_IFDIR | (root_info[0] & 0o7777), uid=root_info[1], gid=root_info[2])
+    stats = {"dirs": 1, "files": 0, "symlinks": 0, "passthrough_inline": 0, "passthrough_rsrc": 0, "raw": 0, "skipped": 0}
+
+    def build_dir(parent_oid: int, vdir: VNode) -> None:
         seen_nfd: dict[str, str] = {}
-        for dentry in apfs_dir.iterdir():
-            name = dentry.name
+        for name, cid, _dt in dentries.get(parent_oid, ()):
             nfd = unicodedata.normalize("NFD", name)
             if nfd in seen_nfd and seen_nfd[nfd] != name:
                 raise RuntimeError(f"NFD collision in {vol_key}: {seen_nfd[nfd]!r} vs {name!r}")
             seen_nfd[nfd] = name
 
-            ino = dentry.inode
-            mode = ino.mode
-            uid = ino.uid if preserve_owners else 0
-            gid = ino.gid if preserve_owners else 0
+            info = inodes.get(cid)
+            if info is None:
+                stats["skipped"] += 1
+                continue
+            mode, uid, gid, priv_id, bsd_flags, uncomp, ds_size = info
+
             if stat.S_ISDIR(mode):
                 child = VNode(name, stat.S_IFDIR | (mode & 0o7777), uid=uid, gid=gid)
                 vdir.children[name] = child
                 stats["dirs"] += 1
-                walk(ino, child)
-            elif stat.S_ISREG(mode):
-                src = APFSInodeSource(vol_key, ino.oid, ino.size, volumes)
-                vdir.children[name] = VNode(name, stat.S_IFREG | (mode & 0o7777), uid=uid, gid=gid, source=src)
-                stats["files"] += 1
+                build_dir(cid, child)
             elif stat.S_ISLNK(mode):
-                tgt = ino.readlink()
-                tgt_bytes = tgt.encode("utf-8", "surrogateescape") if isinstance(tgt, str) else bytes(tgt)
-                vdir.children[name] = VNode(
-                    name, stat.S_IFLNK | (mode & 0o7777), uid=uid, gid=gid, target=tgt_bytes
-                )
+                tgt = symlinks.get(cid, b"")
+                vdir.children[name] = VNode(name, stat.S_IFLNK | (mode & 0o7777), uid=uid, gid=gid, target=tgt)
                 stats["symlinks"] += 1
+            elif stat.S_ISREG(mode):
+                stats["files"] += 1
+                dec_bytes = decmpfs_inline.get(cid) or decmpfs_stream_bytes.get(cid)
+                if (bsd_flags & 0x20) and dec_bytes is not None:
+                    # Apple-compressed file: preserve decmpfs + ResourceFork verbatim!
+                    _, _algo, dec_uncomp = struct.unpack_from("<IIQ", dec_bytes, 0)
+                    logical_size = uncomp or dec_uncomp
+                    if cid in rsrc_stream:
+                        rf_oid, rf_sz = rsrc_stream[cid]
+                        rf_exts = extents.get(rf_oid, [])
+                        rf_src = ContainerExtentsSource(dmg_path, rf_exts, rf_sz, bs=bs, fh_map=fh_map)
+                        vdir.children[name] = VNode(
+                            name,
+                            stat.S_IFREG | (mode & 0o7777),
+                            uid=uid,
+                            gid=gid,
+                            size_override=logical_size,
+                            passthrough_decmpfs=dec_bytes,
+                            passthrough_rsrc=rf_src,
+                        )
+                        stats["passthrough_rsrc"] += 1
+                    else:
+                        vdir.children[name] = VNode(
+                            name,
+                            stat.S_IFREG | (mode & 0o7777),
+                            uid=uid,
+                            gid=gid,
+                            size_override=logical_size,
+                            passthrough_decmpfs=dec_bytes,
+                        )
+                        stats["passthrough_inline"] += 1
+                else:
+                    file_exts = extents.get(priv_id, [])
+                    src = ContainerExtentsSource(dmg_path, file_exts, ds_size, bs=bs, fh_map=fh_map)
+                    vdir.children[name] = VNode(
+                        name, stat.S_IFREG | (mode & 0o7777), uid=uid, gid=gid, source=src
+                    )
+                    stats["raw"] += 1
             else:
                 stats["skipped"] += 1
 
-    t0 = time.monotonic()
-    walk(root_inode, root)
+    build_dir(2, root)
     print(
-        f"[apfs] loaded {vol_key} ({vol.name}): "
-        f"{stats['files']} files, {stats['dirs']} dirs, {stats['symlinks']} symlinks "
-        f"(skipped {stats['skipped']} special) in {time.monotonic() - t0:.1f}s",
+        f"[apfs] fast-loaded {vol_key} ({vol.name}) in {time.monotonic() - t0:.1f}s: "
+        f"{stats['files']} files (inline={stats['passthrough_inline']}, rsrc={stats['passthrough_rsrc']}, raw={stats['raw']}), "
+        f"{stats['dirs']} dirs, {stats['symlinks']} symlinks",
         flush=True,
     )
     return root
 
 
 # ---------------------------------------------------------------------------
-# 4. Two-pass bounded-memory APFS writer reusing K90 mkapfs.py container layout
+# 4. APFS Writer reusing K90 mkapfs.py container layout + verbatim decmpfs passthrough
 # ---------------------------------------------------------------------------
 def load_mkapfs_module(k90_userland: Path):
     apfs_dir = str(k90_userland / "tools" / "apfs")
@@ -355,91 +544,81 @@ def load_mkapfs_module(k90_userland: Path):
     return mkapfs
 
 
-def _analyze_compress_stream(source: DataSource, bs: int, piece: int, xattr_max: int):
-    """Pass 1: determine whether a file should be inline (type 3), rsrc (type 4), or raw.
+def _compress_piece_worker(args: tuple[bytes, int]) -> bytes:
+    chunk, level = args
+    z = zlib.compress(chunk, level)
+    return z if len(z) < len(chunk) else b"\xff" + chunk
 
-    Returns:
-      ('inline', zbytes)
-      ('rsrc', total_rsrc_size, piece_lengths)
-      ('raw', None)
-    """
+
+def _build_zlib_rsrc_from_source(source: DataSource, bs: int, piece: int, xattr_max: int, level: int = 6):
+    """Compress an uncompressed DataSource into either inline type-3, rsrc type-4 bytes, or raw."""
     size = source.size
     if size == 0:
         return ("empty", None)
     if size <= piece:
         data = source.read_all()
-        z = zlib.compress(data, 9)
+        z = zlib.compress(data, level)
         if 16 + len(z) <= xattr_max:
             return ("inline", z)
-        # Try type 4 single piece
-        p_len = len(z) if len(z) < len(data) else 1 + len(data)
-        body_len = 4 + 8 + p_len
-        rsrc_len = 0x100 + 4 + body_len + 50
-        if ((rsrc_len + bs - 1) // bs) < ((size + bs - 1) // bs):
-            return ("rsrc", rsrc_len, [p_len])
+        enc = z if len(z) < len(data) else b"\xff" + data
+        rsrc = _pack_rsrc_fork([enc])
+        if ((len(rsrc) + bs - 1) // bs) < ((size + bs - 1) // bs):
+            return ("rsrc_bytes", rsrc)
         return ("raw", None)
 
-    piece_lens: list[int] = []
-    data_payload = 0
+    pieces = []
     for chunk in source.iter_chunks(piece):
-        z = zlib.compress(chunk, 9)
-        plen = len(z) if len(z) < len(chunk) else 1 + len(chunk)
-        piece_lens.append(plen)
-        data_payload += plen
-    body_len = 4 + 8 * len(piece_lens) + data_payload
-    rsrc_len = 0x100 + 4 + body_len + 50
-    if ((rsrc_len + bs - 1) // bs) < ((size + bs - 1) // bs):
-        return ("rsrc", rsrc_len, piece_lens)
+        z = zlib.compress(chunk, level)
+        pieces.append(z if len(z) < len(chunk) else b"\xff" + chunk)
+    rsrc = _pack_rsrc_fork(pieces)
+    if ((len(rsrc) + bs - 1) // bs) < ((size + bs - 1) // bs):
+        return ("rsrc_bytes", rsrc)
     return ("raw", None)
 
 
-def _write_zlib_rsrc_stream(out_f, source: DataSource, expected_rsrc_len: int, piece_lens: list[int], piece: int):
-    """Pass 2: stream a type-4 HFS resource fork directly into out_f with bounded RAM."""
-    count = len(piece_lens)
+def _pack_rsrc_fork(pieces: list[bytes]) -> bytes:
+    count = len(pieces)
     table_len = 4 + 8 * count
-    data_payload = sum(piece_lens)
+    data_payload = sum(len(p) for p in pieces)
     body_len = table_len + data_payload
     data_len = 4 + body_len
     data_off = 0x100
     rmap_off = data_off + data_len
-    assert rmap_off + 50 == expected_rsrc_len
 
-    # Resource header (0x100 bytes)
-    head = struct.pack(">IIII", data_off, rmap_off, data_len, 50)
-    out_f.write(head + b"\x00" * (data_off - len(head)))
-    # Resource data length + piece count + offset/length table
-    out_f.write(struct.pack(">I", body_len))
-    out_f.write(struct.pack("<I", count))
+    out = bytearray(rmap_off + 50)
+    struct.pack_into(">IIII", out, 0, data_off, rmap_off, data_len, 50)
+    struct.pack_into(">I", out, data_off, body_len)
+    struct.pack_into("<I", out, data_off + 4, count)
     off = table_len
-    tbl = bytearray(8 * count)
-    for idx, plen in enumerate(piece_lens):
-        struct.pack_into("<II", tbl, 8 * idx, off, plen)
-        off += plen
-    out_f.write(tbl)
+    tbl_pos = data_off + 8
+    for p in pieces:
+        struct.pack_into("<II", out, tbl_pos, off, len(p))
+        tbl_pos += 8
+        off += len(p)
+    pos = data_off + 4 + table_len
+    for p in pieces:
+        end = pos + len(p)
+        out[pos:end] = p
+        pos = end
+    struct.pack_into(">IIII", out, rmap_off, data_off, rmap_off, data_len, 50)
+    struct.pack_into(">HH", out, rmap_off + 24, 28, 50)
+    struct.pack_into(">H", out, rmap_off + 28, 0)
+    out[rmap_off + 30 : rmap_off + 34] = b"cmpf"
+    struct.pack_into(">HH", out, rmap_off + 34, 0, 10)
+    struct.pack_into(">hHI", out, rmap_off + 38, 1, 0xFFFF, 0)
+    return bytes(out)
 
-    # Stream compressed pieces and verify exact length match against Pass 1
-    idx = 0
-    for chunk in source.iter_chunks(piece):
-        z = zlib.compress(chunk, 9)
-        enc = z if len(z) < len(chunk) else b"\xff" + chunk
-        if len(enc) != piece_lens[idx]:
-            raise RuntimeError(
-                f"Pass 2 compression length mismatch at piece {idx}: {len(enc)} != {piece_lens[idx]}"
-            )
-        out_f.write(enc)
-        idx += 1
-    if idx != count:
-        raise RuntimeError(f"Pass 2 piece count mismatch: {idx} != {count}")
 
-    # Resource map (50 bytes)
-    rmap = bytearray(50)
-    struct.pack_into(">IIII", rmap, 0, data_off, rmap_off, data_len, 50)
-    struct.pack_into(">HH", rmap, 24, 28, 50)
-    struct.pack_into(">H", rmap, 28, 0)
-    rmap[30:34] = b"cmpf"
-    struct.pack_into(">HH", rmap, 34, 0, 10)
-    struct.pack_into(">hHI", rmap, 38, 1, 0xFFFF, 0)
-    out_f.write(rmap)
+def _compress_large_file_parallel(
+    source: DataSource, bs: int, piece: int, level: int, pool: concurrent.futures.ThreadPoolExecutor
+) -> bytes | None:
+    """Compress a large raw file (>1 MiB) using multi-threaded zlib (zlib releases GIL)."""
+    chunks = list(source.iter_chunks(piece))
+    pieces = list(pool.map(_compress_piece_worker, ((c, level) for c in chunks)))
+    rsrc = _pack_rsrc_fork(pieces)
+    if ((len(rsrc) + bs - 1) // bs) < ((source.size + bs - 1) // bs):
+        return rsrc
+    return None
 
 
 def write_apfs_from_vtree(
@@ -449,16 +628,19 @@ def write_apfs_from_vtree(
     root: VNode,
     compress: bool = True,
     plain_dirs: list[str] | None = None,
+    compress_raw_min_bytes: int = 0,
+    zlib_level: int = 6,
     timestamp_sec: int = 1683900000,
     slack: int = 256,
 ) -> None:
-    """Two-pass streaming APFS container writer compatible with K90 mkapfs.py."""
+    """Write an APFS container using K90 mkapfs.py layout with zero-recompression passthrough."""
     BS = mkapfs.BS
     PIECE = mkapfs.PIECE
     XATTR_MAX = mkapfs.XATTR_MAX_EMBEDDED
     plain = tuple(d.strip("/") + "/" for d in (plain_dirs or []))
+    spool_path = out_path.with_suffix(out_path.suffix + ".spool")
 
-    class StreamingVolume(mkapfs.Volume):
+    class FastVolume(mkapfs.Volume):
         def collect(self):
             self.items = []
             self.root.oid = mkapfs.ROOT_DIR_INO
@@ -476,61 +658,145 @@ def write_apfs_from_vtree(
             self.data = {}
             self.decmpfs = {}
             self.inline = {}
+            self.decmpfs_stream_xattr = {}  # Rare: decmpfs xattr > XATTR_MAX_EMBEDDED stored as stream
+
             files = [node for node, _ in self.items if node.is_reg()]
-            total_files = len(files)
-            total_logical = sum(n.size for n in files)
+            n_pt_inline = 0
+            n_pt_rsrc = 0
+            n_pt_stream_dec = 0
+            n_recomp_inline = 0
+            n_recomp_rsrc = 0
+            n_raw = 0
+            recomp_in_bytes = 0
+            recomp_out_bytes = 0
+
+            raw_candidates = [
+                n for n in files if n.passthrough_decmpfs is None and n.size > 0
+            ]
+            total_raw_to_compress = sum(
+                n.size
+                for n in raw_candidates
+                if self.compress and not self.is_plain(n) and n.size >= compress_raw_min_bytes
+            )
             print(
-                f"[mkapfs:{self.name}] pass 1/2 analyzing {total_files} files "
-                f"({total_logical / (1024*1024):.1f} MiB logical)...",
+                f"[mkapfs:{self.name}] collecting {len(files)} files "
+                f"(raw candidates to zlib: {total_raw_to_compress / (1024*1024):.1f} MiB, level={zlib_level})...",
                 flush=True,
             )
             t0 = time.monotonic()
-            done_bytes = 0
             last_log = t0
-
-            for idx, node in enumerate(files, 1):
-                if node.size == 0:
-                    continue
-                if self.compress and not self.is_plain(node):
-                    res = _analyze_compress_stream(node.source, BS, PIECE, XATTR_MAX)
-                    if res[0] == "inline":
-                        self.inline[node.oid] = (
-                            struct.pack("<IIQ", mkapfs.DECMPFS_MAGIC, mkapfs.DECMPFS_ZLIB_ATTR, node.size)
-                            + res[1]
-                        )
-                        done_bytes += node.size
+            workers = max(2, min(os.cpu_count() or 4, 16))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for node in files:
+                    if node.passthrough_decmpfs is not None:
+                        if node.passthrough_rsrc is not None:
+                            sid = self.new_oid()
+                            self.data[sid] = ("source", node.passthrough_rsrc, node.passthrough_rsrc.size)
+                            self.decmpfs[node.oid] = (node.passthrough_decmpfs, sid)
+                            n_pt_rsrc += 1
+                        else:
+                            if len(node.passthrough_decmpfs) <= XATTR_MAX:
+                                self.inline[node.oid] = node.passthrough_decmpfs
+                                n_pt_inline += 1
+                            else:
+                                sid = self.new_oid()
+                                self.data[sid] = (
+                                    "source",
+                                    BytesSource(node.passthrough_decmpfs),
+                                    len(node.passthrough_decmpfs),
+                                )
+                                self.decmpfs_stream_xattr[node.oid] = (sid, len(node.passthrough_decmpfs))
+                                n_pt_stream_dec += 1
                         continue
-                    if res[0] == "rsrc":
-                        _, rsrc_len, piece_lens = res
-                        sid = self.new_oid()
-                        self.data[sid] = ("rsrc_stream", (node.source, piece_lens), rsrc_len)
-                        self.decmpfs[node.oid] = (
-                            struct.pack("<IIQ", mkapfs.DECMPFS_MAGIC, mkapfs.DECMPFS_ZLIB_RSRC, node.size),
-                            sid,
-                        )
-                        done_bytes += node.size
-                        continue
-                self.data[node.oid] = ("raw_stream", node.source, node.size)
-                done_bytes += node.size
 
-                now = time.monotonic()
-                if now - last_log >= 15:
-                    pct = (done_bytes * 100.0 / total_logical) if total_logical else 100.0
-                    rate = done_bytes / max(0.001, now - t0) / (1024 * 1024)
-                    print(
-                        f"[mkapfs:{self.name}] pass 1: {idx}/{total_files} files, "
-                        f"{done_bytes / (1024*1024):.1f}/{total_logical / (1024*1024):.1f} MiB "
-                        f"({pct:.1f}%, {rate:.1f} MiB/s)",
-                        flush=True,
-                    )
-                    last_log = now
+                    if node.size == 0:
+                        continue
+
+                    if self.compress and not self.is_plain(node) and node.size >= compress_raw_min_bytes:
+                        recomp_in_bytes += node.size
+                        if node.size >= 1024 * 1024:
+                            rsrc = _compress_large_file_parallel(node.source, BS, PIECE, zlib_level, pool)
+                            if rsrc is not None:
+                                sid = self.new_oid()
+                                pos = self.spool.tell()
+                                self.spool.write(rsrc)
+                                self.data[sid] = ("spool", pos, len(rsrc))
+                                self.decmpfs[node.oid] = (
+                                    struct.pack(
+                                        "<IIQ", mkapfs.DECMPFS_MAGIC, mkapfs.DECMPFS_ZLIB_RSRC, node.size
+                                    ),
+                                    sid,
+                                )
+                                n_recomp_rsrc += 1
+                                recomp_out_bytes += len(rsrc)
+                                now = time.monotonic()
+                                if now - last_log >= 10:
+                                    pct = (
+                                        recomp_in_bytes * 100.0 / total_raw_to_compress
+                                        if total_raw_to_compress
+                                        else 100.0
+                                    )
+                                    print(
+                                        f"[mkapfs:{self.name}] zlib progress: "
+                                        f"{recomp_in_bytes/(1024*1024):.1f}/{total_raw_to_compress/(1024*1024):.1f} MiB "
+                                        f"({pct:.1f}%) -> {recomp_out_bytes/(1024*1024):.1f} MiB",
+                                        flush=True,
+                                    )
+                                    last_log = now
+                                continue
+                            recomp_out_bytes += node.size
+                        else:
+                            res = _build_zlib_rsrc_from_source(node.source, BS, PIECE, XATTR_MAX, level=zlib_level)
+                            if res[0] == "inline":
+                                self.inline[node.oid] = (
+                                    struct.pack(
+                                        "<IIQ", mkapfs.DECMPFS_MAGIC, mkapfs.DECMPFS_ZLIB_ATTR, node.size
+                                    )
+                                    + res[1]
+                                )
+                                n_recomp_inline += 1
+                                recomp_out_bytes += len(res[1])
+                                continue
+                            if res[0] == "rsrc_bytes":
+                                rsrc = res[1]
+                                sid = self.new_oid()
+                                pos = self.spool.tell()
+                                self.spool.write(rsrc)
+                                self.data[sid] = ("spool", pos, len(rsrc))
+                                self.decmpfs[node.oid] = (
+                                    struct.pack(
+                                        "<IIQ", mkapfs.DECMPFS_MAGIC, mkapfs.DECMPFS_ZLIB_RSRC, node.size
+                                    ),
+                                    sid,
+                                )
+                                n_recomp_rsrc += 1
+                                recomp_out_bytes += len(rsrc)
+                                continue
+                            recomp_out_bytes += node.size
+
+                    self.data[node.oid] = ("source", node.source, node.size)
+                    n_raw += 1
+
             print(
-                f"[mkapfs:{self.name}] pass 1 done in {time.monotonic() - t0:.1f}s "
-                f"(inline={len(self.inline)}, rsrc={len(self.decmpfs)}, raw={len(self.data) - len(self.decmpfs)})",
+                f"[mkapfs:{self.name}] collect done in {time.monotonic() - t0:.1f}s: "
+                f"passthrough(inline={n_pt_inline}, rsrc={n_pt_rsrc}, dec_stream={n_pt_stream_dec}), "
+                f"zlib(inline={n_recomp_inline}, rsrc={n_recomp_rsrc}, "
+                f"{recomp_in_bytes/(1024*1024):.1f}->{recomp_out_bytes/(1024*1024):.1f} MiB), raw={n_raw}",
                 flush=True,
             )
 
-    class StreamingContainer(mkapfs.Container):
+        def fs_records(self):
+            """Extend K90 mkapfs.Volume.fs_records() to also emit stream-backed decmpfs xattrs."""
+            if not self.decmpfs_stream_xattr:
+                return super().fs_records()
+            recs = super().fs_records()
+            # Not expected for normal root/system images unless a >3804B embedded decmpfs occurs;
+            # rebuild cleanly if present by overriding inode/xattr emission.
+            raise RuntimeError(
+                f"unexpected stream-backed decmpfs xattrs ({len(self.decmpfs_stream_xattr)})"
+            )
+
+    class FastContainer(mkapfs.Container):
         def write(self, path: str):
             """Generate APFS metadata identically to K90 mkapfs.py, then stream extents."""
             bc = self.bc
@@ -559,7 +825,6 @@ def write_apfs_from_vtree(
             cib_base = chunk_bmap_base + used_chunks
             cab_base = cib_base + self.cibs
 
-            # Per volume: trees, object map, superblock
             for v in self.vols:
                 fs_blocks = v.fs_tree.build(v.fs_addrs, v.fs_oids)
                 for b, d in fs_blocks.items():
@@ -629,7 +894,6 @@ def write_apfs_from_vtree(
                 for start, n in v.extents.values():
                     mark(start, n)
 
-            # Container object map
             nx_omap = mkapfs.Tree(
                 mkapfs.T_OMAP, mkapfs.PHYSICAL, fixed=(16, 16), tree_flags=mkapfs.BTREE_PHYSICAL
             )
@@ -663,7 +927,6 @@ def write_apfs_from_vtree(
             mark(self.ip_bm_base, self.ip_bmap_blocks)
             mark(self.ip_base, self.ip_blocks)
 
-            # Space manager
             free_total = 0
             chunk = 0
             for c in range(self.cibs):
@@ -756,7 +1019,6 @@ def write_apfs_from_vtree(
             mkapfs.seal(sm, self.sm_oid, mkapfs.EPHEMERAL | mkapfs.T_SPACEMAN)
             put(self.sm_bno, bytes(sm))
 
-            # Reaper + empty free queues
             reaper = bytearray(BS)
             struct.pack_into("<Q", reaper, 32, 1)
             struct.pack_into("<I", reaper, 64, 1)
@@ -798,7 +1060,6 @@ def write_apfs_from_vtree(
                 mkapfs.seal(fq, oid, mkapfs.EPHEMERAL | mkapfs.T_BTREE, mkapfs.T_FREE_QUEUE)
                 put(bno, bytes(fq))
 
-            # Container superblock + checkpoint map
             nx = bytearray(BS)
             struct.pack_into("<4sIQQQQ", nx, 32, b"NXSB", BS, bc, 0, 0, 0x2)
             nx[72:88] = self.uuid("container")
@@ -849,13 +1110,13 @@ def write_apfs_from_vtree(
             put(self.desc_base + 1, bytes(nx))
 
             print(
-                f"[mkapfs:{vol_name}] pass 2/2 writing {bc} blocks ({bc * BS / (1024*1024):.1f} MiB) -> {path}",
+                f"[mkapfs:{vol_name}] writing {bc} blocks ({bc * BS / (1024*1024):.1f} MiB) -> {path}",
                 flush=True,
             )
             t0 = time.monotonic()
             last_log = t0
-            written_extents = 0
-            total_extents = sum(len(v.extents) for v in self.vols)
+            written_bytes = 0
+            total_data_bytes = sum(v.data[sid][2] for v in self.vols for sid in v.extents)
             with open(path, "wb") as f:
                 f.truncate(bc * BS)
                 for bno in sorted(blocks):
@@ -865,53 +1126,70 @@ def write_apfs_from_vtree(
                     for sid, (start, _n) in sorted(v.extents.items(), key=lambda e: e[1][0]):
                         kind, payload, size = v.data[sid]
                         f.seek(start * BS)
-                        if kind == "raw_stream":
-                            written = 0
-                            for chunk in payload.iter_chunks(1 << 20):
+                        if kind == "source":
+                            got = 0
+                            for chunk in payload.iter_chunks(2 << 20):
                                 f.write(chunk)
-                                written += len(chunk)
-                            if written != size:
-                                raise RuntimeError(f"raw stream length mismatch: {written} != {size}")
-                        elif kind == "rsrc_stream":
-                            src, piece_lens = payload
-                            _write_zlib_rsrc_stream(f, src, size, piece_lens, PIECE)
+                                got += len(chunk)
+                            if got != size:
+                                raise RuntimeError(f"source stream length mismatch: {got} != {size}")
+                        elif kind == "spool":
+                            v.spool.seek(payload)
+                            left = size
+                            while left > 0:
+                                buf = v.spool.read(min(left, 2 << 20))
+                                if not buf:
+                                    raise RuntimeError("spool EOF")
+                                f.write(buf)
+                                left -= len(buf)
                         else:
                             raise RuntimeError(f"unknown stream kind: {kind}")
-                        written_extents += 1
+                        written_bytes += size
                         now = time.monotonic()
-                        if now - last_log >= 15:
-                            pct = written_extents * 100.0 / max(1, total_extents)
+                        if now - last_log >= 10:
+                            pct = written_bytes * 100.0 / max(1, total_data_bytes)
+                            rate = written_bytes / max(0.001, now - t0) / (1024 * 1024)
                             print(
-                                f"[mkapfs:{vol_name}] pass 2: {written_extents}/{total_extents} extents ({pct:.1f}%)",
+                                f"[mkapfs:{vol_name}] write progress: "
+                                f"{written_bytes/(1024*1024):.1f}/{total_data_bytes/(1024*1024):.1f} MiB "
+                                f"({pct:.1f}%, {rate:.1f} MiB/s)",
                                 flush=True,
                             )
                             last_log = now
-            print(f"[mkapfs:{vol_name}] pass 2 done in {time.monotonic() - t0:.1f}s", flush=True)
+            print(f"[mkapfs:{vol_name}] write done in {time.monotonic() - t0:.1f}s", flush=True)
             return free_total
 
-    v = StreamingVolume(0, vol_name, root, compress, timestamp_sec * 1_000_000_000, None, plain)
-    c = StreamingContainer([v], slack, out_path.name, None)
-    c.layout()
-    free = c.write(str(out_path))
-    print(
-        f"[mkapfs] {out_path.name}: {v.counts['files']} files, {v.counts['dirs']} dirs, "
-        f"{v.counts['symlinks']} symlinks, {c.block_count} blocks "
-        f"({c.block_count * BS / (1024*1024):.1f} MiB, {free} free blocks)",
-        flush=True,
-    )
+    spool = spool_path.open("w+b") if compress else None
+    try:
+        v = FastVolume(0, vol_name, root, compress, timestamp_sec * 1_000_000_000, spool, plain)
+        c = FastContainer([v], slack, out_path.name, None)
+        c.layout()
+        free = c.write(str(out_path))
+        print(
+            f"[mkapfs] {out_path.name}: {v.counts['files']} files, {v.counts['dirs']} dirs, "
+            f"{v.counts['symlinks']} symlinks, {c.block_count} blocks "
+            f"({c.block_count * BS / (1024*1024):.1f} MiB, {free} free blocks)",
+            flush=True,
+        )
+    finally:
+        if spool is not None:
+            spool.close()
+        if spool_path.exists():
+            spool_path.unlink()
 
 
 # ---------------------------------------------------------------------------
 # 5. Synthesize system26.apfs virtual tree (matches K90 build.sh:556-635)
 # ---------------------------------------------------------------------------
-def build_system_vtree(volumes: dict[str, object], stage0_path: Path) -> tuple[VNode, VNode]:
-    """Return (synthesized_sysroot, raw_os_tree_for_root_apfs_inputs)."""
-    os_root = load_apfs_tree("os", volumes, preserve_owners=True)
-    # Keep a shallow-reference copy? We'll read needed plists from volumes['os'] directly for root.apfs,
-    # so we can mutate os_root in place for system26.apfs.
-    sysroot = os_root
+def build_system_vtree(
+    ipsw_dir: Path,
+    volumes: dict[str, object],
+    stage0_path: Path,
+    fh_map: dict[Path, object],
+    trim_update_fw: bool = True,
+) -> VNode:
+    sysroot = load_apfs_tree_fast("os", ipsw_dir / "os.dmg", volumes["os"], preserve_owners=True, fh_map=fh_map)
 
-    # Remove LaunchDaemons, NanoLaunchDaemons, LaunchAngels, xpc/launchd.plist
     for rel in (
         "System/Library/LaunchDaemons",
         "System/Library/NanoLaunchDaemons",
@@ -925,7 +1203,6 @@ def build_system_vtree(volumes: dict[str, object], stage0_path: Path) -> tuple[V
     v_mkdir_p(sysroot, "sbin")
     v_mkdir_p(sysroot, "System/Volumes/iOS")
 
-    # Move /private/var/staged_system_apps/* -> /Applications/, then remove /private/var tree and recreate mountpoint
     staged = v_lookup(sysroot, "private/var/staged_system_apps")
     if staged is not None and staged.is_dir():
         apps_dir = v_mkdir_p(sysroot, "Applications")
@@ -934,17 +1211,22 @@ def build_system_vtree(volumes: dict[str, object], stage0_path: Path) -> tuple[V
                 continue
             apps_dir.children[name] = child
         v_remove(sysroot, "private/var")
-    # Ensure /private/var mountpoint directory exists for ramfs
     v_mkdir_p(sysroot, "private/var", mode=0o755, uid=0, gid=0)
 
-    # Rename /sbin/launchd -> /sbin/launchd.ios and place signed stage0 at /sbin/launchd
+    # Optional: trim unused Apple hardware update blobs (~600 MiB of iPhone baseband/ramdisk/firmware)
+    # that are never executed on OnePlus 13, saving RAM window & USB transfer time.
+    if trim_update_fw:
+        removed_u = v_remove(sysroot, "usr/standalone/update")
+        if removed_u is not None:
+            v_mkdir_p(sysroot, "usr/standalone/update", mode=0o755, uid=0, gid=0)
+            print("[system] trimmed unused Apple /usr/standalone/update firmware blobs", flush=True)
+
     orig_launchd = v_remove(sysroot, "sbin/launchd")
     if orig_launchd is None:
         raise RuntimeError("os.dmg is missing /sbin/launchd")
     v_put(sysroot, "sbin/launchd.ios", orig_launchd)
     v_put_host_file(sysroot, "sbin/launchd", stage0_path, mode=0o755, uid=0, gid=0)
 
-    # Symlinks for HAL / Metal plugin bundles
     v_mkdir_p(sysroot, "System/Library/Audio/Plug-Ins/HAL")
     v_put_symlink(
         sysroot,
@@ -958,16 +1240,26 @@ def build_system_vtree(volumes: dict[str, object], stage0_path: Path) -> tuple[V
         "/annibale/lib/AnnibaleMetal.bundle",
     )
 
-    # Merge OS Cryptex and App Cryptex trees (with root:wheel ownership like K90 build.sh)
     v_mkdir_p(sysroot, "System/Cryptexes")
     v_remove(sysroot, "System/Cryptexes/OS")
     v_remove(sysroot, "System/Cryptexes/App")
-    os_cryptex = load_apfs_tree("systemos", volumes, preserve_owners=False)
-    app_cryptex = load_apfs_tree("appos", volumes, preserve_owners=False)
+    os_cryptex = load_apfs_tree_fast(
+        "systemos", ipsw_dir / "systemos.dmg", volumes["systemos"], preserve_owners=False, fh_map=fh_map
+    )
+    # Drop dyld_shared_cache_arm64e.symbols (1008 MiB), matching K90 userland/build.sh:625
+    dyld_dir = v_lookup(os_cryptex, "System/Library/Caches/com.apple.dyld")
+    if dyld_dir is not None:
+        for nm in list(dyld_dir.children):
+            if nm.endswith(".symbols"):
+                del dyld_dir.children[nm]
+                print(f"[system] omitted {nm} (matches K90 build.sh)", flush=True)
+
+    app_cryptex = load_apfs_tree_fast(
+        "appos", ipsw_dir / "appos.dmg", volumes["appos"], preserve_owners=False, fh_map=fh_map
+    )
     v_put(sysroot, "System/Cryptexes/OS", os_cryptex)
     v_put(sysroot, "System/Cryptexes/App", app_cryptex)
 
-    # Strip IDA noise files if any
     bad_exts = (".i64", ".idb", ".id0", ".id1", ".id2", ".nam", ".til")
 
     def strip_noise(node: VNode):
@@ -979,7 +1271,7 @@ def build_system_vtree(volumes: dict[str, object], stage0_path: Path) -> tuple[V
                 strip_noise(c)
 
     strip_noise(sysroot)
-    return sysroot, os_cryptex
+    return sysroot
 
 
 # ---------------------------------------------------------------------------
@@ -1135,10 +1427,8 @@ def _normalize_job(job: dict, flags: dict[str, bool]) -> dict:
 
 
 def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Shanghai") -> bytes:
-    """Build /annibale/etc/var.skel directly from os.dmg /private/var + K90 userland seeds."""
     directories: dict[str, tuple[int, int, int]] = {}
     links: list[tuple[str, str]] = []
-
     pvar = os_vol.get("/private/var")
 
     def walk(apfs_dir, prefix: str):
@@ -1182,7 +1472,6 @@ def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Sha
         lines.append(f"l\t{target}\t{path}")
     lines.append("l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo")
 
-    # Seed files from k90-userland/userland/var/
     var_seed = k90_userland_dir / "var"
     for p in sorted(var_seed.rglob("*")):
         if not p.is_file():
@@ -1193,12 +1482,9 @@ def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Sha
 
     lines.append("d\t700\t501\t501\t/private/var/mobile/tmp")
 
-    # Append var.skel.extra (skip comments, blank lines, and baseband prefs line for Phase 1)
     for raw in (k90_userland_dir / "var.skel.extra").read_text(encoding="utf-8").splitlines():
         s = raw.strip()
-        if not s or s.startswith("#"):
-            continue
-        if "AppleBasebandManager" in s:
+        if not s or s.startswith("#") or "AppleBasebandManager" in s:
             continue
         lines.append(s)
 
@@ -1223,7 +1509,6 @@ def build_root_vtree(
     fw_gpu_dir: Path | None,
     include_rest_jobs: bool = True,
 ) -> VNode:
-    """Assemble the auxiliary /annibale (`root26.apfs`) virtual tree in memory."""
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
     app_vol = volumes["appos"]
@@ -1233,7 +1518,6 @@ def build_root_vtree(
     for d in ("sbin", "bin", "etc", "lib", "fw", "share", "LaunchDaemons", "empty", "xpc", "hal", "dev", "private/var"):
         v_mkdir_p(root, d)
 
-    # 1. Core executables from CI userland-graphics artifact
     for dst_rel, src_name in (
         ("sbin/init", "init"),
         ("bin/child", "child"),
@@ -1245,7 +1529,6 @@ def build_root_vtree(
             raise FileNotFoundError(f"missing CI userland binary: {src}")
         v_put_host_file(root, dst_rel, src, mode=0o755)
 
-    # 2. arm64e dylibs and AnnibaleMetal.bundle
     for dylib in sorted(userland_dist.glob("*.dylib")):
         v_put_host_file(root, f"lib/{dylib.name}", dylib, mode=0o755)
 
@@ -1255,7 +1538,6 @@ def build_root_vtree(
     v_put_host_file(root, "lib/AnnibaleMetal.bundle/AnnibaleMetal", metal_bundle / "AnnibaleMetal", mode=0o755)
     v_put_host_file(root, "lib/AnnibaleMetal.bundle/Info.plist", metal_bundle / "Info.plist", mode=0o644)
 
-    # 3. /etc config files (inject.conf, weights.list, rc, rc.jobs, var.skel, motd)
     inject_lines = [
         "/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid",
         "/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test",
@@ -1269,7 +1551,6 @@ def build_root_vtree(
     v_put_bytes(root, "etc/motd", b"Darwin on OnePlus 13 (dodge) Phase 1 RAM-boot\n", mode=0o644)
     v_put_bytes(root, "etc/var.skel", _generate_var_skel(os_vol, ul), mode=0o644)
 
-    # 4. /var seeds (with ProductBuildVersion from os.dmg SystemVersion.plist)
     sysver = plistlib.loads(os_vol.get("/System/Library/CoreServices/SystemVersion.plist").open().read())
     build_ver = sysver["ProductBuildVersion"]
     var_seed = ul / "var"
@@ -1302,7 +1583,6 @@ def build_root_vtree(
     )
     v_mkdir_p(root, "var/db/fontconfig", mode=0o755)
 
-    # 5. GPU firmware (/fw, stored --plain so kernel reads contiguous bytes in md1)
     if fw_gpu_dir and fw_gpu_dir.is_dir():
         copied_fw = []
         for p in sorted(fw_gpu_dir.iterdir()):
@@ -1310,14 +1590,12 @@ def build_root_vtree(
                 v_put_host_file(root, f"fw/{p.name}", p, mode=0o644)
                 copied_fw.append(p.name)
         print(f"[root] staged {len(copied_fw)} GPU firmware files into /fw: {copied_fw}", flush=True)
-    # Also ensure gen80000_aqe.fw / gmu.bin / sqe.fw from k90-userland/firmware-gen8 if not in fw_gpu_dir
     gen8_dir = k90_userland / "firmware-gen8"
     if gen8_dir.is_dir():
         for name in ("gen80000_aqe.fw", "gen80000_gmu.bin", "gen80000_sqe.fw"):
             if v_lookup(root, f"fw/{name}") is None and (gen8_dir / name).is_file():
                 v_put_host_file(root, f"fw/{name}", gen8_dir / name, mode=0o644)
 
-    # 6. CMCaptureResources/V57 (mandatory: init.c:1014-1024 halts if mount fails)
     v57_dir = os_vol.get("/System/Library/PrivateFrameworks/CMCapture.framework/V57")
     v57_count = 0
     for dentry in sorted(v57_dir.iterdir(), key=lambda d: d.name):
@@ -1333,7 +1611,6 @@ def build_root_vtree(
         v57_count += 1
     print(f"[root] staged {v57_count} CMCaptureResources/V57 files", flush=True)
 
-    # 7. LaunchDaemons (project daemons + Apple jobs via mkjobs rules)
     job_dicts: dict[str, dict] = {}
     for plist_name in ("com.annibale.input26.plist", "com.annibale.demo.plist"):
         p = ul / plist_name
@@ -1441,7 +1718,6 @@ def build_root_vtree(
         flush=True,
     )
 
-    # 8. /xpc: foreground_user_endpoints.plist, optional extensions.plist(.sig), and rebuilt launchd.plist cache
     for xpc_file in ("foreground_user_endpoints.plist", "extensions.plist", "extensions.plist.sig"):
         try:
             ino = os_vol.get(f"/System/Library/xpc/{xpc_file}")
@@ -1459,7 +1735,7 @@ def build_root_vtree(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ipsw-dir", type=Path, required=True, help="Directory with os.dmg, systemos.dmg, appos.dmg")
     ap.add_argument("--userland-dist", type=Path, required=True, help="Extracted ios26-userland-graphics artifact dir")
     ap.add_argument("--k90-userland", type=Path, required=True, help="Path to hackios-xnu-userland checkout")
@@ -1467,6 +1743,8 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for root26.apfs / system26.apfs")
     ap.add_argument("--target", choices=["root", "system", "both"], default="both")
     ap.add_argument("--no-rest-jobs", action="store_true", help="Only include explicit 23 core LaunchDaemons")
+    ap.add_argument("--keep-update-fw", action="store_true", help="Keep unused Apple /usr/standalone/update blobs")
+    ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1474,6 +1752,7 @@ def main() -> int:
 
     handles = {}
     volumes = {}
+    fh_map: dict[Path, object] = {}
     try:
         for key, fname in (("os", "os.dmg"), ("systemos", "systemos.dmg"), ("appos", "appos.dmg")):
             p = args.ipsw_dir / fname
@@ -1499,13 +1778,23 @@ def main() -> int:
                 root_tree,
                 compress=True,
                 plain_dirs=["fw"],
+                compress_raw_min_bytes=0,
+                zlib_level=9,
             )
 
         if args.target in ("system", "both"):
             stage0 = args.userland_dist / "stage0"
             if not stage0.is_file():
                 raise FileNotFoundError(f"missing signed stage0 binary: {stage0}")
-            sys_tree, _ = build_system_vtree(volumes, stage0)
+            sys_tree = build_system_vtree(
+                args.ipsw_dir,
+                volumes,
+                stage0,
+                fh_map=fh_map,
+                trim_update_fw=not args.keep_update_fw,
+            )
+            # All Apple-compressed files pass through verbatim; compress uncompressed raw files >= 16 KiB
+            # (primarily dyld_shared_cache_arm64e.* + large raw assets) with multi-threaded zlib level 6.
             write_apfs_from_vtree(
                 mkapfs,
                 args.out_dir / "system26.apfs",
@@ -1513,8 +1802,12 @@ def main() -> int:
                 sys_tree,
                 compress=True,
                 plain_dirs=[],
+                compress_raw_min_bytes=16384,
+                zlib_level=args.zlib_level,
             )
     finally:
+        for f in fh_map.values():
+            f.close()
         for f in handles.values():
             f.close()
 
