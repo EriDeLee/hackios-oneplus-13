@@ -13,10 +13,11 @@ What this script changes in K90's xnuloader/ tree:
      `block_start()` is a no-op under `DODGE_ZERO_WRITE`.
 4. loader_04_fault_payload_nvram.inc:
    - `nvram_fastboot_set()` / `nvram_fastboot_consume()` become no-ops.
+   - Arm the existing SM8750 watchdog on dodge before starting USB.
 5. loader_05_layout_run_kernel.inc:
    - Never passes `ufs_shared_pa=` or starts UFS block service under `DODGE_ZERO_WRITE`.
-   - Prints full EFI memory map (all descriptors, including regions < 1 MiB summary)
-     for Phase 1 24 GiB memory-bank measurement.
+   - Logs ranges of 1 MiB or more and totals by type. Shows the largest free
+     descriptor on the firmware console before USB starts.
 6. loader_06_usb_entry.inc:
    - Selects `platform_dodge` (1440x3168) under `DIRECT_DODGE_PLAT`.
    - Enters USB fastboot loop directly in `DODGE_ZERO_WRITE` mode (skips
@@ -25,6 +26,8 @@ What this script changes in K90's xnuloader/ tree:
    - Refuses `flash:boot_a`, `flash:boot_b`, `oem flash_boot`, `oem android`,
      `oem logwrite`, `oem probe`, and `reboot-fastboot` with `FAIL zero-write mode`.
    - Uses PSCI `SYSTEM_RESET` on `reboot` (just like `platform_annibale`).
+   - Reset if USB cannot start or no host command receives a reply before
+     the existing host-silence deadline. An established session stays resident.
 7. build.sh:
    - Keeps output name `loader.efi` for `-DDIRECT_DODGE_PLAT`.
 """
@@ -80,6 +83,11 @@ static const struct platform *const platforms[] = {
 
     # 2. loader_01_base_log_dt.inc: neutralize write_logs and probe_boot_a under DODGE_ZERO_WRITE
     inc01 = xdir / "loader_01_base_log_dt.inc"
+    replace_once(
+        inc01,
+        "if (ST->con_out != NULL && !screen_quiet) {",
+        "if (!screen_quiet && ST->con_out != NULL && ST->con_out->output_string != NULL) {",
+    )
     replace_once(
         inc01,
         """static void
@@ -170,6 +178,11 @@ probe_boot_a(void)
     inc04 = xdir / "loader_04_fault_payload_nvram.inc"
     replace_once(
         inc04,
+        "if (PLAT != &platform_annibale) {",
+        "if (PLAT != &platform_annibale && PLAT != &platform_dodge) {",
+    )
+    replace_once(
+        inc04,
         "if (PLAT == &platform_annibale && screen_quiet) {",
         "if ((PLAT == &platform_annibale || PLAT == &platform_dodge) && screen_quiet) {",
     )
@@ -204,6 +217,39 @@ nvram_fastboot_consume(void)
 
     # 6. loader_05_layout_run_kernel.inc: disable UFS handoff in zero-write mode
     inc05 = xdir / "loader_05_layout_run_kernel.inc"
+    replace_once(
+        inc05,
+        "static void\nprint_memory_map(void)\n{",
+        "static efi_memory_descriptor\nprint_memory_map(void)\n{\n\tefi_memory_descriptor largest = { 0 };",
+    )
+    replace_once(
+        inc05,
+        """\t\tprint("GetMemoryMap failed\\n");
+\t\treturn;
+\t}
+\tmemset(totals,""",
+        """\t\tprint("GetMemoryMap failed\\n");
+\t\treturn largest;
+\t}
+\tif (desc_size < sizeof(efi_memory_descriptor) || map_size > sizeof(map_buf) || map_size % desc_size != 0) {
+\t\tprint("invalid EFI memory map dimensions\\n");
+\t\treturn largest;
+\t}
+\tmemset(totals,""",
+    )
+    replace_once(
+        inc05,
+        "\t\tif (d->type < 16) {",
+        """\t\tif (d->type == EfiConventionalMemory && d->pages > largest.pages) {
+\t\t\tlargest = *d;
+\t\t}
+\t\tif (d->type < 16) {""",
+    )
+    replace_once(
+        inc05,
+        "\t}\n}\n\nstatic int\nchoose_window(",
+        "\t}\n\treturn largest;\n}\n\nstatic int\nchoose_window(",
+    )
     replace_once(
         inc05,
         """\tif (ufs_requested >= 2 && !hc_init()) {
@@ -281,6 +327,72 @@ ui_flush_splash_fb(void)
 
     # 7. loader_06_usb_entry.inc: zero-write entry, dodge platform, disable destructive commands
     inc06 = xdir / "loader_06_usb_entry.inc"
+    replace_once(
+        inc06,
+        "static int usb_connected;",
+        """static int usb_connected;
+#ifdef DODGE_ZERO_WRITE
+static int dodge_host_replied;
+#endif""",
+    )
+    replace_once(
+        inc06,
+        """\tif (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, &interface))) {""",
+        """\tinterface = NULL;
+\tefi_status lookup = BS->locate_protocol(&usb_guid, NULL, &interface);
+#ifdef DODGE_ZERO_WRITE
+\t/* Signal the init event once. Never retry StartEx on a partially initialized controller. */
+\tconst efi_status not_found = EFI_ERROR_BIT | 14; /* EFI_NOT_FOUND */
+\tfor (unsigned waited_ms = 0; lookup == not_found && waited_ms < 10000; waited_ms += 100) {
+\t\tif (EFI_ERROR(BS->stall(100000))) break;
+\t\tlookup = BS->locate_protocol(&usb_guid, NULL, &interface);
+\t}
+#endif
+\tif (EFI_ERROR(lookup) || interface == NULL) {""",
+    )
+    replace_once(
+        inc06,
+        "|| GOP->mode == NULL ||",
+        "|| GOP == NULL || GOP->mode == NULL ||",
+    )
+    replace_once(
+        inc06,
+        "\tusb_tx((const uint8_t *)msg, n);",
+        """#ifdef DODGE_ZERO_WRITE
+\tif (usb_tx((const uint8_t *)msg, n) == (int64_t)n) {
+\t\tdodge_host_replied = 1;
+\t}
+#else
+\tusb_tx((const uint8_t *)msg, n);
+#endif""",
+    )
+    replace_once(
+        inc06,
+        """usb_command_loop(void)
+{
+\tscreen_quiet = 1;""",
+        """usb_command_loop(void)
+{
+#ifdef DODGE_ZERO_WRITE
+\tconst uint64_t started = READ_SYSREG(CNTVCT_EL0);
+\tconst uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+#endif
+\tscreen_quiet = 1;""",
+    )
+    replace_once(
+        inc06,
+        """\t\tif (!usb_connected || firmware_fault || usb_out_lost || usb_in_lost) {
+\t\t\tramdisk_fail();""",
+        """#ifdef DODGE_ZERO_WRITE
+\t\tif (!dodge_host_replied &&
+\t\t    (freq == 0 || READ_SYSREG(CNTVCT_EL0) - started >= HOST_SILENCE_SECONDS * freq)) {
+\t\t\tprint("dodge: no fastboot handshake; restarting\\n");
+\t\t\treboot();
+\t\t}
+#endif
+\t\tif (!usb_connected || firmware_fault || usb_out_lost || usb_in_lost) {
+\t\t\tramdisk_fail();""",
+    )
     replace_once(
         inc06,
         """\t\t} else if (starts_with(cmd, "oem logwrite") && loader_slot != 'a') { /* it writes boot_a */
@@ -409,8 +521,17 @@ ui_flush_splash_fb(void)
 \tmenu_kernel_version(pi.kernel, pi.kernel_size);   /* for the menu footer: unknown without a kernel */
 #ifdef DODGE_ZERO_WRITE
 \tprint("zero-write RAM-boot mode: skipping UFS block_start, storage probe, GPT slot maintenance\\n");
-\tprint_memory_map();
-\t(void)usb_start();
+\tefi_memory_descriptor largest = print_memory_map();
+\tscreen_quiet = 0;
+\tif (largest.pages != 0) {
+\t\tprint("dodge: largest EFI free range before USB: base %x, %d MiB\\n", largest.phys_start, largest.pages >> 8);
+\t}
+\tprint("dodge: starting USB\\n");
+\tif (!usb_start()) {
+\t\tprint("dodge: USB unavailable; restarting\\n");
+\t\treboot();
+\t}
+\tscreen_quiet = 1;
 \tint menu_choice = MENU_CHOICE_FASTBOOT;
 #else
 \tblock_start();

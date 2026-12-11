@@ -77,7 +77,7 @@ jobs:
         uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
-          key: uefi-dodge-zw-${{ hashFiles('uefi/**') }}
+          key: uefi-dodge-zw-${{ hashFiles('repo/uefi/**') }}
 
       - name: Build zero-write OnePlus 13 UEFI (dodgePkg)
         run: |
@@ -89,9 +89,15 @@ jobs:
             # Always re-verify zero-write invariants before building
             grep -q "^# \[zero-write\].*UFSDxe/UFSDxe.inf" Mu-Silicium/Platforms/OnePlus/dodgePkg/Include/DXE.inc
             grep -q "^# \[zero-write\].*UFSDxe/UFSDxe.inf" Mu-Silicium/Platforms/OnePlus/dodgePkg/Include/APRIORI.inc
-            ! grep -En "WriteBlocks|FlushBlocks|XNU_LOG_PARTITION|rawdump" \
-              Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c \
-              Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h
+            stage0=Silicon/Silicium/SiliciumPkg/Library/BootManagerLib
+            for source in XnuLoader.c XnuLoader.h; do
+              cmp "repo/uefi/files/$stage0/$source" "Mu-Silicium/$stage0/$source"
+            done
+            if grep -En "WriteBlocks|FlushBlocks|XNU_LOG_PARTITION|rawdump" \
+                "Mu-Silicium/$stage0/XnuLoader.c" "Mu-Silicium/$stage0/XnuLoader.h"; then
+              echo "Storage write reference in zero-write stage 0" >&2
+              exit 1
+            fi
 
             python3 -m venv uefi-venv
             uefi-venv/bin/pip -q install -r Mu-Silicium/pip-requirements.txt
@@ -111,7 +117,7 @@ jobs:
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
-          key: uefi-dodge-zw-${{ hashFiles('uefi/**') }}
+          key: ${{ steps.uefi-cache.outputs.cache-primary-key }}
 
       - name: Pack zero-write dodge boot.img (header v4) and verify
         run: |

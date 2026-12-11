@@ -1,10 +1,8 @@
 /**
   Zero-write XNU loader stage 0 for OnePlus 13 (dodge / SM8750).
 
-  Runs when BDS starts after console init. Neutralizes the Qualcomm hypervisor
-  virtual watchdog, logs CPU/display/memmap/payload info to an in-memory buffer
-  ONLY (zero storage writes: never touches any BlockIo partition),
-  and launches "loader.efi" out of the XNUP payload in RAM.
+  Starts loader.efi from RAM after console init. The watchdog is paused during
+  BDS discovery, then re-enabled for the handoff. Diagnostics stay in RAM.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -100,15 +98,34 @@ XnuLogFlush ()
 {
 }
 
+STATIC
 VOID
-WdtNeutralize ()
+ConfigureWatchdog (
+  IN UINT64 TimeoutMs,
+  IN UINT64 ControlBits)
 {
-  UINT64 SetTime = SmcCall (VIRT_WDT_SETTIME, 0xfff0, 0xfff0); /* ~65 s */
-  UINT64 Control = SmcCall (VIRT_WDT_CONTROL, 0, 0);           /* timers off */
+  UINT64 SetTime = SmcCall (VIRT_WDT_SETTIME, TimeoutMs, TimeoutMs);
+  UINT64 Control = SmcCall (VIRT_WDT_CONTROL, ControlBits, 0);
   UINT64 Pet     = SmcCall (VIRT_WDT_PET, 0, 0);
   UINT64 Status  = SmcCall (VIRT_WDT_STATUS, 0, 0);
 
   XnuLog ("[vwdt] status=%lx set_time=%lx control=%lx pet=%lx\n", Status, SetTime, Control, Pet);
+}
+
+VOID
+WdtNeutralize ()
+{
+  ConfigureWatchdog (0xfff0, 0);
+}
+
+STATIC
+VOID
+ShowStage (
+  IN CHAR16 *Message)
+{
+  if (gST->ConOut != NULL && gST->ConOut->OutputString != NULL) {
+    gST->ConOut->OutputString (gST->ConOut, Message);
+  }
 }
 
 STATIC
@@ -135,6 +152,10 @@ LogDisplay ()
   Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
   if (EFI_ERROR (Status)) {
     XnuLog ("gop=missing status=%r\n", Status);
+    return;
+  }
+  if (Gop == NULL || Gop->Mode == NULL || Gop->Mode->Info == NULL) {
+    XnuLog ("gop=mode unavailable\n");
     return;
   }
 
@@ -190,6 +211,7 @@ StartPayloadLoader ()
 
       XnuLog ("[loader] LoadImage(size=%x)=%r\n", Entry->Size, Status);
       if (!EFI_ERROR (Status)) {
+        ShowStage (L"dodge: entering xnuloader\r\n");
         Status = gBS->StartImage (Handle, NULL, NULL);
         XnuLog ("[loader] StartImage=%r\n", Status);
       }
@@ -208,7 +230,8 @@ XnuLoaderMain ()
 
   (VOID)XnuLogInit ();
   XnuLog ("== XNULOADER STAGE0 (zero-write) ==\n");
-  WdtNeutralize ();
+  ConfigureWatchdog (60000, 3);  /* Bound diagnostics and LoadImage/StartImage until the loader takes over. */
+  ShowStage (L"dodge: UEFI stage 0\r\n");
 
   PayloadMapped = Mapped ((UINT64)XNU_PAYLOAD_BASE);
   LogPayload (PayloadMapped);
@@ -219,6 +242,7 @@ XnuLoaderMain ()
   StartPayloadLoader ();
 
   // Nothing started: stall briefly then cold-reboot back to Android.
+  ShowStage (L"dodge: loader returned; restarting\r\n");
   gBS->Stall (30 * 1000 * 1000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
