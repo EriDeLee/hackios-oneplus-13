@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""Apply OnePlus 13 (dodge / SM8750) board adaptation patches onto K90 xnu-kernel.
+
+Run against baseline/hackios-xnu-kernel BEFORE `xnu26/apply.sh`.
+Changes made (all strictly preserving K90 behavior on `annibale` while isolating `dodge`):
+1. Platform detection (`annibale_input.c` / `annibale_input.h` / `GenericARMPE.cpp`):
+   - Distinguish `dodge` vs `annibale` by `/arm-io/device_type` (never guess by shared SM8750 GIC).
+   - Export `annibale_platform_is_annibale()`, `annibale_platform_is_dodge()`, `annibale_platform_is_sm8750()`.
+   - Warm cache in `GenericARMPE::start()` before framebuffer starts.
+2. Shared SM8750 GPU path (`annibale_gpu_dispatch.c`, `AnnibaleGPU.cpp`, `AnnibaleGPUSubmit.inc`, `adreno8_zap.c`):
+   - Allow `annibale_platform_is_sm8750()` for all Adreno 830 dispatch/IOKit paths.
+   - Replace unaligned `memcpy`/`memset` in `adreno8_zap.c` with natural-aligned `zap_write()`/`zap_zero()`.
+3. Board-isolated init order (`annibale_input.c`, `annibale_audio.c`, `annibale_battery.c`, `annibale_goodix.c`, `annibale_ufs.c`):
+   - On `dodge`: skip K90-only Goodix, cpufreq, UFS mailbox, haptic, battery/IPA/modem, torch, ADSP, AudioReach, mic, camera, Iris, MHI.
+   - On `dodge`: run `adreno8_init()` synchronously first, then `annibale_buttons_init()`, then `annibale_synaptics_init()` (so GPU power bring-up precedes S3910 touch).
+4. Synaptics S3910 touch driver (`annibale_synaptics.c` + `04-bsd%conf%files.patch`):
+   - Copy `kernel/files/bsd/dev/annibale/annibale_synaptics.c` and register in `bsd/conf/files`.
+5. OnePlus 13 buttons (`annibale_buttons.c`):
+   - Swap volume-up (PON RESIN 0x40) and volume-down (PM8550 SID1 GPIO6 0x18d active-low) on `dodge`.
+   - Split observer reads to <= 4 bytes on `dodge`; require exact PPID and EE0 owner; map 4 MiB chnls window and configure missing GPIO6 input/pull-up/enable via opcode 0 if needed.
+6. Display (`MiniIOMobileFramebuffer.cpp`, `MiniFramebufferFlip.inc`, `MiniFramebufferUserClient.inc`):
+   - On `dodge`: inherit GOP resolution (1440x3168) when `fbwidth`/`fbheight` are not explicitly overridden, disable K90 flip/dim/DCS (`fb_dcs=4`) path, and skip Goodix display power hook.
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+from pathlib import Path
+
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    n = text.count(old)
+    if n != 1:
+        raise RuntimeError(f"{path}: expected 1 match, found {n}:\n{old[:240]}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: apply_kernel_dodge.py <hackios-xnu-kernel-dir>", file=sys.stderr)
+        return 2
+
+    repo_root = Path(__file__).resolve().parents[1]
+    kdir = Path(sys.argv[1])
+    xfiles = kdir / "xnu" / "files"
+    ann = xfiles / "bsd" / "dev" / "annibale"
+    iokit = xfiles / "iokit" / "Kernel"
+
+    # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
+    syn_src = repo_root / "kernel" / "files" / "bsd" / "dev" / "annibale" / "annibale_synaptics.c"
+    syn_dst = ann / "annibale_synaptics.c"
+    shutil.copy2(syn_src, syn_dst)
+
+    files_patch = kdir / "xnu26" / "patches" / "04-bsd%conf%files.patch"
+    replace_once(
+        files_patch,
+        "@@ -108,6 +108,73 @@ bsd/dev/munge.c \t\t\toptional config_requires_u32_munging",
+        "@@ -108,6 +108,74 @@ bsd/dev/munge.c \t\t\toptional config_requires_u32_munging",
+    )
+    replace_once(
+        files_patch,
+        "+bsd/dev/annibale/annibale_goodix.c\tstandard\n",
+        "+bsd/dev/annibale/annibale_goodix.c\tstandard\n+bsd/dev/annibale/annibale_synaptics.c\tstandard\n",
+    )
+
+    # 1. Platform detection in annibale_input.h & annibale_input.c & GenericARMPE.cpp
+    in_h = xfiles / "bsd" / "sys" / "annibale_input.h"
+    replace_once(
+        in_h,
+        """bool annibale_platform_is_annibale(void);
+void annibale_input_init(void);
+void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */""",
+        """bool annibale_platform_is_annibale(void);
+bool annibale_platform_is_dodge(void);
+bool annibale_platform_is_sm8750(void);
+void annibale_input_init(void);
+void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+void annibale_synaptics_init(void);      /* boot-arg synaptics=1: OnePlus 13 Synaptics S3910 touch screen */""",
+    )
+
+    in_c = ann / "annibale_input.c"
+    replace_once(
+        in_c,
+        """static int8_t is_annibale = -1;
+
+static bool platform_is_annibale(void);
+
+bool
+annibale_platform_is_annibale(void)
+{
+\tif (is_annibale < 0) {
+\t\tis_annibale = platform_is_annibale();
+\t}
+\treturn is_annibale;
+}
+
+/* annibale's GIC distributor is at 0x16000000 and its redistributors at 0x16080000
+ * (span 0x200000) inside a block that starts at 0x00400000, so its reg entry reads
+ * {0x15C00000, 0x10000, 0x15C80000, 0x200000}. Taken from the loader's device tree,
+ * so nothing is read from hardware to answer this. */
+static bool
+platform_is_annibale(void)
+{
+\tDTEntry entry;
+\tconst void *property;
+\tunsigned int size;
+
+\tif (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+\t    SecureDTGetProperty(entry, "reg", &property, &size) != kSuccess || size != 4 * sizeof(uint64_t)) {
+\t\treturn false;
+\t}
+\tconst uint64_t *reg = property;
+
+\treturn pe_arm_get_soc_base_phys() == 0x00400000 && reg[1] == 0x10000 && reg[3] == 0x200000 &&
+\t    reg[0] == 0x15C00000 && reg[2] == 0x15C80000;
+}""",
+        """enum annibale_board_kind {
+\tBOARD_UNKNOWN = -1,
+\tBOARD_OTHER = 0,
+\tBOARD_ANNIBALE = 1,
+\tBOARD_DODGE = 2,
+};
+
+static int8_t cached_board = BOARD_UNKNOWN;
+
+static int8_t
+detect_board(void)
+{
+\tDTEntry entry;
+\tconst void *property = NULL;
+\tunsigned int size = 0;
+
+\tif (SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess &&
+\t    SecureDTGetProperty(entry, "device_type", &property, &size) == kSuccess && property != NULL) {
+\t\tif (size == sizeof("dodge") && memcmp(property, "dodge", sizeof("dodge")) == 0) {
+\t\t\treturn BOARD_DODGE;
+\t\t}
+\t\tif (size == sizeof("annibale") && memcmp(property, "annibale", sizeof("annibale")) == 0) {
+\t\t\treturn BOARD_ANNIBALE;
+\t\t}
+\t}
+\treturn BOARD_OTHER;
+}
+
+static int8_t
+current_board(void)
+{
+\tint8_t b = __atomic_load_n(&cached_board, __ATOMIC_ACQUIRE);
+
+\tif (b == BOARD_UNKNOWN) {
+\t\tb = detect_board();
+\t\t__atomic_store_n(&cached_board, b, __ATOMIC_RELEASE);
+\t}
+\treturn b;
+}
+
+bool
+annibale_platform_is_annibale(void)
+{
+\treturn current_board() == BOARD_ANNIBALE;
+}
+
+bool
+annibale_platform_is_dodge(void)
+{
+\treturn current_board() == BOARD_DODGE;
+}
+
+bool
+annibale_platform_is_sm8750(void)
+{
+\tint8_t b = current_board();
+
+\treturn b == BOARD_ANNIBALE || b == BOARD_DODGE;
+}""",
+    )
+
+    replace_once(
+        in_c,
+        """\tif (annibale_platform_is_annibale()) {
+\t\tannibale_cpufreq_init();
+\t}
+\tannibale_virtio_input_init();
+\tannibale_goodix_init();
+\tannibale_ufs_init();
+\tannibale_net_init();
+\tannibale_bt_probe_init();""",
+        """\tif (annibale_platform_is_annibale()) {
+\t\tannibale_cpufreq_init();
+\t\tannibale_goodix_init();
+\t\tannibale_ufs_init();
+\t\tannibale_net_init();
+\t\tannibale_bt_probe_init();
+\t} else if (!annibale_platform_is_dodge()) {
+\t\tannibale_virtio_input_init();
+\t\tannibale_ufs_init();
+\t\tannibale_net_init();
+\t\tannibale_bt_probe_init();
+\t}""",
+    )
+
+    # Warm board cache in GenericARMPE::start() before MiniIOMobileFramebufferStart()
+    genpe = iokit / "GenericARMPE.cpp"
+    replace_once(
+        genpe,
+        "GenericARMPE::start(IOService * provider)\n{\n\tif (!super::start(provider)) {\n\t\treturn false;\n\t}",
+        """GenericARMPE::start(IOService * provider)
+{
+\textern "C" bool annibale_platform_is_dodge(void);
+\tif (!super::start(provider)) {
+\t\treturn false;
+\t}
+\t(void)annibale_platform_is_dodge();""",
+    )
+
+    # 2. Separate K90 vs dodge init order in annibale_audio.c
+    audio_c = ann / "annibale_audio.c"
+    replace_once(
+        audio_c,
+        """void
+annibale_audio_init(void)
+{
+\tannibale_reboot_probe();
+\tannibale_pon_log();
+\tint major = cdevsw_add(-1, &audio_cdevsw);
+
+\tif (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-audio") == NULL) {
+\t\tprintf("annibale-audio: cannot create the device\\n");
+\t\treturn;
+\t}
+\treport_call = thread_call_allocate(audio_report, NULL);
+\taudio_recording_init();
+\tannibale_virtio_sound_init();
+\tannibale_haptic_init();
+\tannibale_buttons_init();
+\tannibale_battery_init();
+\tannibale_torch_init();
+\textern void annibale_adsp_init(void);
+\textern void annibale_audio_reach_init(void);
+\textern void annibale_mic_init(void);
+\textern void annibale_camera_init(void);
+\textern void annibale_iris_init(void);
+\tannibale_adsp_init();
+\tannibale_audio_reach_init();
+\tannibale_mic_init();
+\tannibale_camera_init();
+\tannibale_iris_init();
+\tmhi_pcie_init();
+\tadreno8_init();                   /* boot-arg adreno8=N: the Adreno 830's stepper, on this phone (bsd/dev/adreno8.c) */
+\tannibale_outbox_init();            /* boot-arg outbox_mb=N: memory in one piece for kern.annibale.outbox (annibale_threads.c) */
+}""",
+        """void
+annibale_audio_init(void)
+{
+\textern bool annibale_gpu_accepting(void);
+\textern void annibale_adsp_init(void);
+\textern void annibale_audio_reach_init(void);
+\textern void annibale_mic_init(void);
+\textern void annibale_camera_init(void);
+\textern void annibale_iris_init(void);
+\tint major = cdevsw_add(-1, &audio_cdevsw);
+
+\tif (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-audio") != NULL) {
+\t\treport_call = thread_call_allocate(audio_report, NULL);
+\t\taudio_recording_init();
+\t} else {
+\t\tprintf("annibale-audio: cannot create the device\\n");
+\t}
+
+\tif (annibale_platform_is_dodge()) {
+\t\t/* OnePlus 13 Phase 1: GPU power bring-up first, then buttons, then S3910 touch. */
+\t\tadreno8_init();
+\t\tannibale_buttons_init();
+\t\tif (annibale_gpu_accepting()) {
+\t\t\tannibale_synaptics_init();
+\t\t} else {
+\t\t\tuint32_t touch_only = 0;
+\t\t\tif (PE_parse_boot_argn("synaptics_only", &touch_only, sizeof(touch_only)) && touch_only != 0) {
+\t\t\t\tannibale_synaptics_init();
+\t\t\t}
+\t\t}
+\t\tannibale_outbox_init();
+\t\treturn;
+\t}
+
+\tannibale_reboot_probe();
+\tannibale_pon_log();
+\tannibale_virtio_sound_init();
+\tif (annibale_platform_is_annibale()) {
+\t\tannibale_haptic_init();
+\t\tannibale_buttons_init();
+\t\tannibale_battery_init();
+\t\tannibale_torch_init();
+\t\tannibale_adsp_init();
+\t\tannibale_audio_reach_init();
+\t\tannibale_mic_init();
+\t\tannibale_camera_init();
+\t\tannibale_iris_init();
+\t\tmhi_pcie_init();
+\t\tadreno8_init();
+\t}
+\tannibale_outbox_init();
+}""",
+    )
+
+    # 3. Second-line platform guards on K90-only drivers
+    goodix_c = ann / "annibale_goodix.c"
+    replace_once(
+        goodix_c,
+        "void\nannibale_goodix_init(void)\n{\n\tuint32_t enabled = 0;",
+        "void\nannibale_goodix_init(void)\n{\n\tuint32_t enabled = 0;\n\tif (!annibale_platform_is_annibale()) { return; }",
+    )
+
+    ufs_c = ann / "annibale_ufs.c"
+    replace_once(
+        ufs_c,
+        """annibale_ufs_init(void)
+{
+\tuint64_t pa = 0, buffer_pa;
+\tuint32_t check = 0, made = 0;
+\tvm_offset_t base;
+
+\tif (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {""",
+        """annibale_ufs_init(void)
+{
+\tuint64_t pa = 0, buffer_pa;
+\tuint32_t check = 0, made = 0;
+\tvm_offset_t base;
+
+\tif (annibale_platform_is_dodge()) {
+\t\treturn;
+\t}
+\tif (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {""",
+    )
+
+    batt_c = ann / "annibale_battery.c"
+    replace_once(
+        batt_c,
+        """void
+annibale_battery_init(void)
+{
+\tuint32_t enabled = 0;
+\tthread_t thread;
+\tDTEntry entry;
+\tconst void *property;
+\tunsigned size;
+\tif (pe_arm_get_soc_base_phys() != 0x400000 ||
+\t    SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+\t    SecureDTGetProperty(entry, "reg", &property, &size) != kSuccess || size != 4 * sizeof(uint64_t)) { return; }
+\tconst uint64_t *reg = property;
+\tif (reg[0] != 0x15c00000 || reg[2] != 0x15c80000 || reg[3] != 0x200000) { return; }""",
+        """void
+annibale_battery_init(void)
+{
+\tuint32_t enabled = 0;
+\tthread_t thread;
+\tif (!annibale_platform_is_annibale()) { return; }""",
+    )
+
+    # 4. Shared SM8750 GPU path: annibale_gpu_dispatch.c, AnnibaleGPU.cpp, AnnibaleGPUSubmit.inc, adreno8.c, adreno8_zap.c
+    gpu_disp = ann / "annibale_gpu_dispatch.c"
+    gpu_text = gpu_disp.read_text(encoding="utf-8")
+    n_gpu = gpu_text.count("annibale_platform_is_annibale()")
+    assert n_gpu >= 20, f"unexpected count in annibale_gpu_dispatch.c: {n_gpu}"
+    gpu_disp.write_text(gpu_text.replace("annibale_platform_is_annibale()", "annibale_platform_is_sm8750()"), encoding="utf-8")
+
+    gpu_cpp = iokit / "AnnibaleGPU.cpp"
+    replace_once(gpu_cpp, "bool annibale_platform_is_annibale(void);", "bool annibale_platform_is_sm8750(void);")
+    replace_once(
+        gpu_cpp,
+        "\tcase kAnnibaleGPUWorked:\n\t\tif (annibale_platform_is_annibale()) {",
+        "\tcase kAnnibaleGPUWorked:\n\t\tif (annibale_platform_is_sm8750()) {",
+    )
+
+    gpu_sub = iokit / "AnnibaleGPUSubmit.inc"
+    sub_text = gpu_sub.read_text(encoding="utf-8")
+    assert sub_text.count("annibale_platform_is_annibale()") == 3
+    gpu_sub.write_text(sub_text.replace("annibale_platform_is_annibale()", "annibale_platform_is_sm8750()"), encoding="utf-8")
+
+    adreno8_c = xfiles / "bsd" / "dev" / "adreno8" / "adreno8.c"
+    replace_once(
+        adreno8_c,
+        """\tif (!PE_parse_boot_argn("adreno8", &asked, sizeof(asked)) || asked == 0) {
+\t\tadreno8_init_done = true;
+\t\treturn;
+\t}""",
+        """\tif (!annibale_platform_is_sm8750() || !PE_parse_boot_argn("adreno8", &asked, sizeof(asked)) || asked == 0) {
+\t\tadreno8_init_done = true;
+\t\treturn;
+\t}""",
+    )
+
+    zap_c = xfiles / "bsd" / "dev" / "adreno8" / "adreno8_zap.c"
+    replace_once(
+        zap_c,
+        """static vm_offset_t zap_metadata;
+static bool zap_attempted, zap_authenticated;
+
+bool
+adreno8_zap_ready(void)""",
+        """static vm_offset_t zap_metadata;
+static bool zap_attempted, zap_authenticated;
+
+/* Naturally aligned writes into WCOMB/device ZAP regions (prevents unaligned abort on OnePlus 13). */
+static void
+zap_write(vm_offset_t to, const uint8_t *from, size_t size)
+{
+\tfor (; size >= 8 && (to & 7) == 0; size -= 8, to += 8, from += 8) {
+\t\tuint64_t word;
+\t\tmemcpy(&word, from, sizeof(word));
+\t\t*(volatile uint64_t *)to = word;
+\t}
+\tfor (; size >= 4 && (to & 3) == 0; size -= 4, to += 4, from += 4) {
+\t\tuint32_t word;
+\t\tmemcpy(&word, from, sizeof(word));
+\t\t*(volatile uint32_t *)to = word;
+\t}
+\tfor (; size >= 2 && (to & 1) == 0; size -= 2, to += 2, from += 2) {
+\t\tuint16_t word;
+\t\tmemcpy(&word, from, sizeof(word));
+\t\t*(volatile uint16_t *)to = word;
+\t}
+\twhile (size-- != 0) {
+\t\t*(volatile uint8_t *)to++ = *from++;
+\t}
+}
+
+static void
+zap_zero(vm_offset_t to, size_t size)
+{
+\tstatic const uint64_t zeros[2] = { 0, 0 };
+
+\twhile (size > sizeof(zeros)) {
+\t\tsize_t n = size >> 1;
+\t\tif (n > sizeof(zeros)) {
+\t\t\tn = sizeof(zeros);
+\t\t}
+\t\tzap_write(to, (const uint8_t *)zeros, n);
+\t\tto += n;
+\t\tsize -= n;
+\t}
+\tzap_write(to, (const uint8_t *)zeros, size);
+}
+
+bool
+adreno8_zap_ready(void)""",
+    )
+    replace_once(
+        zap_c,
+        """\tmemcpy((void *)metadata_view, data, image.header_size);
+\tmemcpy((void *)(metadata_view + image.header_size), data + image.hash_offset, image.hash_size);""",
+        """\tzap_write(metadata_view, data, image.header_size);
+\tzap_write(metadata_view + image.header_size, data + image.hash_offset, image.hash_size);""",
+    )
+    replace_once(
+        zap_c,
+        """\t\tmemcpy((void *)at, data + segment->file_offset, segment->file_size);
+\t\tmemset((void *)(at + segment->file_size), 0, segment->memory_size - segment->file_size);""",
+        """\t\tzap_write(at, data + segment->file_offset, segment->file_size);
+\t\tzap_zero(at + segment->file_size, segment->memory_size - segment->file_size);""",
+    )
+
+    # 5. Buttons adaptation for OnePlus 13 (dodge)
+    btn_c = ann / "annibale_buttons.c"
+    replace_once(
+        btn_c,
+        "#define ARB_CHNLS_SIZE          0x00010000UL    /* of its 4M: the channels one uses are far under */",
+        "#define ARB_CHNLS_SIZE          0x00400000UL    /* full 4M write-side chnls window (covers APID 610+ on dodge) */",
+    )
+    replace_once(
+        btn_c,
+        "#define OPC_EXT_READ            13              /* up to four */",
+        "#define OPC_EXT_WRITEL          0               /* extended register write long */\n#define OPC_EXT_READ            13              /* up to four */\n#define CH_WDATA0               0x10",
+    )
+    replace_once(
+        btn_c,
+        """static struct peripheral pon = { .name = "the PMK8550's power-on block", .ppid = 0x013, .function = 0x13 };
+static struct peripheral pin = { .name = "GPIO6 of the PM8550", .ppid = 0x18d, .function = 0x8d };""",
+        """static struct peripheral pon = { .name = "the PMK8550's power-on block", .ppid = 0x013, .function = 0x13 };
+static struct peripheral pin = { .name = "GPIO6 of the PM8550", .ppid = 0x18d, .function = 0x8d };
+
+static const char *
+spmi_write_chnl(const struct peripheral *p, uint8_t reg, uint8_t val)
+{
+\tvm_offset_t channel;
+\tuint64_t start, now, interval;
+\tuint32_t status = 0;
+
+\tif (!p->found || !p->exact || p->owner != ARB_SYSTEM || arb_chnls == 0 ||
+\t    (uint64_t)(p->channel + 1) * 0x1000UL > ARB_CHNLS_SIZE) {
+\t\treturn "channel not writable by EE0";
+\t}
+\tchannel = arb_chnls + 0x1000UL * p->channel;
+\tnanoseconds_to_absolutetime(10000 * (uint64_t)NSEC_PER_USEC, &interval);
+\tannibale_spmi_lock();
+\twr(channel + CH_WDATA0, val);
+\twr(channel + CH_CMD, CMD_OPC(OPC_EXT_WRITEL) | CMD_REG(reg));
+\tstart = mach_absolute_time();
+\tdo {
+\t\tstatus = rd(channel + CH_STATUS);
+\t\tnow = mach_absolute_time();
+\t} while (!(status & STATUS_DONE) && now - start < interval);
+\tannibale_spmi_unlock();
+\tif (!(status & STATUS_DONE)) {
+\t\treturn "no answer from the arbiter";
+\t}
+\tif (status & (STATUS_FAILURE | STATUS_DENIED | STATUS_DROPPED)) {
+\t\treturn "the write transfer failed";
+\t}
+\treturn NULL;
+}""",
+    )
+    replace_once(
+        btn_c,
+        """\t\tif (map == 0 || (((map >> 8) & 0xfff) & 0xff) != p->function) {
+\t\t\tcontinue;
+\t\t}
+\t\tppid = (map >> 8) & 0xfff;
+\t\texact = ppid == p->ppid;""",
+        """\t\tif (map == 0 || (((map >> 8) & 0xfff) & 0xff) != p->function) {
+\t\t\tcontinue;
+\t\t}
+\t\tppid = (map >> 8) & 0xfff;
+\t\texact = ppid == p->ppid;
+\t\tif (annibale_platform_is_dodge() && !exact) {
+\t\t\tcontinue;
+\t\t}""",
+    )
+    replace_once(
+        btn_c,
+        """    volume_up = { .name = "volume up", .record = ANNIBALE_BUTTON_VOLUME_UP },
+    volume_down = { .name = "volume down", .record = ANNIBALE_BUTTON_VOLUME_DOWN };""",
+        """    volume_up = { .name = "volume up", .record = ANNIBALE_BUTTON_VOLUME_UP },
+    volume_down = { .name = "volume down", .record = ANNIBALE_BUTTON_VOLUME_DOWN };
+static struct button *resin_key = &volume_down;
+static struct button *gpio_key = &volume_up;""",
+    )
+    replace_once(
+        btn_c,
+        """\tif (power.usable || volume_down.usable) {
+\t\tproblem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
+\t\tif (problem == NULL) {
+\t\t\tbutton_look(&power, status & PON_KPDPWR);
+\t\t\tbutton_look(&volume_down, status & PON_RESIN);
+\t\t} else if (said < 8) {
+\t\t\tsaid++;
+\t\t\tprintf("buttons: reading %s: %s\\n", pon.name, problem);
+\t\t}
+\t}
+\tif (volume_up.usable) {
+\t\tproblem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+\t\tif (problem == NULL) {
+\t\t\tbutton_look(&volume_up, !(status & GPIO_LEVEL));       /* the key is active low */
+\t\t} else if (said < 8) {
+\t\t\tsaid++;
+\t\t\tprintf("buttons: reading %s: %s\\n", pin.name, problem);
+\t\t}
+\t}""",
+        """\tif (power.usable || resin_key->usable) {
+\t\tproblem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
+\t\tif (problem == NULL) {
+\t\t\tbutton_look(&power, status & PON_KPDPWR);
+\t\t\tbutton_look(resin_key, status & PON_RESIN);
+\t\t} else if (said < 8) {
+\t\t\tsaid++;
+\t\t\tprintf("buttons: reading %s: %s\\n", pon.name, problem);
+\t\t}
+\t}
+\tif (gpio_key->usable) {
+\t\tproblem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+\t\tif (problem == NULL) {
+\t\t\tbutton_look(gpio_key, !(status & GPIO_LEVEL));       /* the key is active low */
+\t\t} else if (said < 8) {
+\t\t\tsaid++;
+\t\t\tprintf("buttons: reading %s: %s\\n", pin.name, problem);
+\t\t}
+\t}""",
+    )
+    replace_once(
+        btn_c,
+        """\tproblem = spmi_read(&pon, REG_RT_STATUS, r, 8);
+\tif (problem == NULL) {
+\t\tproblem = spmi_read(&pon, REG_INT_LATCHED, more, 2);
+\t}
+\tif (problem != NULL) {
+\t\tprintf("buttons: %s: %s\\n", pon.name, problem);
+\t\treturn;
+\t}
+\tprintf("buttons: power-on block: status %#x (power %s, volume down %s); interrupts: edge %#x, high %#x, low %#x, "
+\t    "enabled %#x, latched %#x, pending %#x\\n", r[0], (r[0] & PON_KPDPWR) ? "HELD" : "released",
+\t    (r[0] & PON_RESIN) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
+\t    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
+\tpower.usable = volume_down.usable = true;
+\tpower.last = r[0] & PON_KPDPWR;
+\tvolume_down.last = r[0] & PON_RESIN;""",
+        """\tif (annibale_platform_is_dodge()) {
+\t\tproblem = spmi_read(&pon, REG_RT_STATUS, r, 4);
+\t\tif (problem == NULL) {
+\t\t\tproblem = spmi_read(&pon, REG_RT_STATUS + 4, r + 4, 4);
+\t\t}
+\t} else {
+\t\tproblem = spmi_read(&pon, REG_RT_STATUS, r, 8);
+\t}
+\tif (problem == NULL) {
+\t\tproblem = spmi_read(&pon, REG_INT_LATCHED, more, 2);
+\t}
+\tif (problem != NULL) {
+\t\tprintf("buttons: %s: %s\\n", pon.name, problem);
+\t\treturn;
+\t}
+\tprintf("buttons: power-on block: status %#x (power %s, %s %s); interrupts: edge %#x, high %#x, low %#x, "
+\t    "enabled %#x, latched %#x, pending %#x\\n", r[0], (r[0] & PON_KPDPWR) ? "HELD" : "released",
+\t    resin_key->name, (r[0] & PON_RESIN) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS],
+\t    r[REG_INT_POLARITY_HIGH - REG_RT_STATUS], r[REG_INT_POLARITY_LOW - REG_RT_STATUS],
+\t    r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
+\tpower.usable = resin_key->usable = true;
+\tpower.last = r[0] & PON_KPDPWR;
+\tresin_key->last = r[0] & PON_RESIN;""",
+    )
+    replace_once(
+        btn_c,
+        """\tproblem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
+\tif (problem == NULL) {
+\t\tproblem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+\t}
+\tif (problem != NULL) {
+\t\tprintf("buttons: %s: %s\\n", pin.name, problem);
+\t\treturn;
+\t}
+\tmode = c[0] & 3;
+\tpull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+\tprintf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+\t    "%02x %02x; level %s\\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
+\t    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
+\t    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+\t    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+\tif (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
+\t\tprintf("buttons: volume up's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
+\t\t    "which this driver does not do: volume up is left alone\\n");
+\t\treturn;
+\t}
+\tvolume_up.usable = true;
+\tvolume_up.last = !(status & GPIO_LEVEL);""",
+        """\tmemset(c, 0, sizeof(c));
+\tif (annibale_platform_is_dodge()) {
+\t\tproblem = spmi_read(&pin, GPIO_REG_MODE, c, 4);
+\t\tif (problem == NULL) {
+\t\t\tproblem = spmi_read(&pin, GPIO_REG_ENABLE, &c[GPIO_REG_ENABLE - GPIO_REG_MODE], 1);
+\t\t}
+\t} else {
+\t\tproblem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
+\t}
+\tif (problem == NULL) {
+\t\tproblem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+\t}
+\tif (problem != NULL) {
+\t\tprintf("buttons: %s: %s\\n", pin.name, problem);
+\t\treturn;
+\t}
+\tmode = c[0] & 3;
+\tpull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+\tprintf("buttons: %s's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+\t    "%02x %02x; level %s\\n", gpio_key->name, mode,
+\t    mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
+\t    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
+\t    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+\t    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+\tif (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
+\t\tif (!annibale_platform_is_dodge()) {
+\t\t\tprintf("buttons: %s's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
+\t\t\t    "which this driver does not do: %s is left alone\\n", gpio_key->name, gpio_key->name);
+\t\t\treturn;
+\t\t}
+\t\tprintf("buttons: dodge %s pin not configured -- configuring exact EE0 channel\\n", gpio_key->name);
+\t\tif ((mode != 0 && (problem = spmi_write_chnl(&pin, GPIO_REG_MODE, 0x00)) != NULL) ||
+\t\t    ((c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7) != 1 && (problem = spmi_write_chnl(&pin, GPIO_REG_SUPPLY, 0x01)) != NULL) ||
+\t\t    (pull >= 4 && (problem = spmi_write_chnl(&pin, GPIO_REG_PULL, 0x00)) != NULL) ||
+\t\t    ((problem = spmi_write_chnl(&pin, GPIO_REG_ENABLE, 0x80)) != NULL)) {
+\t\t\tprintf("buttons: setting dodge pin failed: %s\\n", problem);
+\t\t\treturn;
+\t\t}
+\t\tif ((problem = spmi_read(&pin, GPIO_REG_MODE, c, 4)) != NULL ||
+\t\t    (problem = spmi_read(&pin, GPIO_REG_ENABLE, &c[GPIO_REG_ENABLE - GPIO_REG_MODE], 1)) != NULL ||
+\t\t    (problem = spmi_read(&pin, REG_RT_STATUS, &status, 1)) != NULL) {
+\t\t\tprintf("buttons: re-reading dodge pin failed: %s\\n", problem);
+\t\t\treturn;
+\t\t}
+\t\tmode = c[0] & 3;
+\t\tpull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+\t\tif (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
+\t\t\tprintf("buttons: dodge pin still invalid after write: left alone\\n");
+\t\t\treturn;
+\t\t}
+\t}
+\tgpio_key->usable = true;
+\tgpio_key->last = !(status & GPIO_LEVEL);""",
+    )
+    replace_once(
+        btn_c,
+        """\tif (!power.usable && !volume_up.usable) {
+\t\tprintf("buttons: nothing that can be read: no buttons\\n");
+\t\tgoto out;
+\t}""",
+        """\tif (!power.usable && !volume_up.usable && !volume_down.usable) {
+\t\tprintf("buttons: nothing that can be read: no buttons\\n");
+\t\tgoto out;
+\t}""",
+    )
+    replace_once(
+        btn_c,
+        """void
+annibale_buttons_init(void)
+{
+\tuint32_t enabled = 0, steps = 5;
+\tthread_t thread;
+
+\t/* only with buttons=1: a phone at hand, somebody to press; the POCO X5 Pro driver starts on the
+\t * same boot-arg and stops itself at the arbiter's version, as this one does if it is not 7 */
+\tif (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled)) || enabled == 0) {
+\t\treturn;
+\t}""",
+        """void
+annibale_buttons_init(void)
+{
+\tuint32_t enabled = 0, steps = 5;
+\tthread_t thread;
+
+\tif (!annibale_platform_is_sm8750()) {
+\t\treturn;
+\t}
+\tif (annibale_platform_is_dodge()) {
+\t\tresin_key = &volume_up;
+\t\tgpio_key = &volume_down;
+\t} else {
+\t\tresin_key = &volume_down;
+\t\tgpio_key = &volume_up;
+\t}
+\t/* only with buttons=1: a phone at hand, somebody to press; the POCO X5 Pro driver starts on the
+\t * same boot-arg and stops itself at the arbiter's version, as this one does if it is not 7 */
+\tif (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled)) || enabled == 0) {
+\t\treturn;
+\t}""",
+    )
+
+    # 6. Display: MiniIOMobileFramebuffer.cpp, MiniFramebufferFlip.inc, MiniFramebufferUserClient.inc
+    fb_cpp = iokit / "MiniIOMobileFramebuffer.cpp"
+    replace_once(
+        fb_cpp,
+        """\tfWidth = gFBWidth ? gFBWidth : fPanelWidth;
+\tfHeight = gFBHeight ? gFBHeight : fPanelHeight;
+\tif (gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
+        """\textern "C" bool annibale_platform_is_dodge(void);
+\tuint32_t explicitW = 0, explicitH = 0;
+\tif (annibale_platform_is_dodge()) {
+\t\tbool hasW = PE_parse_boot_argn("fbwidth", &explicitW, sizeof(explicitW)) && explicitW != 0;
+\t\tbool hasH = PE_parse_boot_argn("fbheight", &explicitH, sizeof(explicitH)) && explicitH != 0;
+\t\tfWidth = hasW ? explicitW : fPanelWidth;
+\t\tfHeight = hasH ? explicitH : fPanelHeight;
+\t} else {
+\t\tfWidth = gFBWidth ? gFBWidth : fPanelWidth;
+\t\tfHeight = gFBHeight ? gFBHeight : fPanelHeight;
+\t}
+\tif (!annibale_platform_is_dodge() && gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
+    )
+
+    flip_inc = iokit / "MiniFramebufferFlip.inc"
+    replace_once(
+        flip_inc,
+        """static void
+flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+{
+\tuint64_t b;
+
+\tif ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||""",
+        """static void
+flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+{
+\textern "C" bool annibale_platform_is_dodge(void);
+\tuint64_t b;
+
+\tif (annibale_platform_is_dodge()) {
+\t\tIOLog("MiniIOMobileFramebuffer: dodge Phase 1: keeping GOP framebuffer (flip/dim/dcs off)\\n");
+\t\treturn;
+\t}
+\tif ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||""",
+    )
+
+    uc_inc = iokit / "MiniFramebufferUserClient.inc"
+    replace_once(
+        uc_inc,
+        """\tcase kFBMethodRequestPowerChange:
+\t\tif (args->scalarInputCount == 1 && in[0] <= 1) {
+\t\t\tannibale_touch_display_power(in[0] == 1);
+\t\t}""",
+        """\tcase kFBMethodRequestPowerChange:
+\t\tif (args->scalarInputCount == 1 && in[0] <= 1) {
+\t\t\textern "C" bool annibale_platform_is_annibale(void);
+\t\t\tif (annibale_platform_is_annibale()) {
+\t\t\t\tannibale_touch_display_power(in[0] == 1);
+\t\t\t}
+\t\t}""",
+    )
+
+    print("apply_kernel_dodge.py: all OnePlus 13 kernel patches applied cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

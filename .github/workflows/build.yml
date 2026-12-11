@@ -178,6 +178,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          path: repo
+          persist-credentials: false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
           repository: iola1999/hackios-redmi-k90-annibale
           ref: 6a349d3de611c093f19ed38d89c5dce9752eada3
           path: baseline
@@ -299,6 +304,7 @@ jobs:
                 "HOST_GM4=$(brew --prefix m4)/bin/m4"
                 "UNIFDEF=$(command -v unifdef)")
           {
+            python3 "$GITHUB_WORKSPACE/repo/tools/apply_kernel_dodge.py" "$PWD"
             bash xnu26/apply.sh
             bash xnu26/deps-macos.sh --stage1
             for spec in \
@@ -326,7 +332,9 @@ jobs:
             kernel="$src/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
             test -s "$kernel"
             test "$(xcrun lipo -archs "$kernel")" = arm64
-            cp "$kernel" "$dist/xnu12377-local.bin"
+            strings -a "$kernel" | grep -q "synaptics: S3910 dodge preserve-mode"
+            strings -a "$kernel" | grep -q "dodge Phase 1: keeping GOP framebuffer"
+            cp "$kernel" "$dist/xnu12377-dodge.bin"
             {
               echo "ath12k=$WITH_WIFI"
               git -C "$src" rev-parse HEAD
