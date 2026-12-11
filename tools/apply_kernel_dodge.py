@@ -206,10 +206,12 @@ annibale_platform_is_sm8750(void)
     genpe = iokit / "GenericARMPE.cpp"
     replace_once(
         genpe,
-        "GenericARMPE::start(IOService * provider)\n{\n\tif (!super::start(provider)) {\n\t\treturn false;\n\t}",
-        """GenericARMPE::start(IOService * provider)
+        "bool\nGenericARMPE::start(IOService * provider)\n{\n\tif (!super::start(provider)) {\n\t\treturn false;\n\t}",
+        """extern "C" bool annibale_platform_is_dodge(void);
+
+bool
+GenericARMPE::start(IOService * provider)
 {
-\textern "C" bool annibale_platform_is_dodge(void);
 \tif (!super::start(provider)) {
 \t\treturn false;
 \t}
@@ -218,6 +220,11 @@ annibale_platform_is_sm8750(void)
 
     # 2. Separate K90 vs dodge init order in annibale_audio.c
     audio_c = ann / "annibale_audio.c"
+    replace_once(
+        audio_c,
+        "#include <sys/annibale_audio.h>\n",
+        "#include <sys/annibale_audio.h>\n#include <sys/annibale_input.h>\n",
+    )
     replace_once(
         audio_c,
         """void
