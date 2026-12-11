@@ -294,7 +294,7 @@ def main() -> int:
     p_pay.add_argument("--root-apfs", type=Path, required=True)
     p_pay.add_argument("--out", type=Path, required=True)
     p_pay.add_argument("--cmdline", default=DEFAULT_CMDLINE)
-    p_pay.add_argument("--window", default="280000000", help="Hex memory window (default 280000000 = 10 GiB)")
+    p_pay.add_argument("--window", default="340000000", help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
     p_pay.add_argument("--identity", default="v57", choices=["v57", "d22"])
     p_pay.add_argument("--checkpoint", default="")
 
@@ -302,7 +302,7 @@ def main() -> int:
     p_run.add_argument("--system-apfs", type=Path, required=True)
     p_run.add_argument("--root-apfs", type=Path, required=True)
     p_run.add_argument("--kernel", type=Path, required=True)
-    p_run.add_argument("--window", default="280000000", help="Hex memory window (default 280000000 = 10 GiB)")
+    p_run.add_argument("--window", default="340000000", help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
     p_run.add_argument("--cmdline", default=DEFAULT_CMDLINE)
     p_run.add_argument("--identity", default="v57", choices=["v57", "d22"])
     p_run.add_argument("--block-mb", type=int, default=DEFAULT_BLOCK_MB)
