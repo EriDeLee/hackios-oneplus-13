@@ -218,6 +218,7 @@ jobs:
             cp "$obj/"*.dylib "$obj/input26-service" "$dist/"
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
+            /usr/bin/codesign --force --sign - "$bundle"
 
             python3 -m venv "$RUNNER_TEMP/mesa-venv"
             export AIR_VENV="$RUNNER_TEMP/mesa-venv/bin"
