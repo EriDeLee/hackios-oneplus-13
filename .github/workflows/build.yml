@@ -18,7 +18,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, boot-only, macos-only]
+        options: [all, boot-only, memprobe-only, macos-only]
 
 permissions:
   contents: read
@@ -30,9 +30,11 @@ env:
 
 jobs:
   boot-dodge-zero-write:
-    if: inputs.targets == 'all' || inputs.targets == 'boot-only'
+    if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      MEMPROBE: ${{ inputs.targets == 'memprobe-only' && '1' || '0' }}
     defaults:
       run:
         shell: bash
@@ -61,10 +63,16 @@ jobs:
           mkdir -p dist-boot dist-boot-logs
           {
             python3 repo/tools/apply_loader_dodge_zero_write.py k90-kernel
+            version="dodge-zw-${GITHUB_RUN_NUMBER}"
+            if [ "$MEMPROBE" = 1 ]; then
+              python3 repo/uefi/probe/test_probe.py
+              python3 repo/uefi/probe/apply.py loader k90-kernel
+              version="dodge-mp-${GITHUB_RUN_NUMBER}"
+            fi
             (
               cd k90-kernel
               BUILD_ID="$(git -C "$GITHUB_WORKSPACE/repo" rev-parse HEAD)" \
-              LOADER_VERSION="dodge-zw-${GITHUB_RUN_NUMBER}" \
+              LOADER_VERSION="$version" \
               EXTRA_CFLAGS="-DDIRECT_DODGE_PLAT -DDODGE_ZERO_WRITE" \
                 bash xnuloader/build.sh
             )
@@ -77,7 +85,7 @@ jobs:
         uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
-          key: uefi-dodge-zw-${{ hashFiles('repo/uefi/**') }}
+          key: uefi-dodge-zw-${{ hashFiles('repo/uefi/BASE', 'repo/uefi/apply.sh', 'repo/uefi/mu-*.patch', 'repo/uefi/files/**') }}
 
       - name: Build zero-write OnePlus 13 UEFI (dodgePkg)
         run: |
@@ -93,6 +101,11 @@ jobs:
             for source in XnuLoader.c XnuLoader.h; do
               cmp "repo/uefi/files/$stage0/$source" "Mu-Silicium/$stage0/$source"
             done
+            if [ "$MEMPROBE" = 1 ]; then
+              python3 repo/uefi/probe/apply.py firmware Mu-Silicium
+              # The baseline cache may also contain compiled, uninstrumented modules.
+              rm -rf -- Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB
+            fi
             if grep -En "WriteBlocks|FlushBlocks|XNU_LOG_PARTITION|rawdump" \
                 "Mu-Silicium/$stage0/XnuLoader.c" "Mu-Silicium/$stage0/XnuLoader.h"; then
               echo "Storage write reference in zero-write stage 0" >&2
@@ -113,7 +126,7 @@ jobs:
           } > dist-boot-logs/uefi.log 2>&1
 
       - name: Save Mu-Silicium dodgePkg cache
-        if: steps.uefi-cache.outputs.cache-hit != 'true'
+        if: steps.uefi-cache.outputs.cache-hit != 'true' && inputs.targets != 'memprobe-only'
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
@@ -124,7 +137,14 @@ jobs:
           {
             ln -sfn "$GITHUB_WORKSPACE/Mu-Silicium" k90-kernel/Mu-Silicium
             cd k90-kernel
-            python3 xnuloader/mkpayload.py -o usb-payload.bin loader.efi=xnuloader/loader.efi --usb
+            args=()
+            boot_name=boot-dodge-zero-write.img
+            if [ "$MEMPROBE" = 1 ]; then
+              printf '%032d' 0 > "$RUNNER_TEMP/probe-id"
+              args+=("probe-id=$RUNNER_TEMP/probe-id")
+              boot_name=boot-dodge-memprobe-template.img
+            fi
+            python3 xnuloader/mkpayload.py -o usb-payload.bin "${args[@]}" loader.efi=xnuloader/loader.efi --usb
             fd="Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd"
             fd_size=$(stat -c %s "$fd")
             UEFI_TARGET=dodge \
@@ -134,11 +154,11 @@ jobs:
             FD_SIZE="$fd_size" \
             PAYLOAD_BASE=0xF0000000 \
             BOOT_HEADER=4 \
-              python3 mkxnuimg.py -p usb-payload.bin -o "$GITHUB_WORKSPACE/dist-boot/boot-dodge-zero-write.img"
+              python3 mkxnuimg.py -p usb-payload.bin -o "$GITHUB_WORKSPACE/dist-boot/$boot_name"
             cp "$fd" "$GITHUB_WORKSPACE/dist-boot/SILICIUM_UEFI.fd"
             cp usb-payload.bin "$GITHUB_WORKSPACE/dist-boot/usb-payload.bin"
 
-            python3 - "$GITHUB_WORKSPACE/dist-boot/boot-dodge-zero-write.img" <<'PY'
+            python3 - "$GITHUB_WORKSPACE/dist-boot/$boot_name" <<'PY'
           import struct, sys
           data = open(sys.argv[1], "rb").read()
           assert data[:8] == b"ANDROID!", f"bad boot magic: {data[:8]!r}"
@@ -149,13 +169,17 @@ jobs:
           print(f"boot.img OK: header_v={hdr_ver} kernel_size={ksize} ramdisk_size={rsize} total={len(data)}")
           PY
             cd "$GITHUB_WORKSPACE/dist-boot"
-            sha256sum boot-dodge-zero-write.img loader.efi SILICIUM_UEFI.fd usb-payload.bin > SHA256SUMS
+            sha256sum "$boot_name" loader.efi SILICIUM_UEFI.fd usb-payload.bin > SHA256SUMS
             cat SHA256SUMS
+            if [ "$MEMPROBE" = 1 ]; then
+              PYTHONPATH="$GITHUB_WORKSPACE/repo/tools" python3 -c \
+                'from pathlib import Path; from memprobe_image import verify_bundle; verify_bundle(Path.cwd())'
+            fi
           } > dist-boot-logs/pack.log 2>&1
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-boot-zero-write-${{ github.run_attempt }}
+          name: ${{ inputs.targets == 'memprobe-only' && 'dodge-memprobe-template' || 'dodge-boot-zero-write' }}-${{ github.run_attempt }}
           path: dist-boot/
           if-no-files-found: error
           retention-days: 7
