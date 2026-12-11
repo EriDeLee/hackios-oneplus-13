@@ -251,6 +251,34 @@ nvram_fastboot_consume(void)
 \tif (battery_requested) {""",
     )
 
+    # 6b. loader_06a_screen_ui.inc: K90 dual-buffer copy overlaps 1440x3168 (>12 MiB) on dodge
+    inc06a = xdir / "loader_06a_screen_ui.inc"
+    replace_once(
+        inc06a,
+        """static void
+ui_flush_splash_fb(void)
+{
+\tif (skip_ufs_arbitration && SCREEN.base == 0xfc800000ULL) {
+\t\tuint64_t bytes = (uint64_t)SCREEN.height * SCREEN.stride;
+\t\tclean_dcache(SCREEN.base, SCREEN.base + bytes);
+\t\tmemcpy((void *)(uintptr_t)0xfd400000ULL, (const void *)(uintptr_t)SCREEN.base, bytes);
+\t\tclean_dcache(0xfd400000ULL, 0xfd400000ULL + bytes);
+\t}
+}""",
+        """static void
+ui_flush_splash_fb(void)
+{
+\tif (SCREEN.base == 0xfc800000ULL) {
+\t\tuint64_t bytes = (uint64_t)SCREEN.height * SCREEN.stride;
+\t\tclean_dcache(SCREEN.base, SCREEN.base + bytes);
+\t\tif (PLAT == &platform_annibale) {
+\t\t\tmemcpy((void *)(uintptr_t)0xfd400000ULL, (const void *)(uintptr_t)SCREEN.base, bytes);
+\t\t\tclean_dcache(0xfd400000ULL, 0xfd400000ULL + bytes);
+\t\t}
+\t}
+}""",
+    )
+
     # 7. loader_06_usb_entry.inc: zero-write entry, dodge platform, disable destructive commands
     inc06 = xdir / "loader_06_usb_entry.inc"
     replace_once(
