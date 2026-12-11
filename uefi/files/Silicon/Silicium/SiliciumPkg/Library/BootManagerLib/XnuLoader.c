@@ -3,7 +3,7 @@
 
   Runs when BDS starts after console init. Neutralizes the Qualcomm hypervisor
   virtual watchdog, logs CPU/display/memmap/payload info to an in-memory buffer
-  ONLY (zero storage writes: never touches rawdump or any BlockIo partition),
+  ONLY (zero storage writes: never touches any BlockIo partition),
   and launches "loader.efi" out of the XNUP payload in RAM.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
