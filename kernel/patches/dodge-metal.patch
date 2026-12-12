@@ -1,0 +1,43 @@
+diff --git a/tools/userland-driver/annibalemetal_device_caps.inc b/tools/userland-driver/annibalemetal_device_caps.inc
+--- a/tools/userland-driver/annibalemetal_device_caps.inc
++++ b/tools/userland-driver/annibalemetal_device_caps.inc
+@@ -647,10 +647,12 @@
+ 		       options:(NSUInteger)options
+ 		   deallocator:(void (^)(void *, NSUInteger))deallocator
+ {
+-	/* 16 MiB covers what the window server composites: a full-screen BGRA image is 11 MB, about a
+-	 * millisecond to copy when the kernel does not take the pages. The first limit, 64 KiB, left
+-	 * backboardd's 114688-byte buffer over a 640x155 image undrawn (lock3cpu4, 2026-10-30). */
+-	enum { NOCOPY_LIMIT = 16 << 20 };
++	/* PJZ110: backboardd requested 18,251,776 bytes for a 1440x3168
++	 * BGRA image. Allow row and 16 KiB page padding in either orientation.
++	 * This is a per-request limit, not a preallocated pool. */
++	enum { NOCOPY_LIMIT = 20 << 20 };
++	_Static_assert(NOCOPY_LIMIT >= 6144 * 3168, "native portrait BGRA");
++	_Static_assert(NOCOPY_LIMIT >= 12800 * 1440, "native landscape BGRA");
+ 
+ 	(void)options;
+ 	if (bytes == NULL || length == 0 || length > NOCOPY_LIMIT) {
+@@ -661,11 +663,17 @@
+ 		return nil;
+ 	}
+-	return [[AnnibaleMetalBuffer alloc] initWithDevice:self
+-						    gpu:_gpu
+-						   bytes:bytes
+-						  length:length
+-					     deallocator:deallocator];
++	id buffer = [[AnnibaleMetalBuffer alloc] initWithDevice:self
++							  gpu:_gpu
++							 bytes:bytes
++							length:length
++						   deallocator:deallocator];
++	static unsigned reported;
++	if (buffer != nil && length > (16u << 20) &&
++	    !__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED)) {
++		rw_print("dodge: native Metal buffer accepted: %lu bytes\n", (unsigned long)length);
++	}
++	return buffer;
+ }
+ - (id)newIndirectCommandBufferWithDescriptor:(id)d
+ 			      maxCommandCount:(NSUInteger)count
+ 				      options:(NSUInteger)options

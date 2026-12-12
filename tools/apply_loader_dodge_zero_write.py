@@ -30,9 +30,12 @@ What this script changes in K90's xnuloader/ tree:
      the existing host-silence deadline. An established session stays resident.
 7. build.sh:
    - Keeps output name `loader.efi` for `-DDIRECT_DODGE_PLAT`.
+8. ui_font_private.h: size the first boot mark for the 1440x3168 panel.
+9. Optional native UI scale: change /chosen/display-scale, keeping the V57 artwork and panel geometry.
 """
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -51,6 +54,24 @@ def main() -> int:
         return 2
     kdir = Path(sys.argv[1])
     xdir = kdir / "xnuloader"
+
+    # This progress screen precedes the iOS compositor and ignores fbwidth/fbheight.
+    icon = Path(__file__).resolve().parents[1] / "uefi" / "loader" / "dodge_boot_icon.h"
+    shutil.copyfile(icon, xdir / icon.name)
+    replace_once(
+        xdir / "ui_font_private.h",
+        "static void\nui_boot_progress(int pct,",
+        '#include "dodge_boot_icon.h"\n\nstatic void\nui_boot_progress(int pct,',
+    )
+    replace_once(
+        xdir / "ui_font_private.h",
+        "\t\tui_draw_icon24(((int)SCREEN.width - 96) / 2, 460, ui_icon_apple, 4, UI_WHITE, UI_BG);",
+        """\t\tif (SCREEN.width == 1440 && SCREEN.height == 3168) {
+\t\t\tdodge_draw_boot_icon(by);
+\t\t} else {
+\t\t\tui_draw_icon24(((int)SCREEN.width - 96) / 2, 460, ui_icon_apple, 4, UI_WHITE, UI_BG);
+\t\t}""",
+    )
 
     # 1. platform_private.h: add platform_dodge
     plat_h = xdir / "platform_private.h"
@@ -215,8 +236,51 @@ nvram_fastboot_consume(void)
 \tint part = block_darwin_nvram_part;""",
     )
 
-    # 6. loader_05_layout_run_kernel.inc: disable UFS handoff in zero-write mode
+    # 6. loader_05_layout_run_kernel.inc: publish UI density independently of
+    # GOP geometry. Recompute per payload; leave the V57 asset catalog at 3x.
     inc05 = xdir / "loader_05_layout_run_kernel.inc"
+    replace_once(
+        inc05,
+        "static int\nrun_kernel(int have_checkpoint, uint64_t checkpoint)",
+        """static int
+dodge_native_panel(void)
+{
+\treturn PLAT == &platform_dodge && SCREEN.width == 1440 && SCREEN.height == 3168;
+}
+
+static uint32_t
+dodge_display_scale(const char *identity, const char *cmdline)
+{
+\tstatic const char request[] = "dodge_ui_scale=4";
+\tuint32_t scale = 3;
+\tif (!dodge_native_panel() || !str_eq(identity, "v57")) return scale;
+\tfor (const char *c = cmdline; *c; c++) {
+\t\tif (c != cmdline && c[-1] != ' ') continue;
+\t\tif (starts_with(c, "fbwidth=") || starts_with(c, "fbheight=") ||
+\t\t    starts_with(c, "fbpitch=") || starts_with(c, "fbscale=")) return 3;
+\t\tif (starts_with(c, "dodge_ui_scale=")) {
+\t\t\tif (scale != 3 || !starts_with(c, request)) return 3;
+\t\t\tchar end = c[sizeof(request) - 1];
+\t\t\tif (end != 0 && end != ' ') return 3;
+\t\t\tscale = 4;
+\t\t}
+\t}
+\treturn scale;
+}
+
+static int
+run_kernel(int have_checkpoint, uint64_t checkpoint)""",
+    )
+    replace_once(
+        inc05,
+        """\t/* what MobileGestalt answers "main screen scale" from: 3 device pixels per point */
+\tdt_prop_u32(&w, "display-scale", 3);""",
+        """\tuint32_t ui_scale = dodge_display_scale(id->name, pi.cmdline);
+\tdt_prop_u32(&w, "display-scale", ui_scale);
+\tif (ui_scale == 4) {
+\t\tprint("dodge: native 1440x3168, requested UI scale 4, V57 artwork 3\\n");
+\t}""",
+    )
     replace_once(
         inc05,
         "static void\nprint_memory_map(void)\n{",
@@ -327,6 +391,13 @@ ui_flush_splash_fb(void)
 
     # 7. loader_06_usb_entry.inc: zero-write entry, dodge platform, disable destructive commands
     inc06 = xdir / "loader_06_usb_entry.inc"
+    replace_once(
+        inc06,
+        '\t\t} else if (str_eq(var, "max-download-size")) {',
+        """\t\t} else if (str_eq(var, "dodge-ui-scale")) {
+\t\t\tfb_reply("OKAY", dodge_native_panel() ? "4" : "3");
+\t\t} else if (str_eq(var, "max-download-size")) {""",
+    )
     replace_once(
         inc06,
         "static int usb_connected;",

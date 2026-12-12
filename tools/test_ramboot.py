@@ -35,10 +35,10 @@ class ResidentKernelTests(unittest.TestCase):
             self.invoke("run", "--window", "380000000", "--profile", "adaptive-kmem",
                         "--system-apfs", str(disk))
 
-    def build(self, profile, window):
+    def build(self, profile, window, *options):
         out = self.folder / profile
         self.assertEqual(self.invoke("build-payload", "--out", str(out), "--profile", profile,
-                                     "--window", window), 0)
+                                     "--window", window, *options), 0)
         data = out.read_bytes()
         self.assertEqual(struct.unpack_from("<4sI", data), (b"XNUP", len(data) - 8))
         entries = {}
@@ -64,6 +64,53 @@ class ResidentKernelTests(unittest.TestCase):
                 self.assertEqual(self.build("adaptive-kmem", window), base)
         with self.assertRaisesRegex(ValueError, "13 or 14 GiB"):
             self.build("adaptive-kmem", "360000000")
+
+    def test_recovery_and_full_panel_geometry(self):
+        kernel = self.kernel.read_bytes() + b"dodge: zone VA 12 GiB for resident md0\0dodge: no memory for signature blob\0"
+        self.kernel.write_bytes(kernel)
+        with self.assertRaisesRegex(ValueError, "recovery path"):
+            self.build("adaptive-recover", "380000000")
+        self.kernel.write_bytes(kernel + b"GPU recovery completed; submissions resumed\0")
+        control = self.build("adaptive-kmem", "380000000")
+        default = self.build("adaptive-recover", "380000000")
+        for name, width in (("native", 1440), ("native-4x", 1440), ("large", 1200), ("larger", 1080)):
+            with self.subTest(display=name):
+                result = self.build("adaptive-recover", "380000000", "--display", name)
+                self.assertEqual({**result, b"cmdline": control[b"cmdline"]}, control)
+                args = result[b"cmdline"][:-1].decode().split()
+                settings = dict(a.split("=", 1) for a in args)
+                self.assertEqual(len(settings), len(args))
+                self.assertEqual(settings["gpu_coherent"], "0")
+                self.assertEqual(settings["gpu_recover"], "1")
+                self.assertEqual(settings["dodge_kmem"], "1")
+                self.assertLessEqual(len(result[b"cmdline"]) + 36, 1024)
+                if width == 1440:
+                    self.assertFalse({"fbwidth", "fbheight", "fbpitch", "fbscale"}.intersection(settings))
+                    if name == "native":
+                        self.assertNotIn("dodge_ui_scale", settings)
+                        self.assertEqual(result, default)
+                    else:
+                        self.assertEqual(result[b"cmdline"], default[b"cmdline"][:-1] + b" dodge_ui_scale=4\0")
+                else:
+                    height = int(settings["fbheight"])
+                    self.assertNotIn("dodge_ui_scale", settings)
+                    self.assertEqual(int(settings["fbwidth"]), width)
+                    self.assertEqual(width * 3168, height * 1440)
+                    self.assertEqual((width % 3, height % 3), (0, 0))
+
+    def test_native_scale_cannot_silently_downsample_or_use_a_legacy_loader(self):
+        for extra in ("fbwidth=1200", "fbheight=2640", "fbscale=2", "fbpitch=460", "dodge_ui_scale=4"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "native-4x"):
+                self.invoke("build-payload", "--out", str(self.folder / "bad"), "--cmdline",
+                            "dodge_ui_scale=4 " + extra)
+        with self.assertRaisesRegex(ValueError, "requires v57"):
+            self.build("desktop", "380000000", "--display", "native-4x", "--identity", "d22")
+        disk = self.folder / "system"
+        disk.write_bytes(b"resident")
+        with patch.object(ramboot, "require_xnuloader", return_value="idle"), \
+                patch.object(ramboot, "getvar", return_value=""), \
+                self.assertRaisesRegex(RuntimeError, "loader does not support"):
+            self.invoke("run", "--system-apfs", str(disk), "--profile", "desktop", "--display", "native-4x")
 
 
 if __name__ == "__main__":

@@ -58,6 +58,11 @@ RESIDENT_OFFSET = 128 << 20
 KERNEL_RESERVE = 768 << 20
 ADAPTIVE_MARKER = b"cpufreq: dodge idle tick ready"
 KMEM_MARKER = b"dodge: zone VA 12 GiB for resident md0"
+# Native modes never request a smaller framebuffer. Only the two explicit
+# comparison modes below use the panel scaler.
+SCALED_SIZES = {"large": (1200, 2640), "larger": (1080, 2376)}
+DISPLAY_MODES = ("native", "native-4x", *SCALED_SIZES)
+NATIVE_UI_ARG = "dodge_ui_scale=4"
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
 BASE_CMDLINE = (
@@ -87,11 +92,15 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
     return size
 
 
-def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False) -> str:
+def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
+                    recover: bool = False, display: str = "native") -> str:
     # No register tracing on submissions or 20-second observation loop at boot.
-    # Use hardware cache coherence and LZ4 only; keep compressor validation on.
     cmdline = BASE_CMDLINE.format(speed=7 if adaptive else 1)
-    cmdline += " adreno8_pause=0 adreno8_watch=0 gpu_coherent=1 vm_compressor_codec=1"
+    cmdline += " adreno8_pause=0 adreno8_watch=0"
+    # On dodge only the SMMU table walker advertises dma-coherent. Use the
+    # driver's explicit synchronization path for the recovery experiment.
+    cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
+    cmdline += " vm_compressor_codec=1"
     if window == MAX_WINDOW:
         # The extra GiB of physical mapping also costs a GiB of kernel VA.
         # Halve the backing reservation, not the limit on *input* pages.
@@ -103,6 +112,11 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False) -> 
         cmdline += " cpufreq=1 cpufreq_mhz=2500"
     if rebalance:
         cmdline += " dodge_kmem=1"
+    if display == "native-4x":
+        cmdline += " " + NATIVE_UI_ARG
+    elif display != "native":
+        width, height = SCALED_SIZES[display]
+        cmdline += f" fbwidth={width} fbheight={height} fbpitch=460"
     return cmdline
 
 
@@ -197,6 +211,13 @@ def build_xnup_payload(
     """Assemble an XNUP payload compatible with xnuloader/mkpayload.py."""
     if "\0" in cmdline:
         raise ValueError("cmdline must not contain NUL bytes")
+    args = cmdline.split()
+    scales = [arg for arg in args if arg.startswith("dodge_ui_scale=")]
+    if scales:
+        if scales != [NATIVE_UI_ARG] or identity != "v57":
+            raise ValueError("native-4x requires v57 and exactly one dodge_ui_scale=4")
+        if any(arg.startswith(("fbwidth=", "fbheight=", "fbscale=", "fbpitch=")) for arg in args):
+            raise ValueError("native-4x cannot be combined with framebuffer overrides")
 
     body = bytearray()
 
@@ -210,14 +231,16 @@ def build_xnup_payload(
             body.extend(b"\x00" * pad)
 
     kernel = kernel_path.read_bytes()
-    if any(arg.startswith("cpufreq=") and arg != "cpufreq=0" for arg in cmdline.split()):
+    if any(arg.startswith("cpufreq=") and arg != "cpufreq=0" for arg in args):
         if ADAPTIVE_MARKER not in kernel:
             raise ValueError("cpufreq requires a dodge kernel built with the SM8750 governor patch")
-    if "dodge_kmem=1" in cmdline.split():
+    if "dodge_kmem=1" in args:
         if not memsize_hex or window_bytes(memsize_hex) not in (13 << 30, 14 << 30):
             raise ValueError("dodge_kmem requires a 13 or 14 GiB resident window")
         if KMEM_MARKER not in kernel or b"dodge: no memory for signature blob" not in kernel:
             raise ValueError("dodge_kmem requires a dodge kernel with the resident memory patch")
+    if "gpu_recover=1" in args and b"GPU recovery completed; submissions resumed" not in kernel:
+        raise ValueError("kernel lacks the Adreno recovery path")
     add("kernel", kernel)
     add("ramdisk", root_apfs_path.read_bytes())
     if cmdline:
@@ -364,15 +387,21 @@ def main() -> int:
                             help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
         opts = parser.add_mutually_exclusive_group()
         opts.add_argument("--cmdline", default=DEFAULT_CMDLINE, help="Complete custom XNU boot arguments")
-        opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem"),
-                          help="Desktop tuning, adaptive clocks, or adaptive clocks with more kernel data VA")
+        opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem", "adaptive-recover"),
+                          help="adaptive-recover adds explicit GPU cache synchronization and Adreno recovery to adaptive-kmem")
+        parser.add_argument("--display", choices=DISPLAY_MODES,
+                            help="native (default) or experimental native-4x at 1440x3168; large/larger upscale lower resolutions")
 
     args = ap.parse_args()
     if args.cmd in ("build-payload", "run"):
         window = window_bytes(args.window)
+        if args.display and not args.profile:
+            ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if args.profile:
+            recover = args.profile == "adaptive-recover"
             args.cmdline = desktop_cmdline(window, args.profile != "desktop",
-                                           rebalance=args.profile == "adaptive-kmem")
+                                           rebalance=recover or args.profile == "adaptive-kmem",
+                                           recover=recover, display=args.display or "native")
 
     if args.cmd == "build-payload":
         build_xnup_payload(
@@ -423,6 +452,8 @@ def main() -> int:
                 usb=True,
             )
             require_xnuloader(fb, serial=args.serial, allow_held=False)
+            if NATIVE_UI_ARG in args.cmdline.split() and getvar(fb, "dodge-ui-scale", args.serial) != "4":
+                raise RuntimeError("loader does not support native-4x on this panel")
             if not args.skip_system_upload:
                 upload_system_apfs(fb, args.system_apfs, args.window, args.block_mb, args.serial)
             elif total > MAX_DOWNLOAD:

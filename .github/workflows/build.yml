@@ -18,7 +18,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only, kernel-only]
+        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only, kernel-only, loader-only, kernel-loader, native-ramboot]
 
 permissions:
   contents: read
@@ -30,10 +30,11 @@ env:
 
 jobs:
   boot-dodge-zero-write:
-    if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only'
+    if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only' || inputs.targets == 'loader-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      LOADER_ONLY: ${{ (inputs.targets == 'loader-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot') && '1' || '0' }}
       MEMPROBE: ${{ (inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only') && '1' || '0' }}
       UEFI_BUILD: ${{ inputs.targets == 'screen-firmware-only' && 'DEBUG' || 'RELEASE' }}
     defaults:
@@ -83,7 +84,20 @@ jobs:
             cp k90-kernel/xnuloader/loader.efi dist-boot/loader.efi
           } > dist-boot-logs/loader.log 2>&1
 
+      - name: Package standalone USB loader for the verified screen firmware
+        if: env.LOADER_ONLY == '1'
+        run: |
+          python3 k90-kernel/xnuloader/mkpayload.py -o dist-boot/usb-payload.bin loader.efi=dist-boot/loader.efi --usb
+          cd dist-boot
+          grep -aq "XNULOADER-VERSION:dodge-zw-${GITHUB_RUN_NUMBER}" loader.efi
+          grep -aq "$GITHUB_SHA" loader.efi
+          grep -aq "disabled in zero-write RAM-boot mode" loader.efi
+          grep -aq "dodge-ui-scale" loader.efi
+          grep -aq "dodge: native 1440x3168" loader.efi
+          sha256sum loader.efi usb-payload.bin | tee SHA256SUMS
+
       - name: Restore Mu-Silicium dodgePkg cache
+        if: env.LOADER_ONLY != '1'
         id: uefi-cache
         uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
@@ -91,6 +105,7 @@ jobs:
           key: uefi-dodge-zw-${{ hashFiles('repo/uefi/BASE', 'repo/uefi/apply.sh', 'repo/uefi/mu-*.patch', 'repo/uefi/files/**') }}
 
       - name: Build zero-write OnePlus 13 UEFI (dodgePkg)
+        if: env.LOADER_ONLY != '1'
         run: |
           mkdir -p dist-boot-logs
           {
@@ -135,14 +150,14 @@ jobs:
           } > dist-boot-logs/uefi.log 2>&1
 
       - name: Save Mu-Silicium dodgePkg cache
-        if: steps.uefi-cache.outputs.cache-hit != 'true' && env.MEMPROBE != '1'
+        if: env.LOADER_ONLY != '1' && steps.uefi-cache.outputs.cache-hit != 'true' && env.MEMPROBE != '1'
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
           key: ${{ steps.uefi-cache.outputs.cache-primary-key }}
 
       - name: Pack zero-write dodge boot.img (header v4) and verify
-        if: inputs.targets != 'screen-firmware-only'
+        if: env.LOADER_ONLY != '1' && inputs.targets != 'screen-firmware-only'
         run: |
           {
             ln -sfn "$GITHUB_WORKSPACE/Mu-Silicium" k90-kernel/Mu-Silicium
@@ -190,7 +205,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: inputs.targets != 'screen-firmware-only'
         with:
-          name: ${{ inputs.targets == 'memprobe-only' && 'dodge-memprobe-template' || 'dodge-boot-zero-write' }}-${{ github.run_attempt }}
+          name: ${{ env.LOADER_ONLY == '1' && 'dodge-loader' || inputs.targets == 'memprobe-only' && 'dodge-memprobe-template' || 'dodge-boot-zero-write' }}-${{ github.run_attempt }}
           path: dist-boot/
           if-no-files-found: error
           retention-days: 7
@@ -223,13 +238,13 @@ jobs:
           retention-days: 7
 
   build:
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only'
+    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'kernel-only' && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON((inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -399,6 +414,8 @@ jobs:
             grep -aq "dodge: no memory for signature blob" "$kernel"
             grep -aq "ramfs: file page allocation failed, kr=" "$kernel"
             grep -aq "page-table allocation failed, kr=" "$kernel"
+            grep -aq "dodge: GPU allocation recovery" "$kernel"
+            grep -aq "dodge first GPU error" "$kernel"
             cp "$kernel" "$dist/xnu12377-dodge.bin"
             {
               echo "ath12k=$WITH_WIFI"
@@ -419,6 +436,7 @@ jobs:
           tree="$K/out/ios26-resume/mesa-arm64e"
           obj="$RUNNER_TEMP/userland-obj"
           {
+            git -C "$K" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-metal.patch"
             for target in hello_dyn input26-service libannibale.dylib \
                 libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
                 libannibale-app.dylib libannibale-tweaks.dylib \
@@ -455,6 +473,9 @@ jobs:
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
             /usr/bin/codesign --force --sign - "$bundle"
+            for metal in "$bundle/AnnibaleMetal" "$dist/libannibalemetal.dylib"; do
+              grep -aq "dodge: native Metal buffer accepted" "$metal"
+            done
 
             python3 -m venv "$RUNNER_TEMP/mesa-venv"
             export AIR_VENV="$RUNNER_TEMP/mesa-venv/bin"

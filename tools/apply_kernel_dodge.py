@@ -21,6 +21,7 @@ Changes made (all strictly preserving K90 behavior on `annibale` while isolating
 6. Display (`MiniIOMobileFramebuffer.cpp`, `MiniFramebufferFlip.inc`, `MiniFramebufferUserClient.inc`):
    - On `dodge`: inherit GOP resolution (1440x3168) when `fbwidth`/`fbheight` are not explicitly overridden, disable K90 flip/dim/DCS (`fb_dcs=4`) path, and skip Goodix display power hook.
 7. Resident RAM boot: opt-in zone VA sizing, allocator failure codes and an out-of-memory return for signature storage.
+8. Serialize framebuffer health checks; allow guarded recovery between requests and preserve the first GPU error.
 """
 from __future__ import annotations
 
@@ -72,6 +73,176 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
 \t    VM_KERN_MEMORY_IOKIT);
 \tif (kr != KERN_SUCCESS) {
 \t\tprintf("adreno8: %u: page-table allocation failed, kr=%d\\n", adreno8_step, kr);""",
+    )
+
+
+def patch_gpu_runtime(xfiles: Path) -> None:
+    gpu = xfiles / "bsd" / "dev" / "adreno8"
+    cpp = xfiles / "iokit" / "Kernel" / "AnnibaleGPU.cpp"
+
+    # A health check consumes firmware messages. It cannot run in parallel
+    # with a submission, a frequency vote or another wait on the GPU lock.
+    replace_once(
+        cpp,
+        """\tbool stopped = !annibale_gpu_ready();
+
+\tif (gGPULock != NULL) {
+\t\tIOLockLock(gGPULock);
+\t\tstopped = stopped || gGPUReported;
+\t\tIOLockUnlock(gGPULock);
+\t}
+\treturn stopped;""",
+        """\tif (gGPULock == NULL) return true;
+\tIOLockLock(gGPULock);
+\tbool stopped = gGPUReported || !annibale_gpu_ready();
+\tIOLockUnlock(gGPULock);
+\treturn stopped;""",
+    )
+
+    # gpuWait can recover a fault it witnesses. If a health check elsewhere
+    # closed BO admission first, the next client never got as far as gpuWait.
+    # Distinguish that case from unmap, ownership, TLB and shutdown failures.
+    bo = gpu / "adreno8_bo.c"
+    replace_once(
+        gpu / "adreno8_bo_private.h",
+        "bool adreno8_bo_reset_for_recovery(void);",
+        "bool adreno8_bo_reset_for_recovery(void);\nbool adreno8_bo_health_retry_pending(void);",
+    )
+    replace_once(
+        gpu / "adreno8_private.h",
+        "extern bool adreno8_gpu_recover_enabled;",
+        "extern bool adreno8_gpu_recover_enabled;\nextern bool adreno8_init_done;",
+    )
+    replace_once(
+        bo,
+        "void\nadreno8_bo_stop(void)\n{\n\tbo_state = BO_FAILED;",
+        """static bool health_retry;
+
+bool
+adreno8_bo_health_retry_pending(void)
+{
+\treturn bo_state == BO_FAILED && health_retry && adreno8_gpu_recover_enabled;
+}
+
+void
+adreno8_bo_stop(void)
+{
+\thealth_retry = false;
+\tbo_state = BO_FAILED;""",
+    )
+    replace_once(
+        bo,
+        """\t    !adreno8_hwsched_ready() || !adreno8_hfi_poll() || adreno8_gpu_faulted())
+\t\treturn bo_fail("health check");""",
+        """\t    !adreno8_hwsched_ready() || !adreno8_hfi_poll() || adreno8_gpu_faulted()) {
+\t\tbo_fail("health check");
+\t\thealth_retry = adreno8_init_done && adreno8_gpu_recover_enabled;
+\t\treturn false;
+\t}""",
+    )
+    replace_once(bo, "\tbo_checked = 0;\n\tbo_state = BO_ENABLED;",
+                 "\thealth_retry = false;\n\tbo_checked = 0;\n\tbo_state = BO_ENABLED;")
+    replace_once(
+        cpp,
+        "bool annibale_gpu_recover(void);",
+        "bool annibale_gpu_recover(void);\nbool adreno8_bo_health_retry_pending(void);",
+    )
+    replace_once(
+        cpp,
+        "bool\nAnnibaleGPUUserClient::start(IOService * provider)",
+        """/* gGPULock held. Never retry a failed unmap, close or old submission. */
+static bool
+dodgeRecoverForAllocation(void)
+{
+\tif (gGPUReported || !annibale_platform_is_dodge()) return false;
+\tif (annibale_gpu_accepting()) return true; /* another waiter already recovered */
+\tif (!adreno8_bo_health_retry_pending()) return false;
+\tbool ready = annibale_gpu_recover();
+\tIOLog("dodge: GPU allocation recovery %s\\n", ready ? "completed" : "failed");
+\treturn ready;
+}
+
+bool
+AnnibaleGPUUserClient::start(IOService * provider)""",
+    )
+    replace_once(cpp, "\tbool available = !gGPUReported && annibale_gpu_ready();",
+                 "\tbool available = !gGPUReported && (annibale_gpu_ready() || dodgeRecoverForAllocation());")
+    replace_once(
+        cpp,
+        """\t * behind whatever held it. gGPUReported and the backend's state both move one way only --
+\t * once stopped, nothing is started again in this run -- so a stale read at worst lets a""",
+        """\t * behind whatever held it. A failed health check can now recover under the lock
+\t * at an allocation boundary. A stale read at worst lets a""",
+    )
+    replace_once(
+        cpp,
+        """\tif (selector != kAnnibaleShow &&
+\t    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) || !annibale_gpu_accepting())) {
+\t\treturn kIOReturnNotReady;
+\t}""",
+        """\tif (selector != kAnnibaleShow) {
+\t\tif (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED)) {
+\t\t\treturn kIOReturnNotReady;
+\t\t}
+\t\tif (!annibale_gpu_accepting()) {
+\t\t\tif (selector != kMsmGemNew && selector != kAnnibaleSurface && selector != kAnnibaleMemory) {
+\t\t\t\treturn kIOReturnNotReady;
+\t\t\t}
+\t\t\tIOLockLock(gGPULock);
+\t\t\tbool ready = dodgeRecoverForAllocation();
+\t\t\tIOLockUnlock(gGPULock);
+\t\t\tif (!ready) return kIOReturnNotReady;
+\t\t}
+\t}""",
+    )
+
+    # Repeated texture failures can replace the entire 1 MiB live ring
+    # between two USB reads. Keep the first driver error until loader_return.
+    replace_once(
+        gpu / "adreno8.c",
+        "int\nadreno8_say(const char *format, ...)",
+        """static char dodge_first_error[400];
+static unsigned dodge_error_state;
+
+const char *dodge_gpu_first_error(void);
+const char *
+dodge_gpu_first_error(void)
+{
+\treturn __atomic_load_n(&dodge_error_state, __ATOMIC_ACQUIRE) == 2 ? dodge_first_error : NULL;
+}
+
+int
+adreno8_say(const char *format, ...)""",
+    )
+    replace_once(
+        gpu / "adreno8.c",
+        "\tva_end(list);\n\t/* printf lands in the loader's log through console_write; write the line",
+        """\tva_end(list);
+\tif (adreno8_init_done && adreno8_step == 23 && __atomic_load_n(&dodge_error_state, __ATOMIC_RELAXED) == 0 &&
+\t    annibale_platform_is_dodge() && (strnstr(line, " failed", sizeof(line)) ||
+\t    strnstr(line, " fault", sizeof(line)) || strnstr(line, " fatal", sizeof(line)) ||
+\t    strnstr(line, " timed out", sizeof(line)) || strnstr(line, " timeout", sizeof(line)) ||
+\t    strnstr(line, "not acknowledged", sizeof(line)) || strnstr(line, "last timestamp", sizeof(line)))) {
+\t\tunsigned empty = 0;
+\t\tif (__atomic_compare_exchange_n(&dodge_error_state, &empty, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+\t\t\tstrlcpy(dodge_first_error, line, sizeof(dodge_first_error));
+\t\t\t__atomic_store_n(&dodge_error_state, 2, __ATOMIC_RELEASE);
+\t\t}
+\t}
+\t/* printf lands in the loader's log through console_write; write the line""",
+    )
+    replace_once(
+        xfiles / "osfmk" / "arm64" / "loader_return.c",
+        "\tloader_log_linearize();\n\tif (!loader_return_entered) {\n\t\tloader_log_append_msgbuf();",
+        """\tloader_log_linearize();
+\tif (!loader_return_entered) {
+\t\textern const char *dodge_gpu_first_error(void);
+\t\tconst char *first = dodge_gpu_first_error();
+\t\tif (first != NULL) {
+\t\t\tloader_log_puts("\\n--- dodge first GPU error ---\\n");
+\t\t\tloader_log_puts(first);
+\t\t}
+\t\tloader_log_append_msgbuf();""",
     )
 
 
@@ -496,6 +667,7 @@ annibale_battery_init(void)
         '#include "adreno8_zap_private.h"\n',
         '#include "adreno8_zap_private.h"\n#include <sys/annibale_input.h>\n',
     )
+    patch_gpu_runtime(xfiles)
     replace_once(
         adreno8_c,
         """\tif (!PE_parse_boot_argn("adreno8", &asked, sizeof(asked)) || asked == 0) {

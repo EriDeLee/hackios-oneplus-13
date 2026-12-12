@@ -79,6 +79,7 @@ python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profi
 | `desktop` | LZ4-only memory compression, coherent GPU buffers, no register tracing or 20-second GPU observation loop. Keeps the 160 MHz GPU vote. |
 | `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
 | `adaptive-kmem` | Adds `dodge_kmem=1` to `adaptive`. Requires a kernel with the resident memory patch. |
+| `adaptive-recover` | Starts from `adaptive-kmem`, uses explicit GPU cache synchronization and enables Adreno recovery. |
 
 For the experimental profiles, `340000000` selects the original 13 GiB
 window. `380000000` requests 14 GiB and halves the compressor backing pool
@@ -100,8 +101,10 @@ file pages and GPU page tables both use it. On `dodge` with a 13 or 14 GiB
 window and at most 4 GiB left after the static mappings, `adaptive-kmem`
 reduces the zone **virtual address reservation** from 16 to 12 GiB. The
 physical zone budget still follows XNU's normal calculation. The expected
-gain is about 1.33 GiB for each of the three kernel allocation ranges;
-the exact addresses vary at boot. This layout needs device verification.
+gain is about 1.33 GiB for each of the three kernel allocation ranges.
+The 14 GiB run with kernel #19 reported 2253 MiB of private data VA.
+It reached the desktop with complete app icons but stopped presenting
+frames at swap 522. The first GPU error had already left the live log.
 
 Compare `adaptive` and `adaptive-kmem` on the same patched kernel and
 window. Look for `dodge: zone VA 12 GiB for resident md0`, the measured
@@ -110,3 +113,53 @@ window. Look for `dodge: zone VA 12 GiB for resident md0`, the measured
 profile a failed signature-buffer allocation on `dodge` now returns a
 load error to the caller. Check for `dodge: no memory for signature blob`
 even if the kernel keeps running.
+
+### Display size and GPU recovery
+
+```text
+python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile adaptive-recover --display native --window 380000000 --out local/native.bin
+```
+
+`--display` works with the named profiles for both `build-payload` and `run`.
+All named profiles default to **1440×3168 native rendering**. In both native
+modes the display compositor and panel use the same pixel dimensions. Touch
+coordinates are normalized.
+
+| Display | Render size | Logical width | Panel scaling |
+| --- | --- | ---: | ---: |
+| `native` (default) | 1440×3168 | 480 pt at 3× | 1:1 |
+| `native-4x` (experimental) | 1440×3168 | 360 pt if iOS accepts 4× | 1:1 |
+| `large` | 1200×2640 | 400 pt at 3× | 1.2× upscale |
+| `larger` | 1080×2376 | 360 pt at 3× | 1.33× upscale |
+
+`native-4x` requests four pixels per point in `/chosen/display-scale` while
+keeping the V57 artwork catalog at 3×. It needs the updated USB loader. Check
+`StartWindowServer` for the actual scale, then check that the BGRA import
+and swap source/destination all report 1440×3168. A 1440×3168 screenshot
+alone only establishes the panel resolution.
+
+Use `native-ramboot` in Actions to build the USB loader, kernel and graphics
+components without rebuilding the firmware. Rebuild `root26.apfs` with
+`tools/build_images.py --target root` and the new userland artifact. The
+Metal plugin and dylib now allow up to 20 MiB on the caller-memory path:
+the previous 16 MiB cutoff rejected an 18,251,776-byte full-screen request.
+Look for `dodge: native Metal buffer accepted` in the log.
+
+Only the GPU page-table walker advertises `dma-coherent` in the PJZ110
+device tree. The recovery profile asks the driver to flush graphics data
+explicitly. On a new kernel, a failed runtime health check can also trigger
+recovery at the next allocation boundary. Check the final log for
+`dodge first GPU error` and `dodge: GPU allocation recovery`.
+
+The progress-screen logo is rendered by the USB loader before iOS takes
+over. Use `kernel-loader` in Actions to build the kernel and the standalone
+loader together, or `loader-only` for just the loader. Extract `dodge-loader-*`
+and combine it with a previously verified diskless **screen probe image**:
+
+```text
+python tools/assemble_ramboot.py --screen-image SCREEN.img --screen-sha256 SCREEN_IMAGE_SHA256 --loader-dir LOADER_DIR --build-id FULL_COMMIT --out local/boot-dodge-ramboot.img
+```
+
+Use the SHA-256 of the entire screen image here. The assembler verifies
+its firmware, replaces the diagnostic payload with the loader and USB flag,
+and preserves the BootShim, device tree and Android ramdisk.
