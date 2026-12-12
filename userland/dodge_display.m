@@ -1,7 +1,7 @@
-/* 23G90, V57. Rendering stays at 1440 x 3168, four pixels per point.
- * Only the status-bar layout and two kinds of artwork need a fallback. */
+/* 23G90, V57 artwork on a 1440 x 3168 OnePlus 13, four pixels per point. */
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -14,6 +14,7 @@
 @protocol DodgeScreen <NSObject>
 - (BOOL)_isEmbeddedScreen;
 - (CGFloat)_scale;
+- (CGRect)nativeBounds;
 @end
 
 @protocol DodgeLeaf <NSObject>
@@ -27,7 +28,8 @@ typedef Class (*Provider)(id, SEL, id<DodgeScreen>, id);
 typedef CGImageRef (*Logo)(id, SEL, const char *, int, int);
 typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 
-enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage, Count };
+enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
+    IslandDevice, IslandScene, IslandCurtain, IslandActivity, IslandBanner, Count };
 static IMP original[Count];
 static bool springboard, backboard;
 
@@ -41,21 +43,118 @@ note_once(unsigned slot, const char *what)
 	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
-/* In 23G90 a nil result here selects the red rdar:45025538 provider.
- * The fixed-notch table has no 1440-pixel entry. Use the system's compact
- * split layout (up to 402 points) only when the normal selection failed. */
+/* OxygenOS .402, android_framework_res_overlay.display.product.23893:
+ * config_mainBuiltInDisplayCutout is x ±38, y 0..160 in panel pixels.
+ * This is an exclusion rectangle. The panel already has the actual hole. */
+enum { PanelWidth = 1440, PanelHeight = 3168, Scale = 4, CutoutWidth = 76, BarHeight = 160 };
+typedef struct { CGFloat top, leading, bottom, trailing; } BarInsets;
+typedef BarInsets (*InsetsMethod)(id, SEL, CGFloat, BOOL);
+
+static struct bar_profile {
+	dispatch_once_t once;
+	const char *base, *name;
+	Class cls;
+	InsetsMethod insets;
+} bars[] = {
+	[SystemBar] = { .base = "STUIStatusBarVisualProvider_Split1080_Wide", .name = "DodgeSystemBar" },
+	[AppBar] = { .base = "_UIStatusBarVisualProvider_Split1080_Wide", .name = "DodgeApplicationBar" }
+};
+
+static CGFloat bar_height(id self, SEL cmd) { (void)self; (void)cmd; return (CGFloat)BarHeight / Scale; }
+static CGFloat bar_scale(id self, SEL cmd) { (void)self; (void)cmd; return Scale; }
+static CGFloat bar_width(id self, SEL cmd) { (void)self; (void)cmd; return PanelWidth; }
+static CGSize cutout_size(id self, SEL cmd)
+{
+	return (CGSize){ (CGFloat)CutoutWidth / Scale, bar_height(self, cmd) };
+}
+
+static CGRect cutout_rect(id self, SEL cmd)
+{
+	return (CGRect){ { (CGFloat)(PanelWidth - CutoutWidth) / (2 * Scale), 0 }, cutout_size(self, cmd) };
+}
+
+/* FixedSplit normally centres the left and right groups halfway to a wide
+ * notch. A single round hole would put them almost a quarter-screen in. */
+static CGFloat bar_group_center(id self, SEL cmd)
+{
+	(void)self; (void)cmd;
+	return 54;
+}
+
+static BarInsets bar_insets(unsigned slot, id self, SEL cmd, CGFloat center, BOOL trailing)
+{
+	/* Keep Apple's width calculation for the battery, signal and Wi-Fi
+	 * group. Centre its 20 pt row within the portrait exclusion height. */
+	BarInsets edges = bars[slot].insets(self, cmd, center, trailing);
+	edges.top = edges.bottom = (bar_height(self, cmd) - 20) / 2;
+	return edges;
+}
+
+static BarInsets system_insets(id self, SEL cmd, CGFloat center, BOOL trailing)
+{
+	return bar_insets(SystemBar, self, cmd, center, trailing);
+}
+
+static BarInsets app_insets(id self, SEL cmd, CGFloat center, BOOL trailing)
+{
+	return bar_insets(AppBar, self, cmd, center, trailing);
+}
+
+/* Specialise the fixed layout for the internal screen only. Verify the
+ * inherited ABI before adding overrides; never change the stock classes. */
+static void
+make_bar(void *context)
+{
+	struct bar_profile *bar = context;
+	Class base = objc_lookUpClass(bar->base);
+	if (!base) return;
+	const struct { bool meta; const char *sel, *type; IMP fn; } methods[] = {
+		{ true, "height", "d16@0:8", (IMP)bar_height },
+		{ true, "referenceScreenScale", "d16@0:8", (IMP)bar_scale },
+		{ true, "nativeDisplayWidth", "d16@0:8", (IMP)bar_width },
+		{ true, "notchSize", "{CGSize=dd}16@0:8", (IMP)cutout_size },
+		{ false, "notchRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", (IMP)cutout_rect },
+		{ false, "leadingCenteringEdgeInset", "d16@0:8", (IMP)bar_group_center },
+		{ false, "trailingCenteringEdgeInset", "d16@0:8", (IMP)bar_group_center },
+		{ false, "_edgeInsetsFromCenteringEdgeInset:trailing:",
+		    "{NSDirectionalEdgeInsets=dddd}28@0:8d16B24", (IMP)(bar == &bars[SystemBar] ? system_insets : app_insets) },
+	};
+	Class cls = objc_allocateClassPair(base, bar->name, 0);
+	if (!cls) return;
+	for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+		SEL sel = sel_registerName(methods[i].sel);
+		Method m = class_getInstanceMethod(methods[i].meta ? object_getClass(base) : base, sel);
+		const char *type = m ? method_getTypeEncoding(m) : NULL;
+		if (!type || strcmp(type, methods[i].type) ||
+		    !class_addMethod(methods[i].meta ? object_getClass(cls) : cls, sel, methods[i].fn, type)) {
+			objc_disposeClassPair(cls);
+			return;
+		}
+		if (methods[i].fn == (IMP)system_insets || methods[i].fn == (IMP)app_insets)
+			bar->insets = (InsetsMethod)method_getImplementation(m);
+	}
+	bar->cls = cls;
+	objc_registerClassPair(cls);
+}
+
 static Class
 provider(unsigned slot, id self, SEL cmd, id<DodgeScreen> screen, id info)
 {
 	Class result = ((Provider)original[slot])(self, cmd, screen, info);
-	if (result || ![screen respondsToSelector:@selector(_isEmbeddedScreen)] ||
+	if (![screen respondsToSelector:@selector(_isEmbeddedScreen)] ||
 	    ![screen respondsToSelector:@selector(_scale)] ||
+	    ![screen respondsToSelector:@selector(nativeBounds)] ||
 	    ![screen _isEmbeddedScreen] || [screen _scale] != 4) return result;
-	const char *name = slot == SystemBar ? "STUIStatusBarVisualProvider_DynamicSplitMedium" :
-	    "_UIStatusBarVisualProvider_DynamicSplitMedium";
-	result = objc_lookUpClass(name);
-	if (result) note_once(slot, name);
-	return result;
+	CGSize pixels = [screen nativeBounds].size;
+	if (pixels.width != PanelWidth || pixels.height != PanelHeight) return result;
+	struct bar_profile *bar = &bars[slot];
+	dispatch_once_f(&bar->once, bar, make_bar);
+	if (bar->cls) {
+		note_once(slot, slot == SystemBar ? "system single hole 76x160" : "app single hole 76x160");
+		return bar->cls;
+	}
+	note_once(slot, "single-hole provider unavailable");
+	return result ?: objc_lookUpClass(bar->base);
 }
 
 static Class system_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
@@ -66,6 +165,28 @@ static Class system_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
 static Class app_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
 {
 	return provider(AppBar, self, cmd, screen, info);
+}
+
+/* 23G90 creates these two main-display scenes independently of the bar
+ * provider. Both creation methods normally return early on a non-island
+ * phone. Keep Live Activities on their banner path. */
+static BOOL no_island(id self, SEL cmd)
+{
+	(void)self; (void)cmd;
+	return NO;
+}
+
+static BOOL use_banner(id self, SEL cmd, id item)
+{
+	(void)item;
+	return no_island(self, cmd);
+}
+
+static void single_hole_scene(id self, SEL cmd, id config)
+{
+	(void)self; (void)config;
+	bool main = cmd == sel_registerName("createHighLevelWindowSceneWithDisplayConfiguration:");
+	note_once(main ? IslandScene : IslandCurtain, main ? "no island scene" : "no island curtain");
 }
 
 static CGImageRef
@@ -137,6 +258,15 @@ image_added(const struct mach_header *header, intptr_t slide)
 	install(AppBar, "_UIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)app_bar);
 	if (!springboard) return;
 	install(SystemBar, "STUIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)system_bar);
+	install(IslandDevice, "SBApplication", true, "_deviceHasDynamicIsland", "B16@0:8", (IMP)no_island);
+	install(IslandScene, "SBSystemApertureController", false, "createHighLevelWindowSceneWithDisplayConfiguration:",
+	    "v24@0:8@16", (IMP)single_hole_scene);
+	install(IslandCurtain, "SBSystemApertureController", false, "createSuperHighLevelCurtainWindowSceneWithDisplayConfiguration:",
+	    "v24@0:8@16", (IMP)single_hole_scene);
+	install(IslandActivity, "SBActivityBannerObserver", false, "_shouldShowSystemApertureUIForActivityItem:",
+	    "B24@0:8@16", (IMP)use_banner);
+	install(IslandBanner, "SBActivityBannerViewController", false, "_shouldShowSystemApertureUI",
+	    "B16@0:8", (IMP)no_island);
 	const char *layer = "makeIconLayerWithInfo:traitCollection:context:options:";
 	const char *image = "makeIconImageWithInfo:traitCollection:context:options:";
 	const char *signature = "@72@0:8{SBIconImageInfo={CGSize=dd}dd}16@48@56Q64";

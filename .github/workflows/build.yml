@@ -19,7 +19,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only, kernel-only, loader-only, kernel-loader, native-ramboot]
+        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only, kernel-only, display-audio-only, loader-only, kernel-loader, native-ramboot]
 
 permissions:
   contents: read
@@ -243,13 +243,13 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
+    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON((inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -275,7 +275,7 @@ jobs:
           path: baseline/hackios-xnu-kernel
           persist-credentials: false
 
-      - if: matrix.part == 'userland-graphics'
+      - if: matrix.part == 'userland-graphics' || matrix.part == 'display-audio'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: iola1999/hackios-xnu-userland
@@ -326,6 +326,7 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
       - name: Install host tools
+        if: matrix.part != 'display-audio'
         env:
           PART: ${{ matrix.part }}
         run: |
@@ -456,6 +457,37 @@ jobs:
             df -h "$GITHUB_WORKSPACE"
           } > "$GITHUB_WORKSPACE/dist-logs/kernel.log" 2>&1
 
+      - name: Build OnePlus 13 status bar and audio HAL
+        if: matrix.part == 'userland-graphics' || matrix.part == 'display-audio'
+        run: |
+          {
+            display=libdodge-display.dylib
+            audio=dist-out/AnnibaleAudio.driver
+            services=baseline/hackios-xnu-userland/userland/src/services
+            mkdir -p "$audio"
+            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+              -Os -Wall -Wextra -Werror -fno-objc-arc -dynamiclib -install_name "/annibale/lib/$display" \
+              repo/userland/dodge_display.m -framework Foundation -framework CoreGraphics -lobjc -o "dist-out/$display"
+            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+              -O1 -bundle "$services/audio_plugin.c" -framework CoreFoundation -o "$audio/AnnibaleAudio"
+            cp "$services/audio_plugin.plist" "$audio/Info.plist"
+            for item in "dist-out/$display" "$audio"; do
+              /usr/bin/codesign --force --sign - "$item"
+              /usr/bin/codesign --verify --strict "$item"
+            done
+            grep -aq 'dodge-display:' "dist-out/$display"
+            grep -aq 'system single hole 76x160' "dist-out/$display"
+            grep -aq 'no island scene' "dist-out/$display"
+            grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
+            grep -aq '/dev/annibale-audio' "$audio/AnnibaleAudio"
+            python3 - "dist-out/$display" "$audio/AnnibaleAudio" <<'PY'
+          import struct, sys
+          for name, kind in zip(sys.argv[1:], (6, 8), strict=True):
+              with open(name, 'rb') as f:
+                  assert struct.unpack('<4I', f.read(16)) == (0xfeedfacf, 0x0100000c, 0x80000002, kind)
+          PY
+          } > dist-logs/display-audio.log 2>&1
+
       - name: Build arm64e userland, Metal and AIR
         if: matrix.part == 'userland-graphics'
         working-directory: baseline
@@ -504,13 +536,6 @@ jobs:
             mkdir -p "$bundle"
             cp "$obj/"*.dylib "$obj/input26-service" "$obj/hello_dyn" "$dist/"
             grep -aq "WidgetRenderer_Default" "$dist/libannibale-sbmetal-experiment.dylib"
-            display=libdodge-display.dylib
-            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
-              -Os -Wall -Wextra -Werror -fno-objc-arc -dynamiclib -install_name "/annibale/lib/$display" \
-              "$GITHUB_WORKSPACE/repo/userland/dodge_display.m" -framework Foundation \
-              -framework CoreGraphics -lobjc -o "$dist/$display"
-            /usr/bin/codesign --force --sign - "$dist/$display"
-            grep -aq "dodge-display:" "$dist/$display"
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
             /usr/bin/codesign --force --sign - "$bundle"

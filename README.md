@@ -19,6 +19,7 @@ for example `dodge-ram-loader-run24-1`.
 | --- | --- | --- |
 | `loader-only` | `dodge-ram-loader-` | USB loader (`loader.efi`, `usb-payload.bin`) and hashes |
 | `kernel-only` | `dodge-kernel-` | XNU `dodge-xnu-12377.bin` and build records |
+| `display-audio-only` | `dodge-display-audio-` | Status-bar library and signed audio HAL for an existing graphics build |
 | `macos-only` | `dodge-kernel-`, `dodge-userland-graphics-` | XNU, arm64e userland, Metal and AIR |
 | `kernel-loader` | `dodge-kernel-`, `dodge-ram-loader-` | XNU and the USB loader |
 | `native-ramboot` | All three component prefixes above | Loader, XNU and graphics |
@@ -200,10 +201,31 @@ pixel dimensions. Touch coordinates are normalized.
 With loader #20 and the V57 identity, `StartWindowServer` reported scale 4
 and the BGRA swap was 1440×3168 → 1440×3168. The artwork catalog ends at 3×.
 The new `libdodge-display.dylib` asks for the available logo, calendar and
-clock-face artwork at 3× while preserving the 4× layout. If iOS cannot select
-a status bar for the embedded display, it tries the compact split layout.
-Look for `dodge-display:` in the log. The R7 and R8 desktops showed the
-status bar, calendar and clock artwork; the second-stage logo also appeared.
+clock-face artwork at 3× while preserving the 4× layout.
+
+### Single camera hole and volume controls (pending device verification)
+
+R13 used the iPhone's dynamic split layout. A SpringBoard scene could
+still draw a capsule over the first icon row even with the kernel mask
+empty. The new helper uses the stock OxygenOS `.402` centre cutout
+reservation (76×160 pixels, 19×40 points at 4×) for both SpringBoard and
+UIKit. It selects the fixed status bar and requests banners for activities.
+Check `dodge-display:` for `system single hole`, `app single hole` and
+`no island scene`.
+
+R13 delivered both volume keys to backboardd but lacked the audio service
+and plug-in. The new helper installs `AnnibaleAudio.driver` at the target
+of the existing HAL symlink and registers `com.apple.audiomxd` on demand.
+Check `annibale: audio: the speaker is with the HAL` and
+`annibale-audio: the volume:` while pressing the buttons. Physical speaker
+output still needs a OnePlus audio backend.
+
+With an older `--userland-dist`, extract the `display-audio-only` artifact
+separately and pass `--display-audio-dir PATH` to `tools/build_images.py`
+with `--target helper`. New full graphics builds already include both files.
+Keep `--camera-bridge` if the previous helper used it.
+
+### Building the graphics components
 
 Use `native-ramboot` in Actions to build the USB loader, kernel and graphics
 components without rebuilding the firmware. Rebuild `root26.apfs` with

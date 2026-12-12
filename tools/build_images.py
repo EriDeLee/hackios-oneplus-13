@@ -42,6 +42,9 @@ HELPER_LIB_DIR = f"/{HELPER_VOLUME}/lib"
 METAL_PLUGIN = "AnnibaleMetal"
 METAL_BUNDLE = f"{METAL_PLUGIN}.bundle"
 AUDIO_DRIVER = "AnnibaleAudio.driver"
+AUDIO_JOB = "com.apple.audiomxd"
+AUDIO_SERVICES = ("com.apple.coremedia.volumecontroller.xpc", "com.apple.audio.AudioSession",
+                  "com.apple.audio.driver-registrar")
 METAL_COMPAT_LIB = "libannibale-sbmetal-experiment.dylib"
 CAMERA_BRIDGE_LIB = "libannibale-media.dylib"
 SPRINGBOARD_LIB = "libannibale-sb26.dylib"
@@ -1541,6 +1544,28 @@ def _generate_var_skel(os_vol, userland_dir: Path, timezone: str = "Asia/Shangha
     return payload
 
 
+def _stage_display_audio(root: VNode, directory: Path) -> None:
+    """Install the paired 23G90 plug-ins at the paths used by the existing system image."""
+    bundle = directory / AUDIO_DRIVER
+    info = plistlib.loads((bundle / "Info.plist").read_bytes())
+    factory = "7C3E5B0A-52D4-4F6B-9E0D-6B1A2D7F0C51"
+    if (info.get("CFBundleExecutable") != "AnnibaleAudio" or info.get("CFBundlePackageType") != "BNDL" or
+            info.get("CFPlugInFactories", {}).get(factory) != "AnnibaleAudio_Create" or
+            info.get("CFPlugInTypes", {}).get("443ABAB8-E7B3-491A-B985-BEB9187030DB") != [factory]):
+        raise ValueError("unexpected audio HAL factory or executable")
+    for name, kind, markers in (
+        (DISPLAY_COMPAT_LIB, 6, (b"system single hole 76x160", b"app single hole 76x160", b"no island scene")),
+        (f"{AUDIO_DRIVER}/AnnibaleAudio", 8, (b"AnnibaleAudio_Create", b"/dev/annibale-audio")),
+    ):
+        data = (directory / name).read_bytes()
+        if (data[:16] != struct.pack("<4I", 0xfeedfacf, 0x0100000c, 0x80000002, kind) or
+                not all(marker in data for marker in markers)):
+            raise ValueError(f"expected the OnePlus 13 arm64e display/audio build: {name}")
+        v_put_bytes(root, f"lib/{name}", data, mode=0o755)
+    for name in ("Info.plist", "_CodeSignature/CodeResources"):
+        v_put_host_file(root, f"lib/{AUDIO_DRIVER}/{name}", bundle / name, mode=0o644)
+
+
 def build_helper_vtree(
     volumes: dict[str, object],
     userland_dist: Path,
@@ -1548,6 +1573,7 @@ def build_helper_vtree(
     gpu_firmware: Path | None,
     include_on_demand_jobs: bool = True,
     camera_bridge: bool = False,
+    display_audio_dir: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1572,11 +1598,18 @@ def build_helper_vtree(
     for dylib in sorted(userland_dist.glob("*.dylib")):
         v_put_host_file(root, f"lib/{dylib.name}", dylib, mode=0o755)
 
+    if display_audio_dir is not None and not include_on_demand_jobs:
+        raise ValueError("display/audio requires on-demand jobs")
+    audio = display_audio_dir or userland_dist
+    with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
+    if with_audio:
+        _stage_display_audio(root, audio)
+
     metal_bundle = userland_dist / METAL_BUNDLE
     if not (metal_bundle / METAL_PLUGIN).is_file():
         raise FileNotFoundError(f"missing upstream Metal plugin {METAL_BUNDLE} in {userland_dist}")
     for lib in (METAL_COMPAT_LIB, DISPLAY_COMPAT_LIB):
-        if not (userland_dist / lib).is_file():
+        if v_lookup(root, f"lib/{lib}") is None:
             raise FileNotFoundError(f"missing 23G90 display library: {lib}; rebuild userland-graphics")
     if b"WidgetRenderer_Default\0" not in (userland_dist / METAL_COMPAT_LIB).read_bytes():
         raise ValueError("userland-graphics lacks the 23G90 widget renderer target")
@@ -1741,12 +1774,18 @@ def build_helper_vtree(
         all_sources = [(n, ld_map[n]) for n in sorted(ld_map)] + [(n, la_map[n]) for n in sorted(la_map)]
         for fname, ino in all_sources:
             label = fname[:-6]
-            if label in explicit_set or any(w in label for w in MKJOBS_DENY):
+            # Only the stock service which owns the volume-controller endpoint.
+            # Keep Bluetooth, USB audio and analytics out of this exception.
+            audio_job = with_audio and label == AUDIO_JOB
+            if label in explicit_set or (not audio_job and any(w in label for w in MKJOBS_DENY)):
                 continue
             job = _normalize_job(plistlib.loads(ino.open().read()), flags)
             prog = job.get("Program") or (job.get("ProgramArguments") or [""])[0]
             if job.get("Disabled") is True or not job.get("MachServices") or not program_present(prog):
                 continue
+            if audio_job and (job.get("Label") != AUDIO_JOB or prog != "/usr/libexec/audiomxd" or
+                              not all(job["MachServices"].get(k) for k in AUDIO_SERVICES)):
+                raise ValueError("unexpected 23G90 audio service configuration")
             events = job.get("LaunchEvents") or {}
             retained = {}
             if events.get("com.apple.xpc.activity"):
@@ -1789,6 +1828,8 @@ def build_helper_vtree(
 
     if camera_bridge and "com.apple.cameracaptured.plist" not in job_dicts:
         raise ValueError("camera bridge requires the on-demand camera capture service")
+    if with_audio and f"{AUDIO_JOB}.plist" not in job_dicts:
+        raise ValueError("the audio HAL requires the 23G90 audiomxd service")
     print(
         f"[helper] staged {len(job_dicts)} LaunchDaemons ({len(DEFAULT_IOS_JOBS)} explicit + {on_demand_count} on-demand + project)",
         flush=True,
@@ -1825,12 +1866,16 @@ def main() -> int:
     renamed_option(ap, "--core-jobs-only", "--no-rest-jobs", action="store_true",
                    help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
+    ap.add_argument("--display-audio-dir", type=Path,
+                    help="Use a display-audio-only artifact with an existing userland-graphics directory")
     renamed_option(ap, "--keep-update-firmware", "--keep-update-fw", action="store_true",
                    help="Keep unused Apple /usr/standalone/update blobs")
     ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
     if args.camera_bridge and (args.core_jobs_only or args.target == "system"):
         ap.error("--camera-bridge requires a helper build with on-demand jobs")
+    if args.display_audio_dir is not None and (args.core_jobs_only or args.target == "system"):
+        ap.error("--display-audio-dir requires a helper build with on-demand jobs")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     mkapfs = load_mkapfs_module(args.xnu_userland)
@@ -1856,6 +1901,7 @@ def main() -> int:
                 args.gpu_firmware,
                 include_on_demand_jobs=not args.core_jobs_only,
                 camera_bridge=args.camera_bridge,
+                display_audio_dir=args.display_audio_dir,
             )
             write_apfs_from_vtree(
                 mkapfs,
