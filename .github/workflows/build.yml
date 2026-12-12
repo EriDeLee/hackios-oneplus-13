@@ -4,7 +4,7 @@ run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_
 on:
   push:
     branches: [main]
-    paths: ['tools/patch_dodge_radio.py', 'kernel/files/iokit/Kernel/DodgeScanout.inc']
+    paths: ['.github/workflows/build.yml', 'tools/patch_dodge_radio.py', 'kernel/files/iokit/Kernel/DodgeScanout.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -246,7 +246,10 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'R15: ')) || inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'R15: ')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
