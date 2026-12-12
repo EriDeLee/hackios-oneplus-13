@@ -7,42 +7,47 @@ diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
  __startup_data static vm_map_size_t         zone_meta_size;
  __startup_data static vm_map_size_t         zone_bits_size;
  __startup_data static vm_map_size_t         zone_xtra_size;
-@@ -10094,3 +10095,20 @@ zone_set_map_sizes(void)
+@@ -10094,3 +10095,25 @@ zone_set_map_sizes(void)
  	zone_pages_wired_max = (uint32_t)atop(trunc_page(zsize));
 +
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
 +	/*
-+	 * With md0 resident, less than 4 GiB remains for the VM. Rebalance
-+	 * address space, not the physical zone budget. Decide before the
-+	 * restriction, metadata, KMEM claim and submaps are sized.
++	 * md0 lives below topOfKernelData. Each extra GiB of RAM also
++	 * consumes a GiB of VA in the physical aperture. Trade zone VA
++	 * for that space before sizing metadata, restrictions and submaps.
 +	 */
 +	extern bool annibale_platform_is_dodge(void);
 +	uint32_t dodge_kmem = 0;
 +	if (PE_parse_boot_argn("dodge_kmem", &dodge_kmem, sizeof(dodge_kmem)) &&
-+	    dodge_kmem == 1 && annibale_platform_is_dodge() &&
-+	    (max_mem == (13ULL << 30) || max_mem == (14ULL << 30)) &&
-+	    sane_size > 0 && sane_size <= (4ULL << 30)) {
-+		zone_va_size = 12ULL << 30;
-+		printf("dodge: zone VA 12 GiB for resident md0\n");
++	    dodge_kmem == 1 && annibale_platform_is_dodge()) {
++		if (max_mem == (16ULL << 30) && sane_size > (4ULL << 30) && sane_size <= (6ULL << 30)) {
++			zone_va_size = 10ULL << 30;
++			printf("dodge: resident 16 GiB, zone VA 10 GiB, VM %llu MiB\n",
++			    (unsigned long long)sane_size >> 20);
++		} else if ((max_mem == (13ULL << 30) || max_mem == (14ULL << 30)) &&
++		    sane_size > 0 && sane_size <= (4ULL << 30)) {
++			zone_va_size = 12ULL << 30;
++			printf("dodge: zone VA 12 GiB for resident md0\n");
++		}
 +	}
 +#endif
  
  
-@@ -10099,5 +10117,5 @@ zone_set_map_sizes(void)
+@@ -10099,5 +10122,5 @@ zone_set_map_sizes(void)
  	 */
  	vm_offset_t vm_submap_size = round_page(
 -		(submap_ratios[Z_SUBMAP_IDX_VM] * ZONE_MAP_VA_SIZE) /
 +		(submap_ratios[Z_SUBMAP_IDX_VM] * zone_va_size) /
  		zone_submap_ratios_denom()) +
  	    zone_submap_left_guard_size(Z_SUBMAP_IDX_VM) +
-@@ -10113,5 +10131,5 @@ zone_set_map_sizes(void)
+@@ -10113,5 +10136,5 @@ zone_set_map_sizes(void)
  #endif /* MACH_ASSERT */
  
 -	zone_meta_size = round_page(atop(ZONE_MAP_VA_SIZE) *
 +	zone_meta_size = round_page(atop(zone_va_size) *
  	    sizeof(struct zone_page_metadata)) + ZONE_GUARD_SIZE * 2;
  
-@@ -10145,6 +10163,8 @@ STARTUP(KMEM, STARTUP_RANK_FIRST, zone_set_map_sizes);
+@@ -10145,6 +10168,8 @@ STARTUP(KMEM, STARTUP_RANK_FIRST, zone_set_map_sizes);
   * necessary VM zones.
   */
 -KMEM_RANGE_REGISTER_STATIC(zones, &zone_map_range, ZONE_MAP_VA_SIZE);
@@ -52,13 +57,29 @@ diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
  KMEM_RANGE_REGISTER_DYNAMIC(zone_meta, &zone_info.zi_meta_range, ^{
  	return zone_meta_size + zone_bits_size + zone_xtra_size;
  });
-@@ -10158,5 +10178,5 @@ static void
+@@ -10158,5 +10183,5 @@ static void
  zone_init(void)
  {
 -	vm_size_t           remaining_size = ZONE_MAP_VA_SIZE;
 +	vm_size_t           remaining_size = zone_va_size;
  	mach_vm_offset_t    submap_min = 0;
  	uint64_t            denom = zone_submap_ratios_denom();
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -119,9 +119,9 @@
+ /*
+  * With 4K pages every GB of DRAM costs one L2 page in each of the two
+  * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
+- * 2 GB device (8 pages); 32 pages cover 14 GB, the most the loader gives
+- * (its payload entry "memsize"): iOS 26's system image is about 5 GB.
++ * 2 GB device. For the 16 GiB dodge trial allow two L1 roots and up to
++ * 17 L2 pages per mapping including a misaligned base, plus four spare.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 32)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c

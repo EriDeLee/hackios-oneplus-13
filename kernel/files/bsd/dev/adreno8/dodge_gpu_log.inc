@@ -3,7 +3,8 @@
  * allocation, waiting or partial records if another CPU stops mid-copy. */
 enum {
 	DODGE_ERRORS = 0, DODGE_MAPPING = 6, DODGE_INFLIGHT = 18,
-	DODGE_RECOVERY = 36, DODGE_TERMINAL = 44, DODGE_EXITS = 45, DODGE_LINES = 61
+	DODGE_RECOVERY = 36, DODGE_TERMINAL = 44, DODGE_EXITS = 45,
+	DODGE_CAMERA = 61, DODGE_MEMORY = 65, DODGE_LINES = 81
 };
 static struct {
 	unsigned state;
@@ -32,7 +33,11 @@ dodge_gpu_note(const char *line)
 	if (DODGE_MATCH("dodge: GPU terminal")) {
 		dodge_gpu_save(DODGE_TERMINAL, DODGE_EXITS, line);
 	} else if (DODGE_MATCH("dodge: display exit ")) {
-		dodge_gpu_save(DODGE_EXITS, DODGE_LINES, line);
+		dodge_gpu_save(DODGE_EXITS, DODGE_CAMERA, line);
+	} else if (DODGE_MATCH("dodge: camera exit ")) {
+		dodge_gpu_save(DODGE_CAMERA, DODGE_MEMORY, line);
+	} else if (DODGE_MATCH("dodge: GPU peak ")) {
+		dodge_gpu_save(DODGE_MEMORY, DODGE_LINES, line);
 	} else if (DODGE_MATCH("GPU recovery ") || DODGE_MATCH("GPU allocation recovery ")) {
 		dodge_gpu_save(DODGE_RECOVERY, DODGE_TERMINAL, line);
 	} else if (DODGE_MATCH("adreno8: fault ") || DODGE_MATCH("fault context SCTLR") || DODGE_MATCH("dodge: GPU leaf ")) {

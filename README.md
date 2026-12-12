@@ -80,7 +80,7 @@ python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profi
 | `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
 | `adaptive-kmem` | Adds `dodge_kmem=1` to `adaptive`. Requires a kernel with the resident memory patch. |
 | `adaptive-recover` | Starts from `adaptive-kmem`, uses explicit GPU cache synchronization and enables Adreno recovery. |
-| `adaptive-display` | Direct GPU imports and recovery, with guarded native scanout. Requires a 14 GiB window, V57 and native 4×. |
+| `adaptive-display` | Direct GPU imports and recovery, with guarded native scanout. Requires 14 GiB (R9) or the optional 16 GiB layout (R10), V57 and native 4×. |
 
 For the experimental profiles, `340000000` selects the original 13 GiB
 window. `380000000` requests 14 GiB and halves the compressor backing pool
@@ -191,11 +191,80 @@ panel commands and scaling stay off.
 Large render targets (8 MiB or more) skip Mesa's second reuse cache. The
 kernel admits up to 96 MiB of idle buffers per GPU client, reducing that
 budget under pressure. The 96 MiB recording buffer is allocated on demand.
-These are mitigations to test: R8's final message buffer had already lost
-the exit reasons. The next kernel saves up to 16 `dodge: display exit`
-records separately, with the process, signal, reason namespace and code,
-footprint, peak, limit and available memory. In XNU 12377 namespace 1 is
-jetsam, 2 is a signal and 20 is the watchdog.
+The returned log has separate slots for the first 16 `dodge: display exit`
+records with the signal, reason, footprint, peak, limit and available memory.
+In XNU 12377 namespace 1 is jetsam, 2 is a signal, 15 is RunningBoard and
+20 is the watchdog.
+
+R9 enabled both native buffers on PJZ110. INTF1 advanced 12 times in
+200 ms. Tearing improved but frame pacing was still uneven. The retained
+log showed `backboardd` at 1885 MiB with only 96 MiB available, killed for
+VM page shortage (`1:0x4`). SpringBoard then exited with reason `15:0`.
+The display service footprint includes more than its GPU buffers.
+
+### R10 experiments (offline checks only)
+
+The 24 GiB phone had a contiguous 21 GiB EFI range starting at `0x8c0000000`.
+The resident system disk and boot data occupied 10.26 GiB. A 16 GiB window
+would leave about 5.74 GiB instead of 3.74 GiB before runtime allocations.
+The loader requires the matching EFI base and size, a 10–11 GiB resident
+disk and the new kernel. XNU reserves additional bootstrap page tables
+and reduces zone VA from 12 to 10 GiB to accommodate the physical mapping.
+
+```text
+python tools/ramboot.py build-payload --profile adaptive-display --window 400000000 --kernel KERNEL --root-apfs HELPER --out local/native-16g.bin
+```
+
+Check `dodge-ram16=1` on the loader and `dodge: resident 16 GiB, zone VA 10 GiB`
+in the kernel log. Keep the same kernel and helper for the `380000000`
+control. Test the following options separately:
+
+* `--hold-surfaces`: keep the source IOSurfaces marked in use until the
+  display thread finishes reading them. Requires `--scanout double`.
+* `--gpu-mhz 832`: separate GPU comparison for the Sun v2 power table.
+  Stock .402 uses a different 832 MHz power level on v1. Keep the 607 MHz
+  default when the revision is unknown. Thermal limits still apply.
+
+`dodge: GPU peak` records per-client mapping totals by type at new 256 MiB
+bands starting at 512 MiB. Imported surfaces and caller memory can share
+pages. Do not add them to the process footprint.
+
+### Camera bring-up
+
+The iOS 26.6.2 system disk includes `Camera.app`. Its home-screen tag is
+`still-camera`. [K90's loader](https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnuloader/loader_05_layout_run_kernel.inc#L968-L977)
+advertises a rear camera with `cam=5`. PJZ110 needs its own sensor driver:
+the K90 primary sensor uses CSI PHY 3, which connects to the telephoto
+camera on dodge. The main sensor here uses PHY 5.
+
+Use original **OxygenOS CPH2653_16.0.2.402(EX01)** inputs. Put these files
+together under `local/camera/oxygenos-16.0.2.402/`:
+
+* The full OTA's `vendor_boot.img` and `dtbo.img`.
+* `lib/modules/camera.ko` from `vendor_dlkm` (read as data).
+* All eight `lib64/camera/com.qti.sensormodule.dodge*.bin` files and
+  `etc/camera/camera_engmode.xml` from the same stock `odm` image.
+
+```text
+python tools/camera_dodge.py --stock local/camera/oxygenos-16.0.2.402 --out local/camera/board.json
+```
+
+The tool verifies stock input hashes before using the V5.6.1 sensor tables.
+It resolves the production 5D0D overlay against all eight matching SoC trees
+and checks that the four camera routes agree. It checks single-stream RAW10
+timing against the main and front register tables. The report includes private
+initialization sequences for offline analysis. Real module IDs and the first
+frame still need device verification.
+
+For the telephoto slot only, the stock board omits `cam_v_custom1`.
+The .402 driver skips the missing regulator and retains the delay, consistent
+with [OnePlus's camera driver](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/d50b305f7da9e14715a25120a4ac7b1a4b8b97c3/vendor/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor_utils/cam_sensor_util.c#L2276-L2293).
+Other unresolved supplies block preview export.
+
+For a separate service test, `tools/build_images.py --target root` accepts
+`--camera-bridge` to load the existing 23G90 media library in the capture
+services. The kernel saves the first four `dodge: camera exit` records
+independently of the display records. The bridge alone cannot enable preview.
 
 ### Assembling the USB loader
 

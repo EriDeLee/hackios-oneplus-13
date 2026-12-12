@@ -32,6 +32,7 @@ What this script changes in K90's xnuloader/ tree:
    - Keeps output name `loader.efi` for `-DDIRECT_DODGE_PLAT`.
 8. ui_font_private.h: size the first boot mark for the 1440x3168 panel.
 9. Optional native UI scale: change /chosen/display-scale, keeping the V57 artwork and panel geometry.
+10. Accept exactly one larger RAM layout: 16 GiB with a matching kernel, panel and resident md0.
 """
 from __future__ import annotations
 
@@ -46,6 +47,92 @@ def replace_once(path: Path, old: str, new: str) -> None:
     if count != 1:
         raise RuntimeError(f"{path}: expected 1 match for snippet, found {count}:\n{old[:200]}")
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def patch_resident_window(xdir: Path) -> None:
+    """Leave the old ceiling in place except for the measured 24 GiB board layout."""
+    base = xdir / "loader_01_base_log_dt.inc"
+    limit = "#define MAX_MEM_SIZE_LIMIT  0x380000000ULL        /* 14 GB */"
+    replace_once(base, limit, limit + """
+#define DODGE_RAM16         0x400000000ULL
+#define DODGE_RAM16_BASE    0x8c0000000ULL
+#define DODGE_RAM16_DISK(n) ((n) >= (10ULL << 30) && (n) <= (11ULL << 30))""")
+    # The stock parser rounds down before validating. Do not round a
+    # 16 GiB + remainder request into the one supported extended layout.
+    replace_once(
+        xdir / "loader_04_fault_payload_nvram.inc",
+        "\t\t\tif (pi->max_mem > MAX_MEM_SIZE_LIMIT) {",
+        """\t\t\tif (pi->max_mem > MAX_MEM_SIZE_LIMIT &&
+\t\t\t    (pi->max_mem != DODGE_RAM16 || !str_eq(text, "400000000"))) {""",
+    )
+    replace_once(
+        xdir / "loader_ramdisk.inc",
+        "\t    window > MAX_MEM_SIZE_LIMIT || (window & (BASE_ALIGN - 1)) ||",
+        """\t    (window > MAX_MEM_SIZE_LIMIT && (window != DODGE_RAM16 ||
+\t    PLAT != &platform_dodge || !DODGE_RAM16_DISK(total))) ||
+\t    (window & (BASE_ALIGN - 1)) ||""",
+    )
+    layout = xdir / "loader_05_layout_run_kernel.inc"
+    replace_once(
+        layout,
+        "\tfor (uint64_t off = 0; off < map_size; off += desc_size) {\n\t\tefi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);\n\t\tif (d->type != EfiConventionalMemory) {",
+        """\tif (desc_size < sizeof(efi_memory_descriptor) || map_size > sizeof(map_buf) ||
+\t    map_size % desc_size != 0) return 0;
+\tfor (uint64_t off = 0; off < map_size; off += desc_size) {
+\t\tefi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+\t\tif (d->pages > ((~0ULL - d->phys_start) >> 12) || d->phys_start > ~0ULL - BASE_ALIGN) return 0;
+\t\tif (d->type != EfiConventionalMemory) {""",
+    )
+    replace_once(
+        layout,
+        "\tif (pi->forced_base != 0) {",
+        """\tif (max_mem > MAX_MEM_SIZE_LIMIT && (PLAT != &platform_dodge || max_mem != DODGE_RAM16 ||
+\t    pi->forced_base || best_base != DODGE_RAM16_BASE || best_size < DODGE_RAM16)) {
+\t\tprint("dodge: no matching 16 GiB EFI range\\n");
+\t\treturn 0;
+\t}
+\tif (pi->forced_base != 0) {""",
+    )
+    # The disk is uploaded before the kernel. Reject an older kernel even
+    # when it tries to reuse the already allocated larger window.
+    replace_once(
+        layout,
+        "static int\nrun_kernel(int have_checkpoint, uint64_t checkpoint)",
+        """static int ui_mem_find(const char *, uint32_t, const char *);
+
+static int
+dodge_window_matches(const struct payload_info *pi)
+{
+\tif (pi->max_mem <= MAX_MEM_SIZE_LIMIT && win_size <= MAX_MEM_SIZE_LIMIT) return 1;
+\tif (win_base != DODGE_RAM16_BASE || win_size != DODGE_RAM16 || pi->max_mem != win_size ||
+\t    !DODGE_RAM16_DISK(resident_rd_size) || pi->resident_source || pi->forced_base ||
+\t    !pi->ramdisk_size || !pi->identity || dodge_display_scale(pi->identity, pi->cmdline) != 4 ||
+\t    !ui_mem_find((const char *)pi->kernel, (uint32_t)pi->kernel_size,
+\t    "dodge: resident 16 GiB, zone VA 10 GiB")) return 0;
+\tunsigned kmem = 0;
+\tconst char *c = pi->cmdline;
+\tfor (; *c; c++) {
+\t\tif (c - pi->cmdline >= BOOT_LINE_LENGTH - 128) return 0;
+\t\tif ((c == pi->cmdline || c[-1] == ' ') && starts_with(c, "dodge_kmem=")) {
+\t\t\tif (c[11] != '1' || (c[12] && c[12] != ' ')) return 0;
+\t\t\tkmem++;
+\t\t}
+\t}
+\treturn kmem == 1;
+}
+
+static int
+run_kernel(int have_checkpoint, uint64_t checkpoint)""",
+    )
+    replace_once(
+        layout,
+        '\tif (checkpoint != CHECKPOINT_SELFTEST) ui_boot_progress(8, "Allocating 12 GB physical memory window...", log_buf, log_len);',
+        """\tif (!dodge_window_matches(&pi)) {
+\t\tprint("dodge: mismatched 16 GiB kernel, disk or window\\n");
+\t\treturn 0;
+\t}
+\tif (checkpoint != CHECKPOINT_SELFTEST) ui_boot_progress(8, "Checking physical memory window...", log_buf, log_len);""",
+    )
 
 
 def main() -> int:
@@ -361,6 +448,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)""",
 \tif (battery_requested) {""",
     )
 
+    patch_resident_window(xdir)
+
     # 6b. loader_06a_screen_ui.inc: K90 dual-buffer copy overlaps 1440x3168 (>12 MiB) on dodge
     inc06a = xdir / "loader_06a_screen_ui.inc"
     replace_once(
@@ -396,6 +485,8 @@ ui_flush_splash_fb(void)
         '\t\t} else if (str_eq(var, "max-download-size")) {',
         """\t\t} else if (str_eq(var, "dodge-ui-scale")) {
 \t\t\tfb_reply("OKAY", dodge_native_panel() ? "4" : "3");
+\t\t} else if (str_eq(var, "dodge-ram16")) {
+\t\t\tfb_reply("OKAY", dodge_native_panel() ? "1" : "0");
 \t\t} else if (str_eq(var, "max-download-size")) {""",
     )
     replace_once(

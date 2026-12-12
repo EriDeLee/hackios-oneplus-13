@@ -93,6 +93,8 @@ jobs:
           grep -aq "$GITHUB_SHA" loader.efi
           grep -aq "disabled in zero-write RAM-boot mode" loader.efi
           grep -aq "dodge-ui-scale" loader.efi
+          grep -aq "dodge-ram16" loader.efi
+          grep -aq "dodge: mismatched 16 GiB kernel" loader.efi
           grep -aq "dodge: native 1440x3168" loader.efi
           sha256sum loader.efi usb-payload.bin | tee SHA256SUMS
 
@@ -411,6 +413,10 @@ jobs:
             grep -aq "dodge Phase 1: keeping GOP framebuffer" "$kernel"
             grep -aq "cpufreq: dodge idle tick ready" "$kernel"
             grep -aq "dodge: zone VA 12 GiB for resident md0" "$kernel"
+            grep -aq "dodge: resident 16 GiB, zone VA 10 GiB" "$kernel"
+            grep -aq "dodge: display source held through copy" "$kernel"
+            grep -aq "dodge: GPU peak" "$kernel"
+            grep -aq "dodge: camera exit" "$kernel"
             grep -aq "dodge: no memory for signature blob" "$kernel"
             grep -aq "ramfs: file page allocation failed, kr=" "$kernel"
             grep -aq "page-table allocation failed, kr=" "$kernel"

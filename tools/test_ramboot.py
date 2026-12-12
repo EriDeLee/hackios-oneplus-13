@@ -148,6 +148,47 @@ class ResidentKernelTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "loader does not support"):
             self.invoke("run", "--system-apfs", str(disk), "--profile", "desktop")
 
+    def test_extended_window_needs_matching_layout_and_isolates_memory_change(self):
+        markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
+                   b"GPU recovery completed; submissions resumed", ramboot.SCANOUT_MARKER)
+        self.kernel.write_bytes(b"\0".join(markers))
+        with self.assertRaisesRegex(ValueError, "16 GiB resident layout"):
+            self.build("adaptive-display", "400000000")
+        self.kernel.write_bytes(b"\0".join((*markers, ramboot.EXTENDED_MARKER)))
+        for value in ("382000000", "3c0000000", "3fe000000", "400000001", "402000000", "480000000"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ramboot.window_bytes(value)
+        for size in ((10 << 30) - 1, (11 << 30) + 1):
+            with self.assertRaisesRegex(ValueError, "resident system disk"):
+                ramboot.window_bytes("400000000", size)
+        self.assertEqual(ramboot.window_bytes("400000000", 0x288ca0000), 16 << 30)
+        control = self.build("adaptive-display", "380000000")
+        trial = self.build("adaptive-display", "400000000")
+        self.assertEqual(trial, {**control, b"memsize": b"400000000\0"})
+        with self.assertRaisesRegex(ValueError, "requires adaptive-display"):
+            ramboot.desktop_cmdline(16 << 30, True, rebalance=True, recover=True)
+
+    def test_source_hold_and_gpu_ceiling_are_independent(self):
+        markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
+                   b"GPU recovery completed; submissions resumed", ramboot.SCANOUT_MARKER, ramboot.EXTENDED_MARKER)
+        self.kernel.write_bytes(b"\0".join(markers))
+        with self.assertRaisesRegex(ValueError, "surface hold"):
+            self.build("adaptive-display", "400000000", "--hold-surfaces")
+        self.kernel.write_bytes(b"\0".join((*markers, ramboot.SURFACE_MARKER)))
+        for window in ("380000000", "400000000"):
+            base = self.build("adaptive-display", window)
+            held = self.build("adaptive-display", window, "--hold-surfaces")
+            cmd = base[b"cmdline"].replace(b"fb_flip=2 ", b"fb_flip=2 dodge_surface_hold=1 ")
+            self.assertIn(b"dodge_surface_hold=1", cmd)
+            self.assertEqual(held, {**base, b"cmdline": cmd})
+            fast = self.build("adaptive-display", window, "--hold-surfaces", "--gpu-mhz", "832")
+            self.assertEqual(fast, {**held, b"cmdline": cmd.replace(b"adreno8_speed=7 ", b"adreno8_speed=10 ")})
+            self.assertIn(b"adreno8_speed=10 ", fast[b"cmdline"])
+        for mode in ("single", "probe"):
+            with self.assertRaisesRegex(ValueError, "double scanout"):
+                ramboot.desktop_cmdline(16 << 30, True, rebalance=True, recover=True,
+                                        scanout=mode, hold_surfaces=True)
+
 
 if __name__ == "__main__":
     unittest.main()

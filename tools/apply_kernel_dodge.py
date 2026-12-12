@@ -337,6 +337,50 @@ dodgeKeptBudget(void)
 def patch_gpu_evidence(xfiles: Path, repo_root: Path) -> None:
     gpu = xfiles / "bsd" / "dev" / "adreno8"
     dispatch = gpu.parent / "annibale" / "annibale_gpu_dispatch.c"
+    iokit = xfiles / "iokit" / "Kernel"
+    # Five-second reporting can miss the entire allocation burst which leads
+    # to a jetsam. Only sample on the first crossing of each 256 MiB band.
+    replace_once(
+        iokit / "AnnibaleGPU.cpp", "\tuint64_t                fBufferBytes;",
+        """\tuint64_t                fBufferBytes;
+\tuint32_t                fDodgePeakBand;
+\tvoid noteDodgePeak(void);""",
+    )
+    replace_once(iokit / "AnnibaleGPU.cpp", "\tfPid = proc_selfpid();",
+                 "\tfPid = proc_selfpid();\n\tfDodgePeakBand = 1;")
+    memory = iokit / "AnnibaleGPUMemory.inc"
+    replace_once(
+        memory, "\t\tenlist(false);\n\t\t/* what the client had the GPU do last",
+        "\t\tnoteDodgePeak();\n\t\tenlist(false);\n\t\t/* what the client had the GPU do last",
+    )
+    replace_once(
+        iokit / "AnnibaleGPU.cpp", '#include "AnnibaleGPUMemory.inc"',
+        """#include "AnnibaleGPUMemory.inc"
+
+/* gGPULock held. Imported mappings are not additional private RAM. */
+void
+AnnibaleGPUUserClient::noteDodgePeak(void)
+{
+\tuint32_t band = (uint32_t)(fBufferBytes >> 28);
+\tif (band <= fDodgePeakBand || !annibale_platform_is_dodge()) return;
+\tfDodgePeakBand = band;
+\tuint64_t own = 0, surfaces = 0, caller = 0, pending = 0;
+\tfor (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+\t\tconst gpu_buffer *b = &fBuffers[i];
+\t\tif (!b->memory) continue;
+\t\tif (b->pooled) own += b->size;
+\t\telse if (b->surface) surfaces += b->size;
+\t\telse caller += b->size;
+\t}
+\tfor (uint32_t i = 0; i < fLeftCount; i++) pending += fLeft[i].size;
+\tadreno8_say("dodge: GPU peak pid %d MiB own %llu surfaces %llu caller %llu pending %llu kept %llu "
+\t    "available %llu at %llu ticks\\n", fPid, own >> 20, surfaces >> 20, caller >> 20,
+\t    pending >> 20, fKeptBytes >> 20,
+\t    ((uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE) >> 20, mach_absolute_time());
+}""",
+    )
+    replace_once(iokit / "AnnibaleGPUSubmit.inc", "\tseg_book = mach_absolute_time();",
+                 "\tnoteDodgePeak();\n\tseg_book = mach_absolute_time();")
     log = repo_root / "kernel" / "files" / "bsd" / "dev" / "adreno8" / "dodge_gpu_log.inc"
     shutil.copy2(log, gpu / log.name)
     replace_once(
@@ -419,6 +463,116 @@ def patch_gpu_evidence(xfiles: Path, repo_root: Path) -> None:
     )
 
 
+def patch_display_sources(iokit: Path) -> None:
+    """Opt-in source protection, independent of the panel's two destination slots."""
+    surface = iokit / "MiniIOSurface.cpp"
+    header = iokit / "MiniIOSurface.h"
+    cpp = iokit / "MiniIOMobileFramebuffer.cpp"
+    pacing = iokit / "MiniFramebufferPacing.inc"
+    replace_once(
+        header, "MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);",
+        """MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+MiniIOSurface * MiniIOSurfaceAcquireDisplay(uint32_t sid);
+void            MiniIOSurfaceReleaseDisplay(MiniIOSurface * surface);""",
+    )
+    replace_once(
+        surface, "\tstatic void deliverZeroUses(void);",
+        "\tstatic void deliverZeroUses(void);\n\tfriend void MiniIOSurfaceReleaseDisplay(MiniIOSurface *);",
+    )
+    # Use the existing parent, opt-out and last-user notification rules.
+    # A holder alone prevents deallocation, but not reuse by the producer.
+    replace_once(
+        surface, '#include "MiniIOSurfaceNotifier.inc"',
+        """#include "MiniIOSurfaceNotifier.inc"
+
+MiniIOSurface *
+MiniIOSurfaceAcquireDisplay(uint32_t sid)
+{
+\tif (gSurfaceLock == NULL || sid == 0 || sid >= MINISURF_TABLE_SIZE) return NULL;
+\tlockSurfaceRefs();
+\tMiniIOSurface *s = gSurfaceTable[sid];
+\tif (s != NULL) {
+\t\tsurfaceHold(s);
+\t\tchangeSurfaceUse(s, 0, 1);
+\t}
+\tIOLockUnlock(gSurfaceLock);
+\treturn s;
+}
+
+void
+MiniIOSurfaceReleaseDisplay(MiniIOSurface *s)
+{
+\tif (s == NULL) return;
+\tlockSurfaceRefs();
+\tchangeSurfaceUse(s, 0, -1);
+\tIOSurfaceRootUserClient::deliverZeroUses();
+\tsurfaceUnhold(s);
+\tIOLockUnlock(gSurfaceLock);
+}""",
+    )
+    replace_once(
+        iokit / "MiniIOSurfaceNotifier.inc", "\t\ts->shared()->useCount = uses;",
+        "\t\t__atomic_store_n(&s->shared()->useCount, uses, __ATOMIC_RELEASE);",
+    )
+    replace_once(
+        cpp, 'static TUNABLE(uint32_t, gFilter, "fb_filter", 1);',
+        """static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+static TUNABLE(uint32_t, gDodgeHoldRequest, "dodge_surface_hold", 0);
+static bool gDodgeHold;""",
+    )
+    replace_once(
+        cpp, "\tfSwapLock = IOLockAlloc();",
+        """\tfSwapLock = IOLockAlloc();
+\t/* Only the normal copy path: deferred filtering may re-read a source later. */
+\tgDodgeHold = gDodgeHoldRequest == 1 && gFlip == 2 && gFilter != 2 && annibale_platform_is_dodge();
+\tif (gDodgeHold) IOLog("dodge: display source held through copy\\n");""",
+    )
+    replace_once(
+        cpp, "\t\tfSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;",
+        """\t\tfSwapSurfaces[slot][layer] = sid == 0 ? NULL :
+\t\t    (gDodgeHold ? MiniIOSurfaceAcquireDisplay(sid) : MiniIOSurfaceCopy(sid));""",
+    )
+    # show() has four completion paths, including GPU and latch timeouts.
+    # On this path the presenter releases every layer outside both framebuffer
+    # locks, then frees exactly one queue slot regardless of how show() exited.
+    text = cpp.read_text(encoding="utf-8")
+    before, body = text.split("\nIOMobileFramebuffer::show(", 1)
+    if body.count("finishSwapLocked();") != 4:
+        raise RuntimeError("Unexpected display completion paths")
+    body = body.replace("finishSwapLocked();", "if (!gDodgeHold) finishSwapLocked();")
+    cpp.write_text(before + "\nIOMobileFramebuffer::show(" + body, encoding="utf-8")
+    replace_once(
+        pacing, "\t\t\tshow(swap, surfaces);",
+        """\t\t\tshow(swap, surfaces);
+\t\t\tif (gDodgeHold) {
+\t\t\t\tfor (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+\t\t\t\t\tMiniIOSurfaceReleaseDisplay(surfaces[layer]);
+\t\t\t\t\tsurfaces[layer] = NULL;
+\t\t\t\t}
+\t\t\t\tIOLockLock(fSwapLock);
+\t\t\t\tfinishSwapLocked();
+\t\t\t\tIOLockUnlock(fSwapLock);
+\t\t\t}""",
+    )
+    # The producer assigns drawn under gGPULock. Sampling before acquiring
+    # that lock could see the previous submission while the new one is queued.
+    replace_once(
+        iokit / "AnnibaleGPU.cpp",
+        """\tuint32_t fence = surface->drawn;
+\tbool done = true;
+\tbool syncCache = false;
+
+\tif (gGPULock != NULL) {
+\t\tIOLockLock(gGPULock);""",
+        """\tbool done = true;
+\tbool syncCache = false;
+
+\tif (gGPULock != NULL) {
+\t\tIOLockLock(gGPULock);
+\t\tuint32_t fence = surface->drawn;""",
+    )
+
+
 def patch_native_display(iokit: Path, repo_root: Path) -> None:
     cpp = iokit / "MiniIOMobileFramebuffer.cpp"
     flip = iokit / "MiniFramebufferFlip.inc"
@@ -469,6 +623,8 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \t\treturn;
 \t}
 \tif (unfinished && !gpu_up) {""")
+    replace_once(cpp, "after %u ms; shown as it is", "after %u ms")
+    patch_display_sources(iokit)
     # With no boot-time recording, the runtime arm path allocates on demand.
     replace_once(cpp, "\t} else if (ensureRecBuffer(96)) {",
                  "\t} else if (!annibale_platform_is_dodge() && ensureRecBuffer(96)) {")

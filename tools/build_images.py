@@ -1298,6 +1298,7 @@ def build_system_vtree(
 # 6. Synthesize root26.apfs virtual tree (auxiliary /annibale volume)
 # ---------------------------------------------------------------------------
 METAL_COMPAT_LIB = "libannibale-sbmetal-experiment.dylib"
+CAMERA_BRIDGE_LIB = "libannibale-media.dylib"
 METAL_DISPLAY_JOBS = ("com.apple.backboardd", "com.apple.iconservices.iconservicesagent")
 DISPLAY_COMPAT_LIB = "libdodge-display.dylib"
 # Each app draws its own status bar. Only backboardd owns ProgressUI, and
@@ -1539,6 +1540,7 @@ def build_root_vtree(
     k90_userland: Path,
     fw_gpu_dir: Path | None,
     include_rest_jobs: bool = True,
+    camera_bridge: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1582,7 +1584,17 @@ def build_root_vtree(
         "/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid",
         "/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test",
     ]
-    v_put_bytes(root, "etc/inject.conf", ("\n".join(inject_lines) + "\n").encode("utf-8"), mode=0o644)
+    if camera_bridge:
+        # The 23G90 capture service is on demand. This selects the upstream
+        # media compatibility path only, not a K90 sensor or simulated frame.
+        media = userland_dist / CAMERA_BRIDGE_LIB
+        if not media.is_file() or b"/dev/annibale-camera\0" not in media.read_bytes():
+            raise ValueError("camera bridge requires the 23G90 media library")
+        inject_lines.insert(-1, f"/annibale/lib/{CAMERA_BRIDGE_LIB} cameracaptured mediaserverd deferredmediad")
+    config = ("\n".join(inject_lines) + "\n").encode("utf-8")
+    if len(config) >= 4096:
+        raise ValueError("media/display rules exceed the init configuration buffer")
+    v_put_bytes(root, "etc/inject.conf", config, mode=0o644)
     v_put_host_file(root, "etc/weights.list", ul / "weights.list", mode=0o644)
     v_put_bytes(root, "etc/rc", (ul / "rc.launchd").read_bytes().replace(b"\r\n", b"\n"), mode=0o644)
     rc_jobs = ul / "jobs" / "rc.jobs"
@@ -1768,6 +1780,8 @@ def build_root_vtree(
             job_dicts[fname] = job
             rest_count += 1
 
+    if camera_bridge and "com.apple.cameracaptured.plist" not in job_dicts:
+        raise ValueError("camera bridge requires the on-demand camera capture service")
     print(
         f"[root] staged {len(job_dicts)} LaunchDaemons ({len(DEFAULT_IOS_JOBS)} explicit + {rest_count} on-demand + project)",
         flush=True,
@@ -1798,9 +1812,12 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for root26.apfs / system26.apfs")
     ap.add_argument("--target", choices=["root", "system", "both"], default="both")
     ap.add_argument("--no-rest-jobs", action="store_true", help="Only include explicit 23 core LaunchDaemons")
+    ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
     ap.add_argument("--keep-update-fw", action="store_true", help="Keep unused Apple /usr/standalone/update blobs")
     ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
+    if args.camera_bridge and (args.no_rest_jobs or args.target == "system"):
+        ap.error("--camera-bridge requires a helper build with on-demand jobs")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     mkapfs = load_mkapfs_module(args.k90_userland)
@@ -1825,6 +1842,7 @@ def main() -> int:
                 args.k90_userland,
                 args.fw_gpu,
                 include_rest_jobs=not args.no_rest_jobs,
+                camera_bridge=args.camera_bridge,
             )
             write_apfs_from_vtree(
                 mkapfs,

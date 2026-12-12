@@ -52,12 +52,17 @@ DEFAULT_FASTBOOT_CANDIDATES = [
 ]
 
 DEFAULT_WINDOW = "340000000"  # 13 GiB on the 24 GiB PJZ110
-MAX_WINDOW = 14 << 30           # xnuloader MAX_MEM_SIZE_LIMIT
+LEGACY_MAX_WINDOW = 14 << 30
+EXTENDED_WINDOW = 16 << 30      # opt-in: matching PJZ110 loader and XNU only
+DISPLAY_WINDOWS = (LEGACY_MAX_WINDOW, EXTENDED_WINDOW)
+GPU_LEVELS = {607: 7, 832: 10}
 WINDOW_ALIGNMENT = 32 << 20
 RESIDENT_OFFSET = 128 << 20
 KERNEL_RESERVE = 768 << 20
 ADAPTIVE_MARKER = b"cpufreq: dodge idle tick ready"
 KMEM_MARKER = b"dodge: zone VA 12 GiB for resident md0"
+EXTENDED_MARKER = b"dodge: resident 16 GiB, zone VA 10 GiB"
+SURFACE_MARKER = b"dodge: display source held through copy"
 # Native modes never request a smaller framebuffer. Only the two explicit
 # comparison modes below use the panel scaler.
 SCALED_SIZES = {"large": (1200, 2640), "larger": (1080, 2376)}
@@ -87,8 +92,11 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
     if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", value):
         raise ValueError("window must be hexadecimal")
     size = int(value, 16)
-    if size > MAX_WINDOW or size % WINDOW_ALIGNMENT:
-        raise ValueError("window must be 32 MiB aligned and at most 14 GiB")
+    if size == EXTENDED_WINDOW:
+        if system_bytes and not (10 << 30) <= system_bytes <= (11 << 30):
+            raise ValueError("16 GiB requires a 10–11 GiB resident system disk")
+    elif size > LEGACY_MAX_WINDOW or size % WINDOW_ALIGNMENT:
+        raise ValueError("window must be 32 MiB aligned, at most 14 GiB or exactly 16 GiB")
     available = size - RESIDENT_OFFSET - KERNEL_RESERVE
     if available <= 0 or system_bytes > available:
         raise ValueError("window must fit the system disk plus 128 MiB offset and 768 MiB kernel reserve")
@@ -96,27 +104,33 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
 
 
 def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
-                    recover: bool = False, display: str = DEFAULT_DISPLAY, scanout: str | None = None) -> str:
+                    recover: bool = False, display: str = DEFAULT_DISPLAY, scanout: str | None = None,
+                    gpu_mhz: int = 607, hold_surfaces: bool = False) -> str:
     # No register tracing on submissions or 20-second observation loop at boot.
-    cmdline = BASE_CMDLINE.format(speed=7 if adaptive else 1)
+    if gpu_mhz not in GPU_LEVELS or (scanout is None and (gpu_mhz != 607 or window == EXTENDED_WINDOW)):
+        raise ValueError("16 GiB or a higher GPU ceiling requires adaptive-display")
+    if hold_surfaces and scanout != "double":
+        raise ValueError("holding display surfaces requires double scanout")
+    cmdline = BASE_CMDLINE.format(speed=GPU_LEVELS[gpu_mhz] if adaptive else 1)
     cmdline += " adreno8_pause=0 adreno8_watch=0"
     # On dodge only the SMMU table walker advertises dma-coherent. Use the
     # driver's explicit synchronization path for the recovery experiment.
     if scanout is not None:
-        if not (adaptive and rebalance and recover and window == MAX_WINDOW and display == "native-4x"):
-            raise ValueError("adaptive-display requires native-4x and a 14 GiB window (--window 380000000)")
+        if not (adaptive and rebalance and recover and window in DISPLAY_WINDOWS and display == "native-4x"):
+            raise ValueError("adaptive-display requires native-4x and a 14 or 16 GiB window")
         cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs=0 fb_flip={SCANOUT_MODES[scanout]}"
+        if hold_surfaces:
+            cmdline += " dodge_surface_hold=1"
     else:
         cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
     cmdline += " vm_compressor_codec=1"
-    if window == MAX_WINDOW:
-        # The extra GiB of physical mapping also costs a GiB of kernel VA.
-        # Halve the backing reservation, not the limit on *input* pages.
+    if window in DISPLAY_WINDOWS:
+        # Keep the compressor settings identical across the RAM comparison.
         cmdline += " vm_compression_limit=65536 kern.compressor_pool_multiplier=2"
     else:
         cmdline += " vm_compression_limit=131072"
     if adaptive:
-        # Speed 7 caps GX at 607 MHz. Keep the existing thermal and idle policy.
+        # The frequency ceiling does not override the thermal and idle policy.
         cmdline += " cpufreq=1 cpufreq_mhz=2500"
     if rebalance:
         cmdline += " dodge_kmem=1"
@@ -239,17 +253,28 @@ def build_xnup_payload(
             body.extend(b"\x00" * pad)
 
     kernel = kernel_path.read_bytes()
+    window = window_bytes(memsize_hex) if memsize_hex else 0
+    if window == EXTENDED_WINDOW:
+        required = {"dodge_kmem=1", NATIVE_UI_ARG, "fb_dcs=0", "gpu_recover=1", "gpu_coherent=1"}
+        if (not required.issubset(args) or not any(s.startswith("fb_flip=") for s in args) or
+                len({s.split("=", 1)[0] for s in args}) != len(args) or len(cmdline.encode()) >= 896):
+            raise ValueError("16 GiB requires the native-4x adaptive-display settings")
+        if EXTENDED_MARKER not in kernel:
+            raise ValueError("kernel lacks the 16 GiB resident layout")
     if any(arg.startswith("cpufreq=") and arg != "cpufreq=0" for arg in args):
         if ADAPTIVE_MARKER not in kernel:
             raise ValueError("cpufreq requires a dodge kernel built with the SM8750 governor patch")
     if "dodge_kmem=1" in args:
-        if not memsize_hex or window_bytes(memsize_hex) not in (13 << 30, 14 << 30):
-            raise ValueError("dodge_kmem requires a 13 or 14 GiB resident window")
+        if window not in (13 << 30, *DISPLAY_WINDOWS):
+            raise ValueError("dodge_kmem requires a 13 or 14 GiB window or the 16 GiB experiment")
         if KMEM_MARKER not in kernel or b"dodge: no memory for signature blob" not in kernel:
             raise ValueError("dodge_kmem requires a dodge kernel with the resident memory patch")
     if "gpu_recover=1" in args and b"GPU recovery completed; submissions resumed" not in kernel:
         raise ValueError("kernel lacks the Adreno recovery path")
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
+    if "dodge_surface_hold=1" in args:
+        if flips != ["fb_flip=2"] or "fb_filter=2" in args or SURFACE_MARKER not in kernel:
+            raise ValueError("surface hold requires a supporting kernel and native double scanout without deferred filtering")
     if flips:
         if len(flips) != 1 or flips[0] not in {f"fb_flip={n}" for n in SCANOUT_MODES.values()}:
             raise ValueError("expected a single fb_flip=0, 1 or 2")
@@ -265,7 +290,7 @@ def build_xnup_payload(
     if cmdline:
         add("cmdline", cmdline.encode("utf-8") + b"\x00")
     if memsize_hex:
-        add("memsize", f"{window_bytes(memsize_hex):x}".encode("ascii") + b"\x00")
+        add("memsize", f"{window:x}".encode("ascii") + b"\x00")
     if identity:
         add("identity", identity.encode("ascii") + b"\x00")
     if usb:
@@ -403,13 +428,17 @@ def main() -> int:
 
     for parser in (p_pay, p_run):
         parser.add_argument("--window", default=DEFAULT_WINDOW,
-                            help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
+                            help="Hex RAM window: 340000000 (13 GiB), 380000000 (14 GiB) or 400000000 (16 GiB trial)")
         opts = parser.add_mutually_exclusive_group()
         opts.add_argument("--cmdline", default=DEFAULT_CMDLINE, help="Complete custom XNU boot arguments")
         opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem", "adaptive-recover", "adaptive-display"),
                           help="adaptive-display uses native 4x, direct GPU imports, recovery and guarded scanout")
         parser.add_argument("--scanout", choices=SCANOUT_MODES,
                             help="adaptive-display only: single, probe (inspect DPU), or double (default)")
+        parser.add_argument("--gpu-mhz", type=int, choices=GPU_LEVELS,
+                            help="adaptive-display GPU ceiling; default 607, optional 832 for comparison")
+        parser.add_argument("--hold-surfaces", action="store_true",
+                            help="Mark each source in use until its pixels have been copied (double only)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -418,15 +447,19 @@ def main() -> int:
         window = window_bytes(args.window)
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
-        if args.scanout and args.profile != "adaptive-display":
-            ap.error("--scanout requires --profile adaptive-display")
+        if ((args.scanout or args.gpu_mhz or args.hold_surfaces or window == EXTENDED_WINDOW)
+                and args.profile != "adaptive-display"):
+            ap.error("scanout, GPU ceiling, surface hold and 16 GiB require --profile adaptive-display")
+        if args.hold_surfaces and args.scanout not in (None, "double"):
+            ap.error("--hold-surfaces requires --scanout double")
         if args.profile:
             native = args.profile == "adaptive-display"
             recover = native or args.profile == "adaptive-recover"
             args.cmdline = desktop_cmdline(window, args.profile != "desktop",
                                            rebalance=recover or args.profile == "adaptive-kmem",
                                            recover=recover, display=args.display or DEFAULT_DISPLAY,
-                                           scanout=(args.scanout or "double") if native else None)
+                                            scanout=(args.scanout or "double") if native else None,
+                                            gpu_mhz=args.gpu_mhz or 607, hold_surfaces=args.hold_surfaces)
 
     if args.cmd == "build-payload":
         build_xnup_payload(
@@ -479,6 +512,8 @@ def main() -> int:
             require_xnuloader(fb, serial=args.serial, allow_held=False)
             if NATIVE_UI_ARG in args.cmdline.split() and getvar(fb, "dodge-ui-scale", args.serial) != "4":
                 raise RuntimeError("loader does not support native-4x on this panel")
+            if window == EXTENDED_WINDOW and getvar(fb, "dodge-ram16", args.serial) != "1":
+                raise RuntimeError("loader does not support the 16 GiB resident layout")
             if not args.skip_system_upload:
                 upload_system_apfs(fb, args.system_apfs, args.window, args.block_mb, args.serial)
             elif total > MAX_DOWNLOAD:
