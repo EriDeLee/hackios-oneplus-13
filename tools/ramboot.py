@@ -61,7 +61,8 @@ KMEM_MARKER = b"dodge: zone VA 12 GiB for resident md0"
 # Native modes never request a smaller framebuffer. Only the two explicit
 # comparison modes below use the panel scaler.
 SCALED_SIZES = {"large": (1200, 2640), "larger": (1080, 2376)}
-DISPLAY_MODES = ("native", "native-4x", *SCALED_SIZES)
+DEFAULT_DISPLAY = "native-4x"
+DISPLAY_MODES = (DEFAULT_DISPLAY, "native", *SCALED_SIZES)
 NATIVE_UI_ARG = "dodge_ui_scale=4"
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
@@ -70,8 +71,8 @@ BASE_CMDLINE = (
     "adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_speed={speed} synaptics=1 "
     "bootcpu=5 cpus=4 adreno8_secure_preflight=4 metal=1"
 )
-# Preserve the first desktop's 13 GiB / 2 GiB setup for comparison.
-DEFAULT_CMDLINE = BASE_CMDLINE.format(speed=1) + " vm_compression_limit=131072"
+# Keep the original unprofiled memory/clock settings with the native 4x UI.
+DEFAULT_CMDLINE = BASE_CMDLINE.format(speed=1) + " vm_compression_limit=131072 " + NATIVE_UI_ARG
 
 XNUP_MAGIC = 0x50554E58
 PAYLOAD_CONTAINER_MAX = 0x03700000  # 57,671,680 bytes
@@ -93,7 +94,7 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
 
 
 def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
-                    recover: bool = False, display: str = "native") -> str:
+                    recover: bool = False, display: str = DEFAULT_DISPLAY) -> str:
     # No register tracing on submissions or 20-second observation loop at boot.
     cmdline = BASE_CMDLINE.format(speed=7 if adaptive else 1)
     cmdline += " adreno8_pause=0 adreno8_watch=0"
@@ -390,7 +391,7 @@ def main() -> int:
         opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem", "adaptive-recover"),
                           help="adaptive-recover adds explicit GPU cache synchronization and Adreno recovery to adaptive-kmem")
         parser.add_argument("--display", choices=DISPLAY_MODES,
-                            help="native (default) or experimental native-4x at 1440x3168; large/larger upscale lower resolutions")
+                            help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
     args = ap.parse_args()
     if args.cmd in ("build-payload", "run"):
@@ -401,7 +402,7 @@ def main() -> int:
             recover = args.profile == "adaptive-recover"
             args.cmdline = desktop_cmdline(window, args.profile != "desktop",
                                            rebalance=recover or args.profile == "adaptive-kmem",
-                                           recover=recover, display=args.display or "native")
+                                           recover=recover, display=args.display or DEFAULT_DISPLAY)
 
     if args.cmd == "build-payload":
         build_xnup_payload(

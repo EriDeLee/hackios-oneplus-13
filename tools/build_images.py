@@ -1299,6 +1299,14 @@ def build_system_vtree(
 # ---------------------------------------------------------------------------
 METAL_COMPAT_LIB = "libannibale-sbmetal-experiment.dylib"
 METAL_DISPLAY_JOBS = ("com.apple.backboardd", "com.apple.iconservices.iconservicesagent")
+DISPLAY_COMPAT_LIB = "libdodge-display.dylib"
+# Each app draws its own status bar. Only backboardd owns ProgressUI, and
+# only SpringBoard needs the dynamic icon artwork adapters.
+DISPLAY_PROCESSES = (
+    "SpringBoard backboardd Preferences MobileSafari MobileSMS MobilePhone MobileMail "
+    "MobileCal MobileTimer MobileNotes Photos Camera Weather FaceTime Reminders AppStore "
+    "AppleTV Passbook Music Files Maps Calculator Shortcuts Health Home Compass Stocks"
+)
 
 DEFAULT_IOS_JOBS = [
     "com.apple.notifyd",
@@ -1558,15 +1566,19 @@ def build_root_vtree(
     metal_bundle = userland_dist / "AnnibaleMetal.bundle"
     if not (metal_bundle / "AnnibaleMetal").is_file():
         raise FileNotFoundError(f"missing AnnibaleMetal.bundle in {userland_dist}")
-    if not (userland_dist / METAL_COMPAT_LIB).is_file():
-        raise FileNotFoundError(f"missing 23G90 display compatibility library: {METAL_COMPAT_LIB}")
+    for lib in (METAL_COMPAT_LIB, DISPLAY_COMPAT_LIB):
+        if not (userland_dist / lib).is_file():
+            raise FileNotFoundError(f"missing 23G90 display library: {lib}; rebuild userland-graphics")
+    if b"WidgetRenderer_Default\0" not in (userland_dist / METAL_COMPAT_LIB).read_bytes():
+        raise ValueError("userland-graphics lacks the 23G90 widget renderer target")
     v_put_host_file(root, "lib/AnnibaleMetal.bundle/AnnibaleMetal", metal_bundle / "AnnibaleMetal", mode=0o755)
     v_put_host_file(root, "lib/AnnibaleMetal.bundle/Info.plist", metal_bundle / "Info.plist", mode=0o644)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
     # QuartzCore caches its format. The driver cannot import compressed '&BGA'.
     inject_lines = [
-        f"/annibale/lib/{METAL_COMPAT_LIB} SpringBoard backboardd iconservicesagent MercuryPosterExtension",
+        f"/annibale/lib/{DISPLAY_COMPAT_LIB} {DISPLAY_PROCESSES}",
+        f"/annibale/lib/{METAL_COMPAT_LIB} SpringBoard backboardd iconservicesagent MercuryPosterExtension WidgetRenderer_Default",
         "/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid",
         "/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test",
     ]
@@ -1690,7 +1702,7 @@ def build_root_vtree(
         job["StandardOutPath"] = "/dev/console"
         job.setdefault("EnvironmentVariables", {})["RWA_PACKED16"] = "1"
         # Set these on the shared job before writing both the plist and launchd cache.
-        # MercuryPosterExtension has no job; the library handles it internally.
+        # Poster and widget renderers are extensions; the library handles them internally.
         if label in METAL_DISPLAY_JOBS:
             job["EnvironmentVariables"]["ANNIBALE_SB_METAL"] = "1"
         if "fontservices" in label or "WebContent" in label:
@@ -1722,6 +1734,10 @@ def build_root_vtree(
                 retained["com.apple.xpc.activity"] = events["com.apple.xpc.activity"]
             if label == "com.apple.weatherd" and events.get("com.apple.nsurlsessiond-events"):
                 retained["com.apple.nsurlsessiond-events"] = events["com.apple.nsurlsessiond-events"]
+            if label == "com.apple.chronod":
+                # The RAM-backed extension registry starts empty. Keep Apple's
+                # registration/change notifications, in addition to XPC lookup.
+                retained.update(events)
             if label in ("com.apple.cloudphotod", "com.apple.mediaanalysisd"):
                 fp = {
                     k: v
@@ -1740,6 +1756,11 @@ def build_root_vtree(
             job["StandardErrorPath"] = "/dev/console"
             job["StandardOutPath"] = "/dev/console"
             job.setdefault("EnvironmentVariables", {})["RWA_PACKED16"] = "1"
+            if label == "com.apple.chronod":
+                # Match k90auto/package.py's late wake after PlugInKit registration.
+                # StartInterval is a fallback; earlier Mach requests can still start it.
+                job.update(RunAtLoad=False, KeepAlive=False, StartInterval=120)
+                job["EnvironmentVariables"]["OS_ACTIVITY_DT_MODE"] = "YES"
             if "fontservices" in label or "WebContent" in label:
                 job.setdefault("EnvironmentVariables", {})["FONT_SERVICES_UNBLOCKED"] = "1"
             raw = plistlib.dumps(job, fmt=plistlib.FMT_BINARY)

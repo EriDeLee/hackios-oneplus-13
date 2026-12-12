@@ -60,8 +60,10 @@ class ResidentKernelTests(unittest.TestCase):
                 base = self.build("adaptive", window)
                 self.assertNotIn(b"dodge_kmem", base[b"cmdline"])
                 self.assertEqual(base[b"memsize"], window.encode() + b"\0")
-                base[b"cmdline"] = base[b"cmdline"][:-1] + b" dodge_kmem=1\0"
-                self.assertEqual(self.build("adaptive-kmem", window), base)
+                rebalanced = self.build("adaptive-kmem", window)
+                self.assertEqual(rebalanced[b"cmdline"].count(b" dodge_kmem=1 "), 1)
+                rebalanced[b"cmdline"] = rebalanced[b"cmdline"].replace(b" dodge_kmem=1", b"")
+                self.assertEqual(rebalanced, base)
         with self.assertRaisesRegex(ValueError, "13 or 14 GiB"):
             self.build("adaptive-kmem", "360000000")
 
@@ -88,15 +90,25 @@ class ResidentKernelTests(unittest.TestCase):
                     self.assertFalse({"fbwidth", "fbheight", "fbpitch", "fbscale"}.intersection(settings))
                     if name == "native":
                         self.assertNotIn("dodge_ui_scale", settings)
-                        self.assertEqual(result, default)
+                        self.assertEqual(result[b"cmdline"][:-1] + b" dodge_ui_scale=4\0", default[b"cmdline"])
                     else:
-                        self.assertEqual(result[b"cmdline"], default[b"cmdline"][:-1] + b" dodge_ui_scale=4\0")
+                        self.assertEqual(result, default)
                 else:
                     height = int(settings["fbheight"])
                     self.assertNotIn("dodge_ui_scale", settings)
                     self.assertEqual(int(settings["fbwidth"]), width)
                     self.assertEqual(width * 3168, height * 1440)
                     self.assertEqual((width % 3, height % 3), (0, 0))
+
+    def test_implicit_display_matches_four_x_and_custom_cmdline_stays_literal(self):
+        out = self.folder / "payload"
+        self.invoke("build-payload", "--out", str(out))
+        self.assertIn(b" dodge_ui_scale=4\0", out.read_bytes())
+        self.invoke("build-payload", "--out", str(out), "--cmdline", "test=1")
+        self.assertNotIn(b"dodge_ui_scale", out.read_bytes())
+        for profile in ("desktop", "adaptive"):
+            self.assertEqual(self.build(profile, "380000000"),
+                             self.build(profile, "380000000", "--display", "native-4x"))
 
     def test_native_scale_cannot_silently_downsample_or_use_a_legacy_loader(self):
         for extra in ("fbwidth=1200", "fbheight=2640", "fbscale=2", "fbpitch=460", "dodge_ui_scale=4"):
@@ -110,7 +122,7 @@ class ResidentKernelTests(unittest.TestCase):
         with patch.object(ramboot, "require_xnuloader", return_value="idle"), \
                 patch.object(ramboot, "getvar", return_value=""), \
                 self.assertRaisesRegex(RuntimeError, "loader does not support"):
-            self.invoke("run", "--system-apfs", str(disk), "--profile", "desktop", "--display", "native-4x")
+            self.invoke("run", "--system-apfs", str(disk), "--profile", "desktop")
 
 
 if __name__ == "__main__":

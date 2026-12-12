@@ -1,0 +1,11 @@
+diff --git a/userland/src/inject/sb_metal_registration_sequence.inc b/userland/src/inject/sb_metal_registration_sequence.inc
+--- a/userland/src/inject/sb_metal_registration_sequence.inc
++++ b/userland/src/inject/sb_metal_registration_sequence.inc
+@@ -10,6 +10,7 @@ static const struct metal_target metal_targets[] = {
+     { "backboardd", NULL, NULL, NULL },
+     { "iconservicesagent", NULL, NULL, NULL },
+     { "MercuryPosterExtension", NULL, NULL, "1" },
++    { "WidgetRenderer_Default", NULL, NULL, "1" },
+ };
+ static const struct metal_target *metal_target(const char *process)
+ {

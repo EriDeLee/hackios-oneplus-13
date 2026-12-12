@@ -75,7 +75,7 @@ python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profi
 
 | Profile | What it tests |
 | --- | --- |
-| Omitted | First desktop settings: 13 GiB by default, 160 MHz GPU, 2 GiB compressor pool. This configuration panicked while decompressing a WKdm page. |
+| Omitted | Original clock and memory settings with the 4× UI: 13 GiB by default, 160 MHz GPU, 2 GiB compressor pool. The original desktop run panicked while decompressing a WKdm page. |
 | `desktop` | LZ4-only memory compression, coherent GPU buffers, no register tracing or 20-second GPU observation loop. Keeps the 160 MHz GPU vote. |
 | `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
 | `adaptive-kmem` | Adds `dodge_kmem=1` to `adaptive`. Requires a kernel with the resident memory patch. |
@@ -117,39 +117,50 @@ even if the kernel keeps running.
 ### Display size and GPU recovery
 
 ```text
-python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile adaptive-recover --display native --window 380000000 --out local/native.bin
+python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile adaptive-recover --window 380000000 --out local/native-4x.bin
 ```
 
-`--display` works with the named profiles for both `build-payload` and `run`.
-All named profiles default to **1440×3168 native rendering**. In both native
-modes the display compositor and panel use the same pixel dimensions. Touch
-coordinates are normalized.
+`build-payload` and `run` default to **1440×3168 at 4×** (360×792 points).
+Use `--display` with a named profile to compare sizes. A custom `--cmdline`
+is used verbatim. In both native modes the compositor and panel use the same
+pixel dimensions. Touch coordinates are normalized.
 
 | Display | Render size | Logical width | Panel scaling |
 | --- | --- | ---: | ---: |
-| `native` (default) | 1440×3168 | 480 pt at 3× | 1:1 |
-| `native-4x` (experimental) | 1440×3168 | 360 pt if iOS accepts 4× | 1:1 |
+| `native-4x` (default) | 1440×3168 | 360 pt at 4× | 1:1 |
+| `native` | 1440×3168 | 480 pt at 3× | 1:1 |
 | `large` | 1200×2640 | 400 pt at 3× | 1.2× upscale |
 | `larger` | 1080×2376 | 360 pt at 3× | 1.33× upscale |
 
-`native-4x` requests four pixels per point in `/chosen/display-scale` while
-keeping the V57 artwork catalog at 3×. It needs the updated USB loader. Check
-`StartWindowServer` for the actual scale, then check that the BGRA import
-and swap source/destination all report 1440×3168. A 1440×3168 screenshot
-alone only establishes the panel resolution.
+With loader #20 and the V57 identity, `StartWindowServer` reported scale 4
+and the BGRA swap was 1440×3168 → 1440×3168. The artwork catalog ends at 3×.
+The new `libdodge-display.dylib` asks for the available logo, calendar and
+clock-face artwork at 3× while preserving the 4× layout. If iOS cannot select
+a status bar for the embedded display, it tries the compact split layout.
+Look for `dodge-display:` in the log. These changes still need a device run.
 
 Use `native-ramboot` in Actions to build the USB loader, kernel and graphics
 components without rebuilding the firmware. Rebuild `root26.apfs` with
-`tools/build_images.py --target root` and the new userland artifact. The
-Metal plugin and dylib now allow up to 20 MiB on the caller-memory path:
+`tools/build_images.py --target root` and the new userland artifact. The updated
+helper also enables linear surfaces in the widget renderer and restores the
+widget service's registration notifications and 120-second fallback wake.
+The Metal plugin and dylib allow up to 20 MiB on the caller-memory path:
 the previous 16 MiB cutoff rejected an 18,251,776-byte full-screen request.
 Look for `dodge: native Metal buffer accepted` in the log.
 
 Only the GPU page-table walker advertises `dma-coherent` in the PJZ110
 device tree. The recovery profile asks the driver to flush graphics data
-explicitly. On a new kernel, a failed runtime health check can also trigger
-recovery at the next allocation boundary. Check the final log for
-`dodge first GPU error` and `dodge: GPU allocation recovery`.
+explicitly. The #20 run froze after a GPU write permission fault. For updates
+of up to 64 pages, the old address-cache invalidation discarded the high
+address bits: e.g. `0x14cdcd000` became `0x4cdcd000`. The patch preserves
+the full page address. Whether this caused the freeze is still unverified.
+
+The driver can recover from a failed health check before allocating or
+releasing buffers. A failed unmap still retains the backing pages. The
+returned log reserves separate space for the first errors, page type,
+nearby buffer owners, outstanding submissions and recovery outcome under
+`dodge first GPU error`. Collect the returned log before requesting a live
+log, which replaces the staged result.
 
 The progress-screen logo is rendered by the USB loader before iOS takes
 over. Use `kernel-loader` in Actions to build the kernel and the standalone

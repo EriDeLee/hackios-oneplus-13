@@ -416,6 +416,8 @@ jobs:
             grep -aq "page-table allocation failed, kr=" "$kernel"
             grep -aq "dodge: GPU allocation recovery" "$kernel"
             grep -aq "dodge first GPU error" "$kernel"
+            grep -aq "dodge: GPU leaf" "$kernel"
+            grep -aq "dodge: GPU recovery failed" "$kernel"
             cp "$kernel" "$dist/xnu12377-dodge.bin"
             {
               echo "ath12k=$WITH_WIFI"
@@ -437,6 +439,7 @@ jobs:
           obj="$RUNNER_TEMP/userland-obj"
           {
             git -C "$K" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-metal.patch"
+            git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-widgets.patch"
             for target in hello_dyn input26-service libannibale.dylib \
                 libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
                 libannibale-app.dylib libannibale-tweaks.dylib \
@@ -470,6 +473,14 @@ jobs:
             bundle="$dist/AnnibaleMetal.bundle"
             mkdir -p "$bundle"
             cp "$obj/"*.dylib "$obj/input26-service" "$obj/hello_dyn" "$dist/"
+            grep -aq "WidgetRenderer_Default" "$dist/libannibale-sbmetal-experiment.dylib"
+            display=libdodge-display.dylib
+            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+              -Os -Wall -Wextra -Werror -fno-objc-arc -dynamiclib -install_name "/annibale/lib/$display" \
+              "$GITHUB_WORKSPACE/repo/userland/dodge_display.m" -framework Foundation \
+              -framework CoreGraphics -lobjc -o "$dist/$display"
+            /usr/bin/codesign --force --sign - "$dist/$display"
+            grep -aq "dodge-display:" "$dist/$display"
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
             /usr/bin/codesign --force --sign - "$bundle"
