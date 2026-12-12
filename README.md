@@ -336,7 +336,7 @@ the entire off-screen buffer. To reduce repeated large allocations, the
 display service can retain up to 160 MiB of idle buffers when at least
 1 GiB is available. Other clients keep the previous limits.
 
-### R12 refresh qualification (pending device verification)
+### R12 refresh qualification
 
 Run 25 measured 60 transfers/s on the inherited 50-tick line clock, both
 before and after the 120 Hz command. After the nominal 60 Hz fallback the
@@ -351,6 +351,29 @@ tests restore continuous transfers and measure the rate again. Look for
 `dodge: AA569 counters`, `dodge: AA569 demand test` and
 `dodge: AA569 automatic fallback measured`. The controller cannot measure
 the panel's internal scan rate during self-refresh.
+
+Run 26 saw 24 TE line resets but only 12 link transfers in 200 ms. The
+demand test exited before the first burst completed. The driver restored
+60 Hz and measured 2432 transfers and 1782 new frames in 40.26 seconds
+of interaction (44.26 FPS). WinUSB uploaded the same 41 system blocks in
+58.73 seconds, down from 133.26 seconds with file staging.
+
+### R13 display handoff and buffer reuse (pending device verification)
+
+The driver waits for two sync edges and an idle link after disabling
+automatic transfers. It checks which counters stay still for 35 ms, then
+requires a DSI start, a completed transfer, a matching counter increment
+and the intended source addresses. Look for `dodge: AA569 handoff drained`,
+`dodge: AA569 demand counter` or `dodge: AA569 demand stopped at`.
+If only the post-idle burst is slow, two fresh bursts at the fixed floor
+can qualify fixed 120 Hz independently of adaptive refresh.
+
+For `backboardd` only, new 8–36 MiB GPU buffers use 512 KiB capacity
+increments below 16 MiB and 1 MiB increments above it when at least 1 GiB
+is available. The idle pool still tops out at 160 MiB. The driver tries the
+original size if the larger allocation fails. `dodge: display targets`
+reports reuse, new allocations and their slowest duration separately from
+the system-wide GPU statistics.
 
 ### Camera bring-up
 

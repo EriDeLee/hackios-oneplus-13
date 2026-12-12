@@ -19,13 +19,16 @@ DodgeAdaptiveRefreshRequested(void)
 static struct {
 	uint32_t peak, automatic_hz;    /* demand may support a faster cadence than automatic transfers */
 	uint32_t boot_vsync, boot_auto;
-	bool mode2, changed, triggered, floor_set, failed, republish;
+	bool mode2, changed, triggered, floor_set, failed, republish, slow_wake;
 	uint64_t sample_start, sample_flips;
 	uint32_t sample_count;
 } dodge_refresh;
 
 static const uint32_t dodge_vsync_reg = FLIP_INTF(1) + FLIP_INTF_TEAR_VSYNC;
 static const uint32_t dodge_auto_reg = FLIP_INTF(1) + FLIP_INTF_AUTOREFRESH;
+static const uint32_t dodge_auto_status = FLIP_INTF(1) + 0x2c0; /* INTF_TEAR_AUTOREFRESH_STATUS */
+static const uint32_t dodge_write_line = FLIP_INTF(1) + 0x2b0; /* INTF_TEAR_LINE_COUNT */
+static const uint32_t dodge_mdp_frames = FLIP_INTF(1) + FLIP_INTF_MDP_FRAMES;
 
 static bool
 dodge_dsi_idle(uint32_t limit_us)
@@ -181,8 +184,16 @@ static bool
 dodge_restore_automatic(void)
 {
 	if (!dodge_refresh.triggered) return true;
+	/* A timed-out one-shot may be waiting for an MDP count. The automatic
+	 * path uses the original INTF count, so never compare across the two. */
+	uint32_t before = dcs_frames();
 	flip_wr(dodge_auto_reg, dodge_refresh.boot_auto);
 	if (flip_rd(dodge_auto_reg) != dodge_refresh.boot_auto) return false;
+	if (dodge_flip.use_mdp) {
+		if (dodge_flip.pending) dodge_flip.before[1] = before;
+		dodge_flip.use_mdp = false;
+		dodge_refresh.sample_start = 0;
+	}
 	flip.needStart = false;
 	dodge_refresh.triggered = false;
 	return true;
@@ -219,21 +230,99 @@ dodge_restore_timing(void)
 	return true;
 }
 
-/* Re-present the boot slot only, before exposing the framebuffer. A write
- * acknowledgement or a fast TE alone does not count as a successful burst. */
+/* The bootloader can have a final automatic transfer queued even when the
+ * DSI link is idle. Sun uses disable sequence 2, then waits out a busy
+ * continuous-splash handoff (sde_encoder_phys_cmd.c in .402). */
+static bool
+dodge_demand_failure(const char *stage, unsigned index)
+{
+	uint32_t ctl = FLIP_CTL(flip.ctl);
+	IOLog("dodge: AA569 demand stopped at %s[%u]: auto %#x status %#x line %u DSI %#x "
+	    "flush %#x start %#x INTF %u MDP %u pending %u\n", stage, index,
+	    flip_rd(dodge_auto_reg), flip_rd(dodge_auto_status), flip_rd(dodge_write_line), dcs_rd(DSI_STATUS),
+	    flip_rd(ctl + FLIP_CTL_FLUSH), flip_rd(ctl + FLIP_CTL_START), dcs_frames(),
+	    flip_rd(dodge_mdp_frames), (unsigned)dodge_flip.pending);
+	return false;
+}
+
+static bool
+dodge_tx_idle(void)
+{
+	uint32_t line = flip_rd(dodge_write_line);
+	return (line == 0 || line == flip.rows) &&
+	    !(dcs_rd(DSI_STATUS) & (DSI_STATUS_DMA_BUSY | DSI_STATUS_MDP_BUSY));
+}
+
+/* Wait past the transition before establishing a quiet baseline. A counter
+ * that keeps ticking without link activity cannot acknowledge a flip. */
+static unsigned
+dodge_quiet_counters(void)
+{
+	uint32_t initial = dcs_frames(), busy = flip_rd(dodge_auto_status);
+	uint32_t line = flip_rd(FLIP_INTF(1) + FLIP_INTF_TEAR_COUNT) & 0xffffu;
+	unsigned edges = 0;
+	for (unsigned i = 0; i < 40; i++) {
+		IOSleep(1);
+		uint32_t next = flip_rd(FLIP_INTF(1) + FLIP_INTF_TEAR_COUNT) & 0xffffu;
+		edges += next < line;
+		line = next;
+		if (edges >= 2 && dodge_tx_idle()) break;
+	}
+	if (edges < 2 || !dodge_tx_idle()) return 0;
+	uint32_t panel = dcs_frames(), mdp = flip_rd(dodge_mdp_frames);
+	for (unsigned i = 0; i < 35; i++) {
+		IOSleep(1);
+		if (!dodge_tx_idle() || (flip_rd(dodge_auto_reg) & FLIP_AUTOREFRESH_ENABLE)) return 0;
+	}
+	uint32_t a = dcs_frames() - panel, b = flip_rd(dodge_mdp_frames) - mdp;
+	IOLog("dodge: AA569 handoff drained %u, busy %#x -> %#x, quiet INTF %u MDP %u\n",
+	    panel - initial, busy, flip_rd(dodge_auto_status), a, b);
+	return (a == 0 ? 1u : 0u) | (b == 0 ? 2u : 0u);
+}
+
+/* Keep A on screen throughout qualification. Require a physical DSI start
+ * and end in addition to the usual cleared flush and source address checks.
+ * Select a counter on the first transfer only; all later frames must agree. */
+static bool
+dodge_boot_transfer(const char *stage, unsigned index, unsigned candidates = 0)
+{
+	if (!dodge_tx_idle() || dodge_flip.pending) return dodge_demand_failure(stage, index);
+	uint32_t panel = dcs_frames(), mdp = flip_rd(dodge_mdp_frames);
+	flip_point(0);
+	for (unsigned i = 0; i < 20 && !(dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY); i++) IOSleep(1);
+	if (!(dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY)) return dodge_demand_failure("no DSI start", index);
+	IOSleep(3); /* native transfer is ~6.9 ms; poll only the tail */
+	if (!dodge_dsi_idle(10000)) return dodge_demand_failure("DSI busy", index);
+	for (unsigned i = 0; i < 40; i++) {
+		uint32_t a = dcs_frames() - panel, b = flip_rd(dodge_mdp_frames) - mdp;
+		if (candidates && (!(candidates & 1) || a != 1) && (candidates & 2) && b == 1) {
+			dodge_flip.use_mdp = true;
+			dodge_flip.before[1] = mdp;
+		}
+		bool valid = dodge_flip.use_mdp ? b == 1 : a == 1 && (!candidates || (candidates & 1));
+		if (valid && dodge_tx_idle() && flip_taken(0, false)) {
+			if (candidates) IOLog("dodge: AA569 demand counter %s\n", dodge_flip.use_mdp ? "MDP" : "INTF");
+			return true;
+		}
+		IODelay(25);
+	}
+	IOLog("dodge: AA569 demand deltas INTF %u MDP %u\n", dcs_frames() - panel, flip_rd(dodge_mdp_frames) - mdp);
+	return dodge_demand_failure(stage, index);
+}
+
 static bool
 dodge_demand_burst(bool waking)
 {
-	uint32_t last = dcs_frames();
+	uint32_t last = dodge_counter(1);
 	uint64_t began = micros(mach_absolute_time());
 	for (unsigned i = 0; i < 24; i++) {
-		flip_point(0);
-		if (!flip_taken(30000, true) || !dodge_dsi_idle(10000)) return false;
+		if (!dodge_boot_transfer(waking ? "wake burst" : "burst", i)) return false;
 		if (micros(mach_absolute_time()) - began > 211000) break;
 	}
 	uint64_t elapsed = micros(mach_absolute_time()) - began;
-	uint32_t frames = dcs_frames() - last;
+	uint32_t frames = dodge_counter(1) - last;
 	if (waking) {
+		dodge_refresh.slow_wake = elapsed > 211000 && frames > 0 && frames <= 24;
 		IOLog("dodge: AA569 wake test %u transfers in %llu us\n", frames, (unsigned long long)elapsed);
 	} else {
 		IOLog("dodge: AA569 demand test %u transfers in %llu us\n", frames, (unsigned long long)elapsed);
@@ -247,31 +336,46 @@ dodge_enable_self_refresh(void)
 	/* Stop sending duplicates. Hold the same boot picture throughout the
 	 * test. Do not lower the self-refresh floor until CTL_START is proven. */
 	uint32_t sync = flip_rd(dodge_vsync_reg);
-	if (!dodge_dsi_idle(10000) || flip.pending || dodge_flip.pending) return false;
+	if (!dodge_dsi_idle(10000) || flip.pending || dodge_flip.pending ||
+	    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush)) return dodge_demand_failure("entry", 0);
 	dodge_refresh.triggered = true;
 	flip_wr(dodge_vsync_reg, sync & ~FLIP_EXTERNAL_TE);
 	flip_wr(dodge_auto_reg, dodge_refresh.boot_auto & ~FLIP_AUTOREFRESH_ENABLE);
-	bool idle = dodge_dsi_idle(10000);
 	flip_wr(dodge_vsync_reg, sync);
-	if (!idle || flip_rd(dodge_vsync_reg) != sync || (flip_rd(dodge_auto_reg) & FLIP_AUTOREFRESH_ENABLE)) return false;
-	uint32_t stopped = dcs_frames();
-	IOSleep(35);
-	if (dcs_frames() != stopped) return false;
+	if (flip_rd(dodge_vsync_reg) != sync || (flip_rd(dodge_auto_reg) & FLIP_AUTOREFRESH_ENABLE))
+		return dodge_demand_failure("disable", 0);
+	unsigned candidates = dodge_quiet_counters();
+	if (!candidates) return dodge_demand_failure("drain", 0);
 	flip.needStart = true;
 	for (unsigned i = 0; i < 3; i++) {
-		flip_point(0);
-		if (!flip_taken(30000, true) || !dodge_dsi_idle(10000)) return false;
+		if (!dodge_boot_transfer("warmup", i, i == 0 ? candidates : 0)) return false;
 	}
-	if (dcs_frames() - stopped != 3 || !dodge_demand_burst(false) || !dodge_demand_burst(false)) return false;
-	if (!dodge_set_self_refresh(true)) return false;
+	if (!dodge_demand_burst(false) || !dodge_demand_burst(false)) return false;
+	if (!dodge_set_self_refresh(true)) return dodge_demand_failure("idle floor", 0);
 	dodge_refresh.floor_set = true;
-	uint32_t last = dcs_frames();
+	uint32_t last = dodge_counter(1);
 	IOSleep(150);
-	if (dcs_frames() != last) return false;
-	flip_point(0);
-	if (!flip_taken(30000, true) || !dodge_dsi_idle(10000) || dcs_frames() - last != 1) return false;
+	if (dodge_counter(1) != last) return dodge_demand_failure("idle", 0);
+	if (!dodge_boot_transfer("wake", 0)) return false;
 	if (!dodge_demand_burst(true)) return false;
 	IOLog("dodge: LTPO demand transfers verified, requested idle floor 1 Hz\n");
+	return true;
+}
+
+/* If the panel only missed the speed target after idle, retain the proven
+ * transfer path at a fixed cadence. Never retry a pending or failed write. */
+static bool
+dodge_fixed_demand(void)
+{
+	if (!dodge_refresh.slow_wake || !dodge_refresh.triggered || !dodge_refresh.floor_set || dodge_refresh.failed ||
+	    dodge_flip.pending || !dodge_tx_idle() || !dodge_set_self_refresh(false)) return false;
+	dodge_refresh.floor_set = false;
+	uint32_t before = dodge_counter(1);
+	IOSleep(35);
+	if (dodge_counter(1) != before) return dodge_demand_failure("fixed idle", 0);
+	if (!dodge_boot_transfer("fixed wake", 0) || !dodge_demand_burst(false) ||
+	    !dodge_demand_burst(false)) return false;
+	IOLog("dodge: AA569 fixed demand verified after idle test\n");
 	return true;
 }
 
@@ -296,7 +400,7 @@ dodge_refresh_start(void)
 	dodge_refresh.peak = 60;
 	uint32_t scale = 0;
 	if (!flip.ready || gFlip != 2 || gDcs || gDim || gDpuScale || gFBIdleProbe ||
-	    flip.ctl != 0 || flip.intf != 1 || dodge_flip.intfs != 2 || flip.pipes != 3 ||
+	    flip.ctl != 0 || flip.intf != 1 || dodge_flip.intfs != 2 || dodge_flip.use_tear || flip.pipes != 3 ||
 	    flip.shown || flip.pending || flip.needStart || flip.rows != 3168 || flip.bytes != 5760u * 3168u ||
 	    !PE_parse_boot_argn("dodge_ui_scale", &scale, sizeof(scale)) || scale != 4) {
 		IOLog("dodge: adaptive refresh skipped, unexpected display route\n");
@@ -368,7 +472,7 @@ dodge_refresh_start(void)
 	} else if (initial == 60) {
 		dodge_refresh.changed = true;
 	}
-	if (dodge_enable_self_refresh()) {
+	if (dodge_enable_self_refresh() || dodge_fixed_demand()) {
 		dodge_refresh.peak = 120;
 	} else {
 		bool restored = dodge_restore_automatic();
@@ -387,7 +491,7 @@ dodge_refresh_stats(void)
 {
 	if (!dodge_refresh.peak || !flip.ready || flip.intf != 1 || dodge_flip.intfs != 2) return;
 	uint64_t now = micros(mach_absolute_time());
-	uint32_t count = dcs_frames();
+	uint32_t count = dodge_counter(1);
 	uint64_t confirmed = flip.flips - (flip.pending && flip.flips ? 1u : 0u);
 	uint64_t us = now - dodge_refresh.sample_start;
 	if (dodge_refresh.sample_start && us) {

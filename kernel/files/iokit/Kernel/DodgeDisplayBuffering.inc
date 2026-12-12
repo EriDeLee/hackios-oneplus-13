@@ -16,12 +16,15 @@ static struct {
 	uint32_t use_tear;
 	uint32_t before[3];
 	unsigned target;
-	bool pending;
+	bool pending, use_mdp;
 } dodge_flip;
 
 static uint32_t
 dodge_counter(unsigned n)
 {
+	/* Only after the boot-slot test proves this counter advances once per
+	 * triggered transfer and stays still between transfers on INTF1. */
+	if (n == 1 && dodge_flip.use_mdp) return flip_rd(FLIP_INTF(1) + FLIP_INTF_MDP_FRAMES);
 	return dodge_flip.use_tear & (1u << n) ?
 	    flip_rd(FLIP_INTF(n) + FLIP_INTF_TEAR_COUNT) >> 16 :
 	    flip_rd(FLIP_INTF(n) + FLIP_INTF_FRAME_COUNT);

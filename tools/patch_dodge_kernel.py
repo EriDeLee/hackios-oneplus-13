@@ -270,6 +270,38 @@ dodgeKeptBudget(bool displayClient)
 \tif (displayClient && available >= (1024ull << 20)) return 160ull << 20;
 \tif (available < (384ull << 20)) return 0;
 \treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
+}
+
+/* R12: backboardd alternates 37470208 and 37650432 byte targets. The
+ * smaller one cannot satisfy the next request. Round only on a miss;
+ * the original request, IOSurface layout and mapping flags stay intact.
+ * At most 1/16 extra, never beyond the largest 36 MiB bucket. */
+static uint64_t
+dodgeTargetCapacity(uint64_t bytes, bool displayClient)
+{
+\tif (!displayClient || !gGPUKeep || bytes < DODGE_LARGE_TARGET ||
+\t    bytes > (36ull << 20) || dodgeKeptBudget(true) != (160ull << 20)) return bytes;
+\tuint64_t step = bytes < (16ull << 20) ? 512ull << 10 : 1ull << 20;
+\treturn (bytes + step - 1) & ~(step - 1);
+}
+
+/* Display-only counters, protected by gGPULock. */
+static struct {
+\tuint32_t hits, made, rounded, exact_retry;
+\tuint64_t extra, slowest;
+} dodgeTargets;
+
+static void
+dodgeTargetReport(void)
+{
+\tif (!dodgeTargets.made && !dodgeTargets.hits) return;
+\tuint64_t ns;
+\tabsolutetime_to_nanoseconds(dodgeTargets.slowest, &ns);
+\tIOLog("dodge: display targets >=8 MiB: %u hits %u made %u rounded %u exact retries "
+\t    "%llu KiB padding allocated, slowest %llu us\\n", dodgeTargets.hits, dodgeTargets.made,
+\t    dodgeTargets.rounded, dodgeTargets.exact_retry, (unsigned long long)(dodgeTargets.extra >> 10),
+\t    (unsigned long long)(ns / 1000));
+\tdodgeTargets = {};
 }""",
     )
     replace_once(memory, "\tif (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 ||",
@@ -308,6 +340,9 @@ dodgeKeptBudget(bool displayClient)
     # request. Unsigned subtraction would expire the very entry we want.
     replace_once(memory, "k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET",
                  "k->memory != NULL && began > k->since && began - k->since > old && expired < GPU_EXPIRE_BUDGET")
+    replace_once(memory, "\t\t\tgGPUStat.given_again++;",
+                 """\t\t\tgGPUStat.given_again++;
+\t\t\tif (fDodgeDisplayClient && size >= DODGE_LARGE_TARGET) dodgeTargets.hits++;""")
     # Only after a cache miss, before the old allocation path drops
     # gGPULock and flushes garbage. Do not wait on in-flight work or move
     # an object into another client. Drop at most one bounded batch.
@@ -341,7 +376,49 @@ dodgeKeptBudget(bool displayClient)
 \t/*
 \t * Memory of the buffer's own""",
     )
+    # Try the original page-aligned request if the larger backing cannot
+    # be wired. The retry happens before any GPU address is reserved.
+    replace_once(
+        memory,
+        """\tmemory = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL, kIODirectionInOut | kIOMemoryPageable |
+\t    kIOMemoryPurgeable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+\tIOReturn wired = memory != NULL ? kIOReturnSuccess : kIOReturnNoMemory, owned = kIOReturnSuccess;
+
+\tif (memory != NULL) {
+\t\towned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+\t\twired = memory->prepare();
+\t}""",
+        """\tconst uint64_t requested = size;
+\tconst uint64_t capacity = dodgeTargetCapacity(requested, fDodgeDisplayClient);
+\tsize = capacity;
+\tIOReturn wired, owned;
+\tfor (;;) {
+\t\tmemory = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL, kIODirectionInOut | kIOMemoryPageable |
+\t\t    kIOMemoryPurgeable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+\t\towned = kIOReturnSuccess;
+\t\twired = kIOReturnNoMemory;
+\t\tif (memory != NULL) {
+\t\t\towned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+\t\t\twired = memory->prepare();
+\t\t}
+\t\tif (size == requested || wired == kIOReturnSuccess) break;
+\t\tOSSafeReleaseNULL(memory);
+\t\tsize = requested;
+\t}""",
+    )
+    replace_once(memory, "\t\tgGPUStat.made++;",
+                 """\t\tgGPUStat.made++;
+\t\tif (fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET) {
+\t\t\tuint64_t cost = mach_absolute_time() - began;
+\t\t\tdodgeTargets.made++;
+\t\t\tdodgeTargets.rounded += size != requested;
+\t\t\tdodgeTargets.exact_retry += size != capacity;
+\t\t\tdodgeTargets.extra += size - requested;
+\t\t\tif (cost > dodgeTargets.slowest) dodgeTargets.slowest = cost;
+\t\t}""")
     submit = memory.with_name("AnnibaleGPUSubmit.inc")
+    replace_once(submit, "\t\tbzero(&gGPUStat, sizeof(gGPUStat));",
+                 "\t\tdodgeTargetReport();\n\t\tbzero(&gGPUStat, sizeof(gGPUStat));")
     replace_once(submit, '\t\t    "%u buffers, %llu MB; %u completion interrupts\\n",',
                   '\t\t    "%u buffers, %llu MB; %u completion interrupts; client %d, pending %u, kept %llu MiB, reuse budget %llu MiB\\n",')
     replace_once(submit, "\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen);",
@@ -790,9 +867,9 @@ def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
     replace_once(pacing, "uint32_t told = gCARefreshHz;",
                  "uint32_t told = dodge_refresh.peak ? dodge_refresh.peak : gCARefreshHz;")
     replace_once(pacing, '\tsetNumber(refresh, "displayMaxRefreshInterval", interval);',
-                 """\t/* CoreAnimation accepts 32.32 second intervals. DDIC self-refresh
-\t * below 10 Hz is independent of the application's render cadence. */
-\tsetNumber(refresh, "displayMaxRefreshInterval", dodge_refresh.triggered ? (1ULL << 32) / 10 : interval);""")
+                 """\t/* A proven high-rate transfer path can still fail the idle test. */
+\tbool adaptive = dodge_refresh.triggered && dodge_refresh.floor_set;
+\tsetNumber(refresh, "displayMaxRefreshInterval", adaptive ? (1ULL << 32) / 10 : interval);""")
     replace_once(cpp, "\t\treportFrameTimes();", "\t\treportFrameTimes();\n\t\tdodge_refresh_stats();")
     replace_once(cpp, '\tpublishModes();\n\tsetName("disp0");',
                  '\tdodge_refresh_stats();\n\tpublishModes();\n\tsetName("disp0");')
