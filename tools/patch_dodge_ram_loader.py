@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Patch K90 xnuloader into a zero-write OnePlus 13 (dodge) RAM-boot loader.
+"""Patch upstream xnuloader for OnePlus 13 (dodge) RAM boot over USB.
 
-What this script changes in K90's xnuloader/ tree:
+The upstream platform_annibale is the Redmi K90, not an alias for dodge.
+Keep DODGE_ZERO_WRITE as the explicit storage protection switch.
+Changes in the upstream xnuloader/ tree:
 1. platform_private.h: adds `platform_dodge` (SM8750 / OnePlus 13, 1440x3168 GOP,
    fb_base 0xFC800000, explicit `dodge` device_type) and selects it when built
    with `-DDIRECT_DODGE_PLAT`.
@@ -24,7 +26,7 @@ What this script changes in K90's xnuloader/ tree:
      `block_start()`, `inspect_storage()`, `slot_detect()`, `slot_maintain_current()`,
      and boot menu GPT/NVRAM touches).
    - Refuses `flash:boot_a`, `flash:boot_b`, `oem flash_boot`, `oem android`,
-     `oem logwrite`, `oem probe`, and `reboot-fastboot` with `FAIL zero-write mode`.
+     `oem logwrite`, `oem probe`, and `reboot-fastboot` in RAM-boot mode.
    - Uses PSCI `SYSTEM_RESET` on `reboot` (just like `platform_annibale`).
    - Reset if USB cannot start or no host command receives a reply before
      the existing host-silence deadline. An established session stays resident.
@@ -137,7 +139,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)""",
 
 def main() -> int:
     if len(sys.argv) != 2:
-        print("usage: apply_loader_dodge_zero_write.py <k90-kernel-dir>", file=sys.stderr)
+        print("usage: patch_dodge_ram_loader.py <upstream-kernel-dir>", file=sys.stderr)
         return 2
     kdir = Path(sys.argv[1])
     xdir = kdir / "xnuloader"
@@ -752,7 +754,7 @@ static int dodge_host_replied;
                                '--header_version', header_ver, '-o', args.output])""",
     )
 
-    print("apply_loader_dodge_zero_write.py: all patches applied cleanly")
+    print("patch_dodge_ram_loader.py: OnePlus 13 RAM loader patches applied cleanly")
     return 0
 
 

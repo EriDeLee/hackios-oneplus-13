@@ -96,7 +96,7 @@ dodge_sources(uint32_t active, uint64_t fb, uint32_t bytes)
 }
 
 static bool
-dodge_scanout(uint64_t fb, uint8_t *base, uint32_t bytes, uint32_t rows)
+dodge_configure_display_buffers(uint64_t fb, uint8_t *base, uint32_t bytes, uint32_t rows)
 {
 	if ((gFlip != 1 && gFlip != 2) || !base || fb != FLIP_SPLASH_PHYS ||
 	    rows != 3168 || bytes != 5760u * 3168u) return false;

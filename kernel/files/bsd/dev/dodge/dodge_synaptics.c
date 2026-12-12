@@ -1,6 +1,6 @@
 /*
  * The touch screen of the OnePlus 13 (dodge, SM8750): a Synaptics S3910 on SPI, as a source of
- * touch records for /dev/annibale-touch (sys/annibale_input.h). Only on dodge with boot-arg
+ * touch records for the upstream input ABI (/dev/annibale-touch). Only on dodge with boot-arg
  * synaptics=1, and started after Adreno 830 power bring-up completes.
  *
  * Adapted from wuxianlin/hakios_devices_dodge drivers/input/hakios.synaptics.c for XNU 12377:
@@ -786,12 +786,12 @@ failed:
 }
 
 void
-annibale_synaptics_init(void)
+dodge_synaptics_init(void)
 {
 	uint32_t enabled = 0;
 	thread_t thread;
 
-	if (!annibale_platform_is_dodge()) {
+	if (!platform_is_dodge()) {
 		return;
 	}
 	if (!PE_parse_boot_argn("synaptics", &enabled, sizeof(enabled)) || enabled != 1) {

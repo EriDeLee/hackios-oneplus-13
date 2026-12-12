@@ -10,10 +10,10 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 +	 * the task's ledger is still available. No descriptions or user data. */
 +	bool dodge_camera_exit = !strcmp(p->p_comm, "cameracaptured");
 +	if (dodge_camera_exit || !strcmp(p->p_comm, "backboardd") || !strcmp(p->p_comm, "SpringBoard")) {
-+		extern bool annibale_platform_is_dodge(void);
++		extern bool platform_is_dodge(void);
 +		extern uint32_t memorystatus_get_available_page_count(void);
 +		extern int adreno8_say(const char *, ...);
-+		if (annibale_platform_is_dodge()) {
++		if (platform_is_dodge()) {
 +#define DODGE_EXIT_FORMAT "%s pid %d status %#x signal %d reason %u:%#llx " \
 +			    "jetsam %#x footprint %llu peak %llu limit %llu MiB available %llu MiB at %llu ticks\n"
 +			adreno8_say(dodge_camera_exit ? "dodge: camera exit " DODGE_EXIT_FORMAT : "dodge: display exit " DODGE_EXIT_FORMAT,

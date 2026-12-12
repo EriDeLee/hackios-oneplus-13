@@ -1,4 +1,4 @@
-"""Replace a verified screen probe's payload with a zero-write USB loader, offline."""
+"""Build a OnePlus 13 RAM-boot image from verified screen firmware and a USB loader."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,11 @@ import zlib
 from pathlib import Path
 
 from memprobe_image import page, parse_image, require, sha, verify_screen_firmware
+
+
+# Already-built loaders through Actions #23 identify themselves as dodge-zw-N.
+# Keep this compatibility at the reader, not in the version emitted by CI.
+RAM_LOADER_VERSION = re.compile(rb"XNULOADER-VERSION:dodge-(?:ram|zw)-[0-9]+\0")
 
 
 def loader_payload(directory: Path, build_id: str) -> bytes:
@@ -26,7 +31,7 @@ def loader_payload(directory: Path, build_id: str) -> bytes:
     require(nt + 94 <= len(loader) and loader[nt:nt + 6] == b"PE\0\0\x64\xaa" and
             struct.unpack_from("<H", loader, nt + 24)[0] == 0x20b and
             struct.unpack_from("<H", loader, nt + 92)[0] == 10, "expected an ARM64 EFI application")
-    require(re.search(rb"XNULOADER-VERSION:dodge-zw-[0-9]+\0", loader) and
+    require(RAM_LOADER_VERSION.search(loader) and
             build_id.encode("ascii") + b"\0" in loader and
             b"disabled in zero-write RAM-boot mode" in loader and b"DGP1:" not in loader,
             "unexpected loader build or mode")

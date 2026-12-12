@@ -1,4 +1,4 @@
-"""Resolve the PJZ110 camera routes from stock OxygenOS 16.0.2.402 (EX01).
+"""Inspect OnePlus 13 (PJZ110) camera routes from stock OxygenOS 16.0.2.402 (EX01).
 
 Output is a private offline bring-up record, never a runnable profile. In
 particular a module in a ROM is not proof of the fitted lens or its revision.

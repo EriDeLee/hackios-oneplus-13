@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
-"""Windows-native, zero-NTFS-extraction builder for iOS 26.6.2 (23G90) APFS images.
+"""Build OnePlus 13 helper and system APFS images for iOS 26.6.2 (23G90) on Windows.
 
-Fast & lossless design:
-  1. Single-pass B-tree cursor scan of `os.dmg`, `systemos.dmg`, and `appos.dmg` (~45s total)
-     instead of per-directory tree traversal (which took ~5 min).
-  2. Preserves Apple's native APFS `com.apple.decmpfs` + `com.apple.ResourceFork` payloads
-     verbatim (zlib type 3/4, lzvn type 7/8, lzfse type 11/12, lzbitmap type 13/14, plain)
-     WITHOUT decompressing or recompressing them — eliminating both the `dissect.apfs`
-     LZBITMAP bug and hours of needless recompression.
-  3. Recompresses large uncompressed `dyld_shared_cache_arm64e*` files (and other large raw
-     files if requested) with parallel zlib level 6 into standard APFS type-4 resource forks
-      (excluding `.symbols` just like K90 `userland/build.sh`). Use the actual output size
-      when checking whether the resident image fits the loader window.
-  4. Never unpacks Apple files or creates symlinks on NTFS.
+Reads os.dmg, systemos.dmg and appos.dmg directly, preserving compressed
+streams and compressing large raw files without unpacking Apple files to NTFS.
 
 Outputs:
-  - `root26.apfs`   — auxiliary `/annibale` volume (`-z --plain fw`).
+  - `root26.apfs`   — helper volume with the OnePlus 13 runtime and GPU firmware.
   - `system26.apfs` — synthesized single-container iOS 26.6.2 root volume (`System`) with
                       signed `stage0` at `/sbin/launchd`, original `/sbin/launchd.ios`,
                       merged OS + App Cryptex trees, and HAL/Metal symlinks.
@@ -38,6 +28,25 @@ from dissect.apfs import APFS
 from dissect.apfs import stream as apfs_stream
 from dissect.apfs.cursor import Cursor
 from dissect.apfs.exception import Error as APFSError
+
+if __package__:
+    from .cli_compat import renamed_option
+else:
+    from cli_compat import renamed_option
+
+
+# Runtime ABI from hackios-xnu-userland. stage0 mounts md1 here and the Metal
+# plugin loads AIR by absolute path. These are not the target phone's name.
+HELPER_VOLUME = "annibale"
+HELPER_LIB_DIR = f"/{HELPER_VOLUME}/lib"
+METAL_PLUGIN = "AnnibaleMetal"
+METAL_BUNDLE = f"{METAL_PLUGIN}.bundle"
+AUDIO_DRIVER = "AnnibaleAudio.driver"
+METAL_COMPAT_LIB = "libannibale-sbmetal-experiment.dylib"
+CAMERA_BRIDGE_LIB = "libannibale-media.dylib"
+SPRINGBOARD_LIB = "libannibale-sb26.dylib"
+VIDEO_LIB = "libannibale-vt.dylib"
+UPSTREAM_JOBS = ("com.annibale.input26.plist", "com.annibale.demo.plist")
 
 
 # ---------------------------------------------------------------------------
@@ -553,10 +562,10 @@ def load_apfs_tree_fast(
 
 
 # ---------------------------------------------------------------------------
-# 4. APFS Writer reusing K90 mkapfs.py container layout + verbatim decmpfs passthrough
+# 4. APFS writer using the upstream mkapfs.py layout and verbatim decmpfs passthrough
 # ---------------------------------------------------------------------------
-def load_mkapfs_module(k90_userland: Path):
-    apfs_dir = str(k90_userland / "tools" / "apfs")
+def load_mkapfs_module(xnu_userland: Path):
+    apfs_dir = str(xnu_userland / "tools" / "apfs")
     if apfs_dir not in sys.path:
         sys.path.insert(0, apfs_dir)
     import mkapfs  # type: ignore
@@ -653,7 +662,7 @@ def write_apfs_from_vtree(
     timestamp_sec: int = 1683900000,
     slack: int = 256,
 ) -> None:
-    """Write an APFS container using K90 mkapfs.py layout with zero-recompression passthrough."""
+    """Write an APFS container using the upstream mkapfs.py layout with zero-recompression passthrough."""
     BS = mkapfs.BS
     PIECE = mkapfs.PIECE
     XATTR_MAX = mkapfs.XATTR_MAX_EMBEDDED
@@ -806,7 +815,7 @@ def write_apfs_from_vtree(
             )
 
         def fs_records(self):
-            """Extend K90 mkapfs.Volume.fs_records() to also emit stream-backed decmpfs xattrs."""
+            """Extend mkapfs.Volume.fs_records() to also emit stream-backed decmpfs xattrs."""
             if not self.decmpfs_stream_xattr:
                 return super().fs_records()
             recs = super().fs_records()
@@ -818,7 +827,7 @@ def write_apfs_from_vtree(
 
     class FastContainer(mkapfs.Container):
         def write(self, path: str):
-            """Generate APFS metadata identically to K90 mkapfs.py, then stream extents."""
+            """Generate APFS metadata as in upstream mkapfs.py, then stream extents."""
             bc = self.bc
             blocks = {}
             used = bytearray(mkapfs.div_up(bc, 8))
@@ -1199,7 +1208,7 @@ def write_apfs_from_vtree(
 
 
 # ---------------------------------------------------------------------------
-# 5. Synthesize system26.apfs virtual tree (matches K90 build.sh:556-635)
+# 5. Synthesize system26.apfs virtual tree (upstream userland/build.sh:556-635)
 # ---------------------------------------------------------------------------
 def build_system_vtree(
     ipsw_dir: Path,
@@ -1219,7 +1228,7 @@ def build_system_vtree(
         v_remove(sysroot, rel)
 
     v_mkdir_p(sysroot, "System/Library/LaunchDaemons")
-    v_mkdir_p(sysroot, "annibale")
+    v_mkdir_p(sysroot, HELPER_VOLUME)
     v_mkdir_p(sysroot, "sbin")
     v_mkdir_p(sysroot, "System/Volumes/iOS")
 
@@ -1250,14 +1259,14 @@ def build_system_vtree(
     v_mkdir_p(sysroot, "System/Library/Audio/Plug-Ins/HAL")
     v_put_symlink(
         sysroot,
-        "System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver",
-        "/annibale/lib/AnnibaleAudio.driver",
+        f"System/Library/Audio/Plug-Ins/HAL/{AUDIO_DRIVER}",
+        f"{HELPER_LIB_DIR}/{AUDIO_DRIVER}",
     )
     v_mkdir_p(sysroot, "System/Library/Extensions")
     v_put_symlink(
         sysroot,
-        "System/Library/Extensions/AnnibaleMetal.bundle",
-        "/annibale/lib/AnnibaleMetal.bundle",
+        f"System/Library/Extensions/{METAL_BUNDLE}",
+        f"{HELPER_LIB_DIR}/{METAL_BUNDLE}",
     )
 
     v_mkdir_p(sysroot, "System/Cryptexes")
@@ -1266,13 +1275,13 @@ def build_system_vtree(
     os_cryptex = load_apfs_tree_fast(
         "systemos", ipsw_dir / "systemos.dmg", volumes["systemos"], preserve_owners=False, fh_map=fh_map
     )
-    # Drop dyld_shared_cache_arm64e.symbols (1008 MiB), matching K90 userland/build.sh:625
+    # Drop dyld_shared_cache_arm64e.symbols (1008 MiB), matching upstream userland/build.sh:625
     dyld_dir = v_lookup(os_cryptex, "System/Library/Caches/com.apple.dyld")
     if dyld_dir is not None:
         for nm in list(dyld_dir.children):
             if nm.endswith(".symbols"):
                 del dyld_dir.children[nm]
-                print(f"[system] omitted {nm} (matches K90 build.sh)", flush=True)
+                print(f"[system] omitted debug symbols: {nm}", flush=True)
 
     app_cryptex = load_apfs_tree_fast(
         "appos", ipsw_dir / "appos.dmg", volumes["appos"], preserve_owners=False, fh_map=fh_map
@@ -1295,10 +1304,8 @@ def build_system_vtree(
 
 
 # ---------------------------------------------------------------------------
-# 6. Synthesize root26.apfs virtual tree (auxiliary /annibale volume)
+# 6. Synthesize the helper volume (root26.apfs)
 # ---------------------------------------------------------------------------
-METAL_COMPAT_LIB = "libannibale-sbmetal-experiment.dylib"
-CAMERA_BRIDGE_LIB = "libannibale-media.dylib"
 METAL_DISPLAY_JOBS = ("com.apple.backboardd", "com.apple.iconservices.iconservicesagent")
 DISPLAY_COMPAT_LIB = "libdodge-display.dylib"
 # Each app draws its own status bar. Only backboardd owns ProgressUI, and
@@ -1458,7 +1465,7 @@ def _normalize_job(job: dict, flags: dict[str, bool]) -> dict:
     return job
 
 
-def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Shanghai") -> bytes:
+def _generate_var_skel(os_vol, userland_dir: Path, timezone: str = "Asia/Shanghai") -> bytes:
     directories: dict[str, tuple[int, int, int]] = {}
     links: list[tuple[str, str]] = []
     pvar = os_vol.get("/private/var")
@@ -1504,7 +1511,7 @@ def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Sha
         lines.append(f"l\t{target}\t{path}")
     lines.append("l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo")
 
-    var_seed = k90_userland_dir / "var"
+    var_seed = userland_dir / "var"
     for p in sorted(var_seed.rglob("*")):
         if not p.is_file():
             continue
@@ -1514,7 +1521,7 @@ def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Sha
 
     lines.append("d\t700\t501\t501\t/private/var/mobile/tmp")
 
-    for raw in (k90_userland_dir / "var.skel.extra").read_text(encoding="utf-8").splitlines():
+    for raw in (userland_dir / "var.skel.extra").read_text(encoding="utf-8").splitlines():
         s = raw.strip()
         if not s or s.startswith("#") or "AppleBasebandManager" in s:
             continue
@@ -1530,22 +1537,22 @@ def _generate_var_skel(os_vol, k90_userland_dir: Path, timezone: str = "Asia/Sha
     payload = ("\n".join(lines) + "\n").encode("utf-8")
     if len(payload) > 16383:
         raise RuntimeError(f"var.skel exceeds init 16383-byte buffer ({len(payload)} bytes)")
-    print(f"[root] var.skel generated: {len(lines)} lines, {len(payload)} bytes", flush=True)
+    print(f"[helper] var.skel generated: {len(lines)} lines, {len(payload)} bytes", flush=True)
     return payload
 
 
-def build_root_vtree(
+def build_helper_vtree(
     volumes: dict[str, object],
     userland_dist: Path,
-    k90_userland: Path,
-    fw_gpu_dir: Path | None,
-    include_rest_jobs: bool = True,
+    xnu_userland: Path,
+    gpu_firmware: Path | None,
+    include_on_demand_jobs: bool = True,
     camera_bridge: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
     app_vol = volumes["appos"]
-    ul = k90_userland / "userland"
+    userland_dir = xnu_userland / "userland"
 
     root = VNode("", stat.S_IFDIR | 0o755)
     for d in ("sbin", "bin", "etc", "lib", "fw", "share", "LaunchDaemons", "empty", "xpc", "hal", "dev", "private/var"):
@@ -1565,24 +1572,24 @@ def build_root_vtree(
     for dylib in sorted(userland_dist.glob("*.dylib")):
         v_put_host_file(root, f"lib/{dylib.name}", dylib, mode=0o755)
 
-    metal_bundle = userland_dist / "AnnibaleMetal.bundle"
-    if not (metal_bundle / "AnnibaleMetal").is_file():
-        raise FileNotFoundError(f"missing AnnibaleMetal.bundle in {userland_dist}")
+    metal_bundle = userland_dist / METAL_BUNDLE
+    if not (metal_bundle / METAL_PLUGIN).is_file():
+        raise FileNotFoundError(f"missing upstream Metal plugin {METAL_BUNDLE} in {userland_dist}")
     for lib in (METAL_COMPAT_LIB, DISPLAY_COMPAT_LIB):
         if not (userland_dist / lib).is_file():
             raise FileNotFoundError(f"missing 23G90 display library: {lib}; rebuild userland-graphics")
     if b"WidgetRenderer_Default\0" not in (userland_dist / METAL_COMPAT_LIB).read_bytes():
         raise ValueError("userland-graphics lacks the 23G90 widget renderer target")
-    v_put_host_file(root, "lib/AnnibaleMetal.bundle/AnnibaleMetal", metal_bundle / "AnnibaleMetal", mode=0o755)
-    v_put_host_file(root, "lib/AnnibaleMetal.bundle/Info.plist", metal_bundle / "Info.plist", mode=0o644)
+    v_put_host_file(root, f"lib/{METAL_BUNDLE}/{METAL_PLUGIN}", metal_bundle / METAL_PLUGIN, mode=0o755)
+    v_put_host_file(root, f"lib/{METAL_BUNDLE}/Info.plist", metal_bundle / "Info.plist", mode=0o644)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
     # QuartzCore caches its format. The driver cannot import compressed '&BGA'.
     inject_lines = [
-        f"/annibale/lib/{DISPLAY_COMPAT_LIB} {DISPLAY_PROCESSES}",
-        f"/annibale/lib/{METAL_COMPAT_LIB} SpringBoard backboardd iconservicesagent MercuryPosterExtension WidgetRenderer_Default",
-        "/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid",
-        "/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test",
+        f"{HELPER_LIB_DIR}/{DISPLAY_COMPAT_LIB} {DISPLAY_PROCESSES}",
+        f"{HELPER_LIB_DIR}/{METAL_COMPAT_LIB} SpringBoard backboardd iconservicesagent MercuryPosterExtension WidgetRenderer_Default",
+        f"{HELPER_LIB_DIR}/{SPRINGBOARD_LIB} SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid",
+        f"{HELPER_LIB_DIR}/{VIDEO_LIB} videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test",
     ]
     if camera_bridge:
         # The 23G90 capture service is on demand. This selects the upstream
@@ -1590,24 +1597,24 @@ def build_root_vtree(
         media = userland_dist / CAMERA_BRIDGE_LIB
         if not media.is_file() or b"/dev/annibale-camera\0" not in media.read_bytes():
             raise ValueError("camera bridge requires the 23G90 media library")
-        inject_lines.insert(-1, f"/annibale/lib/{CAMERA_BRIDGE_LIB} cameracaptured mediaserverd deferredmediad")
+        inject_lines.insert(-1, f"{HELPER_LIB_DIR}/{CAMERA_BRIDGE_LIB} cameracaptured mediaserverd deferredmediad")
     config = ("\n".join(inject_lines) + "\n").encode("utf-8")
     if len(config) >= 4096:
         raise ValueError("media/display rules exceed the init configuration buffer")
     v_put_bytes(root, "etc/inject.conf", config, mode=0o644)
-    v_put_host_file(root, "etc/weights.list", ul / "weights.list", mode=0o644)
-    v_put_bytes(root, "etc/rc", (ul / "rc.launchd").read_bytes().replace(b"\r\n", b"\n"), mode=0o644)
-    rc_jobs = ul / "jobs" / "rc.jobs"
+    v_put_host_file(root, "etc/weights.list", userland_dir / "weights.list", mode=0o644)
+    v_put_bytes(root, "etc/rc", (userland_dir / "rc.launchd").read_bytes().replace(b"\r\n", b"\n"), mode=0o644)
+    rc_jobs = userland_dir / "jobs" / "rc.jobs"
     if rc_jobs.is_file():
         v_put_bytes(root, "etc/rc.jobs", rc_jobs.read_bytes().replace(b"\r\n", b"\n"), mode=0o644)
     v_put_bytes(root, "etc/motd", b"Darwin on OnePlus 13 (dodge) Phase 1 RAM-boot\n", mode=0o644)
-    v_put_bytes(root, "etc/var.skel", _generate_var_skel(os_vol, ul), mode=0o644)
+    v_put_bytes(root, "etc/var.skel", _generate_var_skel(os_vol, userland_dir), mode=0o644)
 
     sysver = plistlib.loads(os_vol.get("/System/Library/CoreServices/SystemVersion.plist").open().read())
     build_ver = sysver["ProductBuildVersion"]
     if build_ver != "23G90":
         raise ValueError(f"the display compatibility library requires 23G90, got {build_ver}")
-    var_seed = ul / "var"
+    var_seed = userland_dir / "var"
     for p in sorted(var_seed.rglob("*")):
         if not p.is_file():
             continue
@@ -1637,14 +1644,14 @@ def build_root_vtree(
     )
     v_mkdir_p(root, "var/db/fontconfig", mode=0o755)
 
-    if fw_gpu_dir and fw_gpu_dir.is_dir():
+    if gpu_firmware and gpu_firmware.is_dir():
         copied_fw = []
-        for p in sorted(fw_gpu_dir.iterdir()):
+        for p in sorted(gpu_firmware.iterdir()):
             if p.is_file():
                 v_put_host_file(root, f"fw/{p.name}", p, mode=0o644)
                 copied_fw.append(p.name)
-        print(f"[root] staged {len(copied_fw)} GPU firmware files into /fw: {copied_fw}", flush=True)
-    gen8_dir = k90_userland / "firmware-gen8"
+        print(f"[helper] staged {len(copied_fw)} GPU firmware files into /fw: {copied_fw}", flush=True)
+    gen8_dir = xnu_userland / "firmware-gen8"
     if gen8_dir.is_dir():
         for name in ("gen80000_aqe.fw", "gen80000_gmu.bin", "gen80000_sqe.fw"):
             if v_lookup(root, f"fw/{name}") is None and (gen8_dir / name).is_file():
@@ -1663,11 +1670,11 @@ def build_root_vtree(
                 data = plistlib.dumps(wanted, fmt=plistlib.FMT_BINARY)
         v_put_bytes(root, f"lib/CMCaptureResources/V57/{dentry.name}", data, mode=0o644)
         v57_count += 1
-    print(f"[root] staged {v57_count} CMCaptureResources/V57 files", flush=True)
+    print(f"[helper] staged {v57_count} CMCaptureResources/V57 files", flush=True)
 
     job_dicts: dict[str, dict] = {}
-    for plist_name in ("com.annibale.input26.plist", "com.annibale.demo.plist"):
-        p = ul / plist_name
+    for plist_name in UPSTREAM_JOBS:
+        p = userland_dir / plist_name
         if p.is_file():
             data = p.read_bytes()
             v_put_bytes(root, f"LaunchDaemons/{plist_name}", data, mode=0o644)
@@ -1729,8 +1736,8 @@ def build_root_vtree(
         v_put_bytes(root, f"LaunchDaemons/{fname}", raw, mode=0o644)
         job_dicts[fname] = job
 
-    rest_count = 0
-    if include_rest_jobs:
+    on_demand_count = 0
+    if include_on_demand_jobs:
         all_sources = [(n, ld_map[n]) for n in sorted(ld_map)] + [(n, la_map[n]) for n in sorted(la_map)]
         for fname, ino in all_sources:
             label = fname[:-6]
@@ -1778,12 +1785,12 @@ def build_root_vtree(
             raw = plistlib.dumps(job, fmt=plistlib.FMT_BINARY)
             v_put_bytes(root, f"LaunchDaemons/{fname}", raw, mode=0o644)
             job_dicts[fname] = job
-            rest_count += 1
+            on_demand_count += 1
 
     if camera_bridge and "com.apple.cameracaptured.plist" not in job_dicts:
         raise ValueError("camera bridge requires the on-demand camera capture service")
     print(
-        f"[root] staged {len(job_dicts)} LaunchDaemons ({len(DEFAULT_IOS_JOBS)} explicit + {rest_count} on-demand + project)",
+        f"[helper] staged {len(job_dicts)} LaunchDaemons ({len(DEFAULT_IOS_JOBS)} explicit + {on_demand_count} on-demand + project)",
         flush=True,
     )
 
@@ -1806,21 +1813,27 @@ def build_root_vtree(
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ipsw-dir", type=Path, required=True, help="Directory with os.dmg, systemos.dmg, appos.dmg")
-    ap.add_argument("--userland-dist", type=Path, required=True, help="Extracted ios26-userland-graphics artifact dir")
-    ap.add_argument("--k90-userland", type=Path, required=True, help="Path to hackios-xnu-userland checkout")
-    ap.add_argument("--fw-gpu", type=Path, default=None, help="Directory with OnePlus 13 gen80000_* GPU firmware")
+    ap.add_argument("--userland-dist", type=Path, required=True, help="Extracted dodge-userland-graphics artifact directory")
+    renamed_option(ap, "--xnu-userland", "--k90-userland", type=Path, required=True,
+                   help="Path to the upstream hackios-xnu-userland checkout")
+    renamed_option(ap, "--gpu-firmware", "--fw-gpu", type=Path,
+                   help="Directory with OnePlus 13 gen80000_* GPU firmware")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for root26.apfs / system26.apfs")
-    ap.add_argument("--target", choices=["root", "system", "both"], default="both")
-    ap.add_argument("--no-rest-jobs", action="store_true", help="Only include explicit 23 core LaunchDaemons")
+    ap.add_argument("--target", choices=["helper", "system", "both"], default="both",
+                    type=lambda value: "helper" if value == "root" else value,
+                    help="Build the helper (root26.apfs), system (system26.apfs) or both")
+    renamed_option(ap, "--core-jobs-only", "--no-rest-jobs", action="store_true",
+                   help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
-    ap.add_argument("--keep-update-fw", action="store_true", help="Keep unused Apple /usr/standalone/update blobs")
+    renamed_option(ap, "--keep-update-firmware", "--keep-update-fw", action="store_true",
+                   help="Keep unused Apple /usr/standalone/update blobs")
     ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
-    if args.camera_bridge and (args.no_rest_jobs or args.target == "system"):
+    if args.camera_bridge and (args.core_jobs_only or args.target == "system"):
         ap.error("--camera-bridge requires a helper build with on-demand jobs")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    mkapfs = load_mkapfs_module(args.k90_userland)
+    mkapfs = load_mkapfs_module(args.xnu_userland)
 
     handles = {}
     volumes = {}
@@ -1835,20 +1848,20 @@ def main() -> int:
             c = APFS(f)
             volumes[key] = c.volumes[0]
 
-        if args.target in ("root", "both"):
-            root_tree = build_root_vtree(
+        if args.target in ("helper", "both"):
+            helper_tree = build_helper_vtree(
                 volumes,
                 args.userland_dist,
-                args.k90_userland,
-                args.fw_gpu,
-                include_rest_jobs=not args.no_rest_jobs,
+                args.xnu_userland,
+                args.gpu_firmware,
+                include_on_demand_jobs=not args.core_jobs_only,
                 camera_bridge=args.camera_bridge,
             )
             write_apfs_from_vtree(
                 mkapfs,
                 args.out_dir / "root26.apfs",
-                "annibale",
-                root_tree,
+                HELPER_VOLUME,
+                helper_tree,
                 compress=True,
                 plain_dirs=["fw"],
                 compress_raw_min_bytes=0,
@@ -1864,7 +1877,7 @@ def main() -> int:
                 volumes,
                 stage0,
                 fh_map=fh_map,
-                trim_update_fw=not args.keep_update_fw,
+                trim_update_fw=not args.keep_update_firmware,
             )
             # All Apple-compressed files pass through verbatim; compress uncompressed raw files >= 16 KiB
             # (primarily dyld_shared_cache_arm64e.* + large raw assets) with multi-threaded zlib level 6.

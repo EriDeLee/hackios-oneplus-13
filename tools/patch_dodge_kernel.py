@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Apply OnePlus 13 (dodge / SM8750) board adaptation patches onto K90 xnu-kernel.
+"""Patch the upstream XNU kernel for OnePlus 13 (dodge / SM8750).
 
 Run against baseline/hackios-xnu-kernel BEFORE `xnu26/apply.sh`.
-Changes made (all strictly preserving K90 behavior on `annibale` while isolating `dodge`):
+Upstream files and interfaces use `annibale` (Redmi K90). Match them exactly;
+the added board checks and the OnePlus touch driver have their own names.
 1. Platform detection (`annibale_input.c` / `annibale_input.h` / `GenericARMPE.cpp`):
    - Distinguish `dodge` vs `annibale` by `/arm-io/device_type` (never guess by shared SM8750 GIC).
-   - Export `annibale_platform_is_annibale()`, `annibale_platform_is_dodge()`, `annibale_platform_is_sm8750()`.
+   - Keep `annibale_platform_is_annibale()` for upstream callers; add `platform_is_dodge()` and `platform_is_sm8750()`.
    - Warm cache in `GenericARMPE::start()` before framebuffer starts.
 2. Shared SM8750 GPU path (`annibale_gpu_dispatch.c`, `AnnibaleGPU.cpp`, `AnnibaleGPUSubmit.inc`, `adreno8_zap.c`):
-   - Allow `annibale_platform_is_sm8750()` for all Adreno 830 dispatch/IOKit paths.
+   - Allow `platform_is_sm8750()` for all Adreno 830 dispatch/IOKit paths.
    - Replace unaligned `memcpy`/`memset` in `adreno8_zap.c` with natural-aligned `zap_write()`/`zap_zero()`.
 3. Board-isolated init order (`annibale_input.c`, `annibale_audio.c`, `annibale_battery.c`, `annibale_goodix.c`, `annibale_ufs.c`):
    - On `dodge`: share opt-in SM8750 clock/thermal control, skip K90-only Goodix, UFS mailbox, haptic, battery/IPA/modem, torch, ADSP, AudioReach, mic, camera, Iris, MHI.
-   - On `dodge`: run `adreno8_init()` synchronously first, then `annibale_buttons_init()`, then `annibale_synaptics_init()` (so GPU power bring-up precedes S3910 touch).
-4. Synaptics S3910 touch driver (`annibale_synaptics.c` + `04-bsd%conf%files.patch`):
-   - Copy `kernel/files/bsd/dev/annibale/annibale_synaptics.c` and register in `bsd/conf/files`.
+   - On `dodge`: run `adreno8_init()` synchronously first, then `annibale_buttons_init()`, then `dodge_synaptics_init()` (so GPU power bring-up precedes S3910 touch).
+4. Synaptics S3910 touch driver (`dodge_synaptics.c` + `04-bsd%conf%files.patch`):
+   - Copy `kernel/files/bsd/dev/dodge/dodge_synaptics.c` and register in `bsd/conf/files`.
 5. OnePlus 13 buttons (`annibale_buttons.c`):
    - Swap volume-up (PON RESIN 0x40) and volume-down (PM8550 SID1 GPIO6 0x18d active-low) on `dodge`.
    - Split observer reads to <= 4 bytes on `dodge`; require exact PPID and EE0 owner; map 4 MiB chnls window and configure missing GPIO6 input/pull-up/enable via opcode 0 if needed.
@@ -42,7 +43,7 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
     # Apply after the K90 zalloc change. The file/GPU drivers are overlaid
     # from xnu/files after the Apple patches, so edit those sources directly.
     patches = kdir / "xnu26" / "patches"
-    names = ("dodge-kmem.patch", "dodge-display-exit.patch")
+    names = ("dodge-ramboot-memory.patch", "dodge-process-exits.patch")
     for name in names:
         source = repo_root / "kernel" / "patches" / name
         (patches / name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
@@ -172,7 +173,7 @@ adreno8_bo_stop(void)
 static bool
 dodgeRecoverAtBoundary(void)
 {
-\tif (gGPUReported || !annibale_platform_is_dodge()) return false;
+\tif (gGPUReported || !platform_is_dodge()) return false;
 \tif (annibale_gpu_accepting()) return true; /* another waiter already recovered */
 \tif (!adreno8_bo_health_retry_pending()) return false;
 \tbool ready = annibale_gpu_recover();
@@ -245,7 +246,7 @@ AnnibaleGPUUserClient::start(IOService * provider)""",
 \t\tif (!gGPUReported) adreno8_say("dodge: GPU terminal: no fence after recovery\\n");""",
     )
     patch_display_memory(memory)
-    patch_gpu_evidence(xfiles, repo_root)
+    patch_runtime_diagnostics(xfiles, repo_root)
 
 
 def patch_display_memory(memory: Path) -> None:
@@ -261,7 +262,7 @@ extern "C" uint32_t memorystatus_get_available_page_count(void);
 static uint64_t
 dodgeKeptBudget(void)
 {
-\tif (!annibale_platform_is_dodge()) return GPU_KEPT_BYTES;
+\tif (!platform_is_dodge()) return GPU_KEPT_BYTES;
 \tuint64_t available = (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE;
 \t/* Leave room for a burst of four 40 MiB targets above the 344 MiB
 \t * idle-trim threshold observed with the resident 14 GiB window. */
@@ -278,7 +279,7 @@ dodgeKeptBudget(void)
         memory,
         "\tstruct gpu_kept * found = NULL;\n\tuint64_t old;",
         """\t/* Reuse a just-retired target before wiring another full frame. */
-\tif (size >= DODGE_LARGE_TARGET && fLeftCount && annibale_platform_is_dodge()) {
+\tif (size >= DODGE_LARGE_TARGET && fLeftCount && platform_is_dodge()) {
 \t\treap(&garbage, GPU_REAP_SUBMIT_BUDGET);
 \t\tif (gGPUReported || !annibale_gpu_ready()) {
 \t\t\tioUnlock(io, acq);
@@ -334,7 +335,7 @@ dodgeKeptBudget(void)
 \t\t    fPid, fLeftCount, fKeptBytes >> 20);""")
 
 
-def patch_gpu_evidence(xfiles: Path, repo_root: Path) -> None:
+def patch_runtime_diagnostics(xfiles: Path, repo_root: Path) -> None:
     gpu = xfiles / "bsd" / "dev" / "adreno8"
     dispatch = gpu.parent / "annibale" / "annibale_gpu_dispatch.c"
     iokit = xfiles / "iokit" / "Kernel"
@@ -362,7 +363,7 @@ void
 AnnibaleGPUUserClient::noteDodgePeak(void)
 {
 \tuint32_t band = (uint32_t)(fBufferBytes >> 28);
-\tif (band <= fDodgePeakBand || !annibale_platform_is_dodge()) return;
+\tif (band <= fDodgePeakBand || !platform_is_dodge()) return;
 \tfDodgePeakBand = band;
 \tuint64_t own = 0, surfaces = 0, caller = 0, pending = 0;
 \tfor (uint32_t i = 0; i < GPU_BUFFERS; i++) {
@@ -381,17 +382,17 @@ AnnibaleGPUUserClient::noteDodgePeak(void)
     )
     replace_once(iokit / "AnnibaleGPUSubmit.inc", "\tseg_book = mach_absolute_time();",
                  "\tnoteDodgePeak();\n\tseg_book = mach_absolute_time();")
-    log = repo_root / "kernel" / "files" / "bsd" / "dev" / "adreno8" / "dodge_gpu_log.inc"
+    log = repo_root / "kernel" / "files" / "bsd" / "dev" / "adreno8" / "dodge_runtime_log.inc"
     shutil.copy2(log, gpu / log.name)
     replace_once(
         gpu / "adreno8.c", "int\nadreno8_say(const char *format, ...)",
-        '#include "dodge_gpu_log.inc"\n\nint\nadreno8_say(const char *format, ...)',
+        '#include "dodge_runtime_log.inc"\n\nint\nadreno8_say(const char *format, ...)',
     )
     replace_once(
         gpu / "adreno8.c",
         "\tva_end(list);\n\t/* printf lands in the loader's log through console_write; write the line",
         """\tva_end(list);
-\tdodge_gpu_note(line);
+\tdodge_record_runtime_event(line);
 \t/* printf lands in the loader's log through console_write; write the line""",
     )
     replace_once(
@@ -449,10 +450,10 @@ AnnibaleGPUUserClient::noteDodgePeak(void)
         "\tloader_log_linearize();\n\tif (!loader_return_entered) {\n\t\tloader_log_append_msgbuf();",
         """\tloader_log_linearize();
 \tif (!loader_return_entered) {
-\t\textern const char *dodge_gpu_log_line(unsigned);
+\t\textern const char *dodge_runtime_log_line(unsigned);
 \t\tbool header = false;
 \t\tfor (unsigned i = 0; ; i++) {
-\t\t\tconst char *line = dodge_gpu_log_line(i);
+\t\t\tconst char *line = dodge_runtime_log_line(i);
 \t\t\tif (line == NULL) break;
 \t\t\tif (!*line) continue;
 \t\t\tif (!header) loader_log_puts("\\n--- dodge GPU and display records ---\\n");
@@ -463,7 +464,7 @@ AnnibaleGPUUserClient::noteDodgePeak(void)
     )
 
 
-def patch_display_sources(iokit: Path) -> None:
+def patch_frame_source_protection(iokit: Path) -> None:
     """Opt-in source protection, independent of the panel's two destination slots."""
     surface = iokit / "MiniIOSurface.cpp"
     header = iokit / "MiniIOSurface.h"
@@ -517,20 +518,20 @@ MiniIOSurfaceReleaseDisplay(MiniIOSurface *s)
     replace_once(
         cpp, 'static TUNABLE(uint32_t, gFilter, "fb_filter", 1);',
         """static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
-static TUNABLE(uint32_t, gDodgeHoldRequest, "dodge_surface_hold", 0);
-static bool gDodgeHold;""",
+static TUNABLE(uint32_t, gDodgeProtectFrameSourceRequest, "dodge_surface_hold", 0);
+static bool gDodgeProtectFrameSource;""",
     )
     replace_once(
         cpp, "\tfSwapLock = IOLockAlloc();",
         """\tfSwapLock = IOLockAlloc();
 \t/* Only the normal copy path: deferred filtering may re-read a source later. */
-\tgDodgeHold = gDodgeHoldRequest == 1 && gFlip == 2 && gFilter != 2 && annibale_platform_is_dodge();
-\tif (gDodgeHold) IOLog("dodge: display source held through copy\\n");""",
+\tgDodgeProtectFrameSource = gDodgeProtectFrameSourceRequest == 1 && gFlip == 2 && gFilter != 2 && platform_is_dodge();
+\tif (gDodgeProtectFrameSource) IOLog("dodge: display source held through copy\\n");""",
     )
     replace_once(
         cpp, "\t\tfSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;",
         """\t\tfSwapSurfaces[slot][layer] = sid == 0 ? NULL :
-\t\t    (gDodgeHold ? MiniIOSurfaceAcquireDisplay(sid) : MiniIOSurfaceCopy(sid));""",
+\t\t    (gDodgeProtectFrameSource ? MiniIOSurfaceAcquireDisplay(sid) : MiniIOSurfaceCopy(sid));""",
     )
     # show() has four completion paths, including GPU and latch timeouts.
     # On this path the presenter releases every layer outside both framebuffer
@@ -539,12 +540,12 @@ static bool gDodgeHold;""",
     before, body = text.split("\nIOMobileFramebuffer::show(", 1)
     if body.count("finishSwapLocked();") != 4:
         raise RuntimeError("Unexpected display completion paths")
-    body = body.replace("finishSwapLocked();", "if (!gDodgeHold) finishSwapLocked();")
+    body = body.replace("finishSwapLocked();", "if (!gDodgeProtectFrameSource) finishSwapLocked();")
     cpp.write_text(before + "\nIOMobileFramebuffer::show(" + body, encoding="utf-8")
     replace_once(
         pacing, "\t\t\tshow(swap, surfaces);",
         """\t\t\tshow(swap, surfaces);
-\t\t\tif (gDodgeHold) {
+\t\t\tif (gDodgeProtectFrameSource) {
 \t\t\t\tfor (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 \t\t\t\t\tMiniIOSurfaceReleaseDisplay(surfaces[layer]);
 \t\t\t\t\tsurfaces[layer] = NULL;
@@ -576,10 +577,10 @@ static bool gDodgeHold;""",
 def patch_native_display(iokit: Path, repo_root: Path) -> None:
     cpp = iokit / "MiniIOMobileFramebuffer.cpp"
     flip = iokit / "MiniFramebufferFlip.inc"
-    source = repo_root / "kernel/files/iokit/Kernel/DodgeScanout.inc"
+    source = repo_root / "kernel/files/iokit/Kernel/DodgeDisplayBuffering.inc"
     shutil.copy2(source, iokit / source.name)
     replace_once(flip, "static void\nflip_note_taken(void)",
-                 '#include "DodgeScanout.inc"\n\nstatic void\nflip_note_taken(void)')
+                 '#include "DodgeDisplayBuffering.inc"\n\nstatic void\nflip_note_taken(void)')
     # Both the polling loop and the final read after a timeout must confirm
     # the address change and the panel counter before reusing either slot.
     for indent in ("\t\t", "\t"):
@@ -592,16 +593,16 @@ def patch_native_display(iokit: Path, repo_root: Path) -> None:
     replace_once(
         flip,
         "static void\nflip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)\n{\n\tuint64_t b;",
-        """extern "C" bool annibale_platform_is_dodge(void);
+        """extern "C" bool platform_is_dodge(void);
 
 static void
 flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 {
 \tuint64_t b;
 
-\tif (annibale_platform_is_dodge()) {
+\tif (platform_is_dodge()) {
 \t\tif (gDcs || gDim || gDpuScale || gFBIdleProbe || vinfo.v_width != 1440 ||
-\t\t    vinfo.v_rowbytes != 5760 || !dodge_scanout(fb, fbBase, bytes, rows)) {
+\t\t    vinfo.v_rowbytes != 5760 || !dodge_configure_display_buffers(fb, fbBase, bytes, rows)) {
 \t\t\tIOLog("MiniIOMobileFramebuffer: dodge Phase 1: keeping GOP framebuffer (flip/dim/dcs off)\\n");
 \t\t}
 \t\treturn;
@@ -624,10 +625,10 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \t}
 \tif (unfinished && !gpu_up) {""")
     replace_once(cpp, "after %u ms; shown as it is", "after %u ms")
-    patch_display_sources(iokit)
+    patch_frame_source_protection(iokit)
     # With no boot-time recording, the runtime arm path allocates on demand.
     replace_once(cpp, "\t} else if (ensureRecBuffer(96)) {",
-                 "\t} else if (!annibale_platform_is_dodge() && ensureRecBuffer(96)) {")
+                 "\t} else if (!platform_is_dodge() && ensureRecBuffer(96)) {")
     # The existing interval histogram excludes every gap >= 90 ms. Keep
     # those wall-clock gaps visible even for a completely stalled window.
     replace_once(cpp, "\tuint64_t        fLastFrame;",
@@ -639,7 +640,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \t\t\t\tfDodgeGapTime += nanos;
 \t\t\t\tif (nanos > fDodgeMaxGap) fDodgeMaxGap = nanos;""")
     replace_once(cpp, "\tfFramePauses = fFrameLongest = 0;",
-                 """\tif (fFramePauses && annibale_platform_is_dodge()) {
+                 """\tif (fFramePauses && platform_is_dodge()) {
 \t\tIOLog("dodge: presentation gaps >=90ms (includes idle): %u, total %llu ms, longest %llu ms\\n",
 \t\t    fFramePauses, fDodgeGapTime, fDodgeMaxGap);
 \t}
@@ -649,20 +650,20 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 
 def main() -> int:
     if len(sys.argv) != 2:
-        print("usage: apply_kernel_dodge.py <hackios-xnu-kernel-dir>", file=sys.stderr)
+        print("usage: patch_dodge_kernel.py <upstream-kernel-dir>", file=sys.stderr)
         return 2
 
     repo_root = Path(__file__).resolve().parents[1]
     kdir = Path(sys.argv[1])
     xfiles = kdir / "xnu" / "files"
-    ann = xfiles / "bsd" / "dev" / "annibale"
+    upstream_drivers = xfiles / "bsd" / "dev" / "annibale"
     iokit = xfiles / "iokit" / "Kernel"
     patch_ramboot_memory(kdir, repo_root)
 
     # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
-    syn_src = repo_root / "kernel" / "files" / "bsd" / "dev" / "annibale" / "annibale_synaptics.c"
-    syn_dst = ann / "annibale_synaptics.c"
-    shutil.copy2(syn_src, syn_dst)
+    touch_driver = Path("bsd/dev/dodge/dodge_synaptics.c")
+    (xfiles / touch_driver).parent.mkdir(exist_ok=True)
+    shutil.copy2(repo_root / "kernel/files" / touch_driver, xfiles / touch_driver)
 
     files_patch = kdir / "xnu26" / "patches" / "04-bsd%conf%files.patch"
     replace_once(
@@ -673,7 +674,7 @@ def main() -> int:
     replace_once(
         files_patch,
         "+bsd/dev/annibale/annibale_goodix.c\tstandard\n",
-        "+bsd/dev/annibale/annibale_goodix.c\tstandard\n+bsd/dev/annibale/annibale_synaptics.c\tstandard\n",
+        f"+bsd/dev/annibale/annibale_goodix.c\tstandard\n+{touch_driver.as_posix()}\tstandard\n",
     )
 
     # 1. Platform detection in annibale_input.h & annibale_input.c & GenericARMPE.cpp
@@ -685,15 +686,15 @@ void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */""",
         """bool annibale_platform_is_annibale(void);
-bool annibale_platform_is_dodge(void);
-bool annibale_platform_is_sm8750(void);
+bool platform_is_dodge(void);
+bool platform_is_sm8750(void);
 void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
-void annibale_synaptics_init(void);      /* boot-arg synaptics=1: OnePlus 13 Synaptics S3910 touch screen */""",
+void dodge_synaptics_init(void);         /* boot-arg synaptics=1: OnePlus 13 Synaptics S3910 touch screen */""",
     )
 
-    in_c = ann / "annibale_input.c"
+    in_c = upstream_drivers / "annibale_input.c"
     replace_once(
         in_c,
         """static int8_t is_annibale = -1;
@@ -729,10 +730,10 @@ platform_is_annibale(void)
 \treturn pe_arm_get_soc_base_phys() == 0x00400000 && reg[1] == 0x10000 && reg[3] == 0x200000 &&
 \t    reg[0] == 0x15C00000 && reg[2] == 0x15C80000;
 }""",
-        """enum annibale_board_kind {
+        """enum sm8750_board_kind {
 \tBOARD_UNKNOWN = -1,
 \tBOARD_OTHER = 0,
-\tBOARD_ANNIBALE = 1,
+\tBOARD_REDMI_K90 = 1,
 \tBOARD_DODGE = 2,
 };
 
@@ -751,7 +752,7 @@ detect_board(void)
 \t\t\treturn BOARD_DODGE;
 \t\t}
 \t\tif (size == sizeof("annibale") && memcmp(property, "annibale", sizeof("annibale")) == 0) {
-\t\t\treturn BOARD_ANNIBALE;
+\t\t\treturn BOARD_REDMI_K90;
 \t\t}
 \t}
 \treturn BOARD_OTHER;
@@ -772,21 +773,21 @@ current_board(void)
 bool
 annibale_platform_is_annibale(void)
 {
-\treturn current_board() == BOARD_ANNIBALE;
+\treturn current_board() == BOARD_REDMI_K90;
 }
 
 bool
-annibale_platform_is_dodge(void)
+platform_is_dodge(void)
 {
 \treturn current_board() == BOARD_DODGE;
 }
 
 bool
-annibale_platform_is_sm8750(void)
+platform_is_sm8750(void)
 {
 \tint8_t b = current_board();
 
-\treturn b == BOARD_ANNIBALE || b == BOARD_DODGE;
+\treturn b == BOARD_REDMI_K90 || b == BOARD_DODGE;
 }""",
     )
 
@@ -802,7 +803,7 @@ annibale_platform_is_sm8750(void)
 \tannibale_bt_probe_init();""",
         """\t/* Both boards use SCMI performance domains 0/1 and TSENS2 sensors 1..8 for GX.
 \t * Without cpufreq=1/2/3 the initializer returns before mapping any hardware. */
-\tif (annibale_platform_is_sm8750()) {
+\tif (platform_is_sm8750()) {
 \t\tannibale_cpufreq_init();
 \t}
 \tif (annibale_platform_is_annibale()) {
@@ -810,7 +811,7 @@ annibale_platform_is_sm8750(void)
 \t\tannibale_ufs_init();
 \t\tannibale_net_init();
 \t\tannibale_bt_probe_init();
-\t} else if (!annibale_platform_is_dodge()) {
+\t} else if (!platform_is_dodge()) {
 \t\tannibale_virtio_input_init();
 \t\tannibale_ufs_init();
 \t\tannibale_net_init();
@@ -820,7 +821,7 @@ annibale_platform_is_sm8750(void)
 
     # GPU votes are raised by submissions, but only the governor thread lowers
     # them at idle. A failed SCMI handshake must not leave half of that path live.
-    freq_c = ann / "annibale_cpufreq.c"
+    freq_c = upstream_drivers / "annibale_cpufreq.c"
     replace_once(
         freq_c,
         "static bool governing;",
@@ -831,7 +832,7 @@ annibale_platform_is_sm8750(void)
         "annibale_gpu_temperature(int32_t *tenths)\n{",
         """annibale_gpu_temperature(int32_t *tenths)
 {
-\tif (annibale_platform_is_dodge() && !os_atomic_load(&dodge_idle_tick_ready, acquire)) {
+\tif (platform_is_dodge() && !os_atomic_load(&dodge_idle_tick_ready, acquire)) {
 \t\treturn false;
 \t}""",
     )
@@ -852,11 +853,11 @@ annibale_platform_is_sm8750(void)
 \t}""",
         """\tif (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {
 \t\tthread_deallocate(thread);
-\t\tif (annibale_platform_is_dodge()) {
+\t\tif (platform_is_dodge()) {
 \t\t\tos_atomic_store(&dodge_idle_tick_ready, true, release);
 \t\t\ttell("cpufreq: dodge idle tick ready, mode %u\\n", mode);
 \t\t}
-\t} else if (annibale_platform_is_dodge()) {
+\t} else if (platform_is_dodge()) {
 \t\tgoverning = false;
 \t\ttell("cpufreq: dodge idle tick unavailable; keeping GX at boot speed\\n");
 \t}""",
@@ -867,7 +868,7 @@ annibale_platform_is_sm8750(void)
     replace_once(
         genpe,
         "bool\nGenericARMPE::start(IOService * provider)\n{\n\tif (!super::start(provider)) {\n\t\treturn false;\n\t}",
-        """extern "C" bool annibale_platform_is_dodge(void);
+        """extern "C" bool platform_is_dodge(void);
 
 bool
 GenericARMPE::start(IOService * provider)
@@ -875,11 +876,11 @@ GenericARMPE::start(IOService * provider)
 \tif (!super::start(provider)) {
 \t\treturn false;
 \t}
-\t(void)annibale_platform_is_dodge();""",
+\t(void)platform_is_dodge();""",
     )
 
     # 2. Separate K90 vs dodge init order in annibale_audio.c
-    audio_c = ann / "annibale_audio.c"
+    audio_c = upstream_drivers / "annibale_audio.c"
     replace_once(
         audio_c,
         "#include <sys/annibale_audio.h>\n",
@@ -937,16 +938,16 @@ annibale_audio_init(void)
 \t\tprintf("annibale-audio: cannot create the device\\n");
 \t}
 
-\tif (annibale_platform_is_dodge()) {
+\tif (platform_is_dodge()) {
 \t\t/* OnePlus 13 Phase 1: GPU power bring-up first, then buttons, then S3910 touch. */
 \t\tadreno8_init();
 \t\tannibale_buttons_init();
 \t\tif (annibale_gpu_accepting()) {
-\t\t\tannibale_synaptics_init();
+\t\t\tdodge_synaptics_init();
 \t\t} else {
 \t\t\tuint32_t touch_only = 0;
 \t\t\tif (PE_parse_boot_argn("synaptics_only", &touch_only, sizeof(touch_only)) && touch_only != 0) {
-\t\t\t\tannibale_synaptics_init();
+\t\t\t\tdodge_synaptics_init();
 \t\t\t}
 \t\t}
 \t\tannibale_outbox_init();
@@ -974,14 +975,14 @@ annibale_audio_init(void)
     )
 
     # 3. Second-line platform guards on K90-only drivers
-    goodix_c = ann / "annibale_goodix.c"
+    goodix_c = upstream_drivers / "annibale_goodix.c"
     replace_once(
         goodix_c,
         "void\nannibale_goodix_init(void)\n{\n\tuint32_t enabled = 0;",
         "void\nannibale_goodix_init(void)\n{\n\tuint32_t enabled = 0;\n\tif (!annibale_platform_is_annibale()) { return; }",
     )
 
-    ufs_c = ann / "annibale_ufs.c"
+    ufs_c = upstream_drivers / "annibale_ufs.c"
     replace_once(
         ufs_c,
         """annibale_ufs_init(void)
@@ -997,13 +998,13 @@ annibale_audio_init(void)
 \tuint32_t check = 0, made = 0;
 \tvm_offset_t base;
 
-\tif (annibale_platform_is_dodge()) {
+\tif (platform_is_dodge()) {
 \t\treturn;
 \t}
 \tif (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {""",
     )
 
-    batt_c = ann / "annibale_battery.c"
+    batt_c = upstream_drivers / "annibale_battery.c"
     replace_once(
         batt_c,
         """void
@@ -1028,24 +1029,24 @@ annibale_battery_init(void)
     )
 
     # 4. Shared SM8750 GPU path: annibale_gpu_dispatch.c, AnnibaleGPU.cpp, AnnibaleGPUSubmit.inc, adreno8.c, adreno8_zap.c
-    gpu_disp = ann / "annibale_gpu_dispatch.c"
+    gpu_disp = upstream_drivers / "annibale_gpu_dispatch.c"
     gpu_text = gpu_disp.read_text(encoding="utf-8")
     n_gpu = gpu_text.count("annibale_platform_is_annibale()")
     assert n_gpu >= 20, f"unexpected count in annibale_gpu_dispatch.c: {n_gpu}"
-    gpu_disp.write_text(gpu_text.replace("annibale_platform_is_annibale()", "annibale_platform_is_sm8750()"), encoding="utf-8")
+    gpu_disp.write_text(gpu_text.replace("annibale_platform_is_annibale()", "platform_is_sm8750()"), encoding="utf-8")
 
     gpu_cpp = iokit / "AnnibaleGPU.cpp"
     replace_once(
         gpu_cpp,
         "bool annibale_platform_is_annibale(void);",
-        "bool annibale_platform_is_sm8750(void);\nbool annibale_platform_is_dodge(void);",
+        "bool platform_is_sm8750(void);\nbool platform_is_dodge(void);",
     )
     # A child has a state page of its own, but the pixels belong to the parent.
     # Synchronize the same backing that surfaceBuffer() maps into the GPU.
     replace_once(
         gpu_cpp,
         "\t\t\tannibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));",
-        """\t\t\tif (annibale_platform_is_dodge()) {
+        """\t\t\tif (platform_is_dodge()) {
 \t\t\t\tannibale_gpu_to_memory(surface->kpixels, surface->backingLength);
 \t\t\t} else {
 \t\t\t\tannibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
@@ -1054,13 +1055,13 @@ annibale_battery_init(void)
     replace_once(
         gpu_cpp,
         "\tcase kAnnibaleGPUWorked:\n\t\tif (annibale_platform_is_annibale()) {",
-        "\tcase kAnnibaleGPUWorked:\n\t\tif (annibale_platform_is_sm8750()) {",
+        "\tcase kAnnibaleGPUWorked:\n\t\tif (platform_is_sm8750()) {",
     )
 
     gpu_sub = iokit / "AnnibaleGPUSubmit.inc"
     sub_text = gpu_sub.read_text(encoding="utf-8")
     assert sub_text.count("annibale_platform_is_annibale()") == 3
-    gpu_sub.write_text(sub_text.replace("annibale_platform_is_annibale()", "annibale_platform_is_sm8750()"), encoding="utf-8")
+    gpu_sub.write_text(sub_text.replace("annibale_platform_is_annibale()", "platform_is_sm8750()"), encoding="utf-8")
 
     adreno8_c = xfiles / "bsd" / "dev" / "adreno8" / "adreno8.c"
     replace_once(
@@ -1075,7 +1076,7 @@ annibale_battery_init(void)
 \t\tadreno8_init_done = true;
 \t\treturn;
 \t}""",
-        """\tif (!annibale_platform_is_sm8750() || !PE_parse_boot_argn("adreno8", &asked, sizeof(asked)) || asked == 0) {
+        """\tif (!platform_is_sm8750() || !PE_parse_boot_argn("adreno8", &asked, sizeof(asked)) || asked == 0) {
 \t\tadreno8_init_done = true;
 \t\treturn;
 \t}""",
@@ -1152,7 +1153,7 @@ adreno8_zap_ready(void)""",
     )
 
     # 5. Buttons adaptation for OnePlus 13 (dodge)
-    btn_c = ann / "annibale_buttons.c"
+    btn_c = upstream_drivers / "annibale_buttons.c"
     replace_once(
         btn_c,
         "#define ARB_CHNLS_SIZE          0x00010000UL    /* of its 4M: the channels one uses are far under */",
@@ -1213,7 +1214,7 @@ spmi_write_chnl(const struct peripheral *p, uint8_t reg, uint8_t val)
 \t\t}
 \t\tppid = (map >> 8) & 0xfff;
 \t\texact = ppid == p->ppid;
-\t\tif (annibale_platform_is_dodge() && !exact) {
+\t\tif (platform_is_dodge() && !exact) {
 \t\t\tcontinue;
 \t\t}""",
     )
@@ -1284,7 +1285,7 @@ static struct button *gpio_key = &volume_up;""",
 \tpower.usable = volume_down.usable = true;
 \tpower.last = r[0] & PON_KPDPWR;
 \tvolume_down.last = r[0] & PON_RESIN;""",
-        """\tif (annibale_platform_is_dodge()) {
+        """\tif (platform_is_dodge()) {
 \t\tproblem = spmi_read(&pon, REG_RT_STATUS, r, 4);
 \t\tif (problem == NULL) {
 \t\t\tproblem = spmi_read(&pon, REG_RT_STATUS + 4, r + 4, 4);
@@ -1333,7 +1334,7 @@ static struct button *gpio_key = &volume_up;""",
 \tvolume_up.usable = true;
 \tvolume_up.last = !(status & GPIO_LEVEL);""",
         """\tmemset(c, 0, sizeof(c));
-\tif (annibale_platform_is_dodge()) {
+\tif (platform_is_dodge()) {
 \t\tproblem = spmi_read(&pin, GPIO_REG_MODE, c, 4);
 \t\tif (problem == NULL) {
 \t\t\tproblem = spmi_read(&pin, GPIO_REG_ENABLE, &c[GPIO_REG_ENABLE - GPIO_REG_MODE], 1);
@@ -1357,7 +1358,7 @@ static struct button *gpio_key = &volume_up;""",
 \t    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
 \t    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
 \tif (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
-\t\tif (!annibale_platform_is_dodge()) {
+\t\tif (!platform_is_dodge()) {
 \t\t\tprintf("buttons: %s's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
 \t\t\t    "which this driver does not do: %s is left alone\\n", gpio_key->name, gpio_key->name);
 \t\t\treturn;
@@ -1416,10 +1417,10 @@ annibale_buttons_init(void)
 \tuint32_t enabled = 0, steps = 5;
 \tthread_t thread;
 
-\tif (!annibale_platform_is_sm8750()) {
+\tif (!platform_is_sm8750()) {
 \t\treturn;
 \t}
-\tif (annibale_platform_is_dodge()) {
+\tif (platform_is_dodge()) {
 \t\tresin_key = &volume_up;
 \t\tgpio_key = &volume_down;
 \t} else {
@@ -1438,7 +1439,7 @@ annibale_buttons_init(void)
     replace_once(
         fb_cpp,
         'extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */',
-        'extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */\nextern "C" bool annibale_platform_is_annibale(void);\nextern "C" bool annibale_platform_is_dodge(void);',
+        'extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */\nextern "C" bool annibale_platform_is_annibale(void);\nextern "C" bool platform_is_dodge(void);',
     )
     replace_once(
         fb_cpp,
@@ -1446,7 +1447,7 @@ annibale_buttons_init(void)
 \tfHeight = gFBHeight ? gFBHeight : fPanelHeight;
 \tif (gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
         """\tuint32_t explicitW = 0, explicitH = 0;
-\tif (annibale_platform_is_dodge()) {
+\tif (platform_is_dodge()) {
 \t\tbool hasW = PE_parse_boot_argn("fbwidth", &explicitW, sizeof(explicitW)) && explicitW != 0;
 \t\tbool hasH = PE_parse_boot_argn("fbheight", &explicitH, sizeof(explicitH)) && explicitH != 0;
 \t\tfWidth = hasW ? explicitW : fPanelWidth;
@@ -1455,7 +1456,7 @@ annibale_buttons_init(void)
 \t\tfWidth = gFBWidth ? gFBWidth : fPanelWidth;
 \t\tfHeight = gFBHeight ? gFBHeight : fPanelHeight;
 \t}
-\tif (!annibale_platform_is_dodge() && gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
+\tif (!platform_is_dodge() && gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
     )
 
     patch_native_display(iokit, repo_root)
@@ -1475,7 +1476,7 @@ annibale_buttons_init(void)
 \t\t}""",
     )
 
-    print("apply_kernel_dodge.py: all OnePlus 13 kernel patches applied cleanly")
+    print("patch_dodge_kernel.py: OnePlus 13 kernel patches applied cleanly")
     return 0
 
 

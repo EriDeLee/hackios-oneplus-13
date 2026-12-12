@@ -21,9 +21,9 @@ class ResidentKernelTests(unittest.TestCase):
         self.root.write_bytes(b"helper")
         self.kernel.write_bytes(b"cpufreq: dodge idle tick ready\0")
 
-    def invoke(self, *args):
+    def invoke(self, *args, legacy=False):
         argv = ["ramboot.py", "--fastboot", "offline", *args,
-                "--kernel", str(self.kernel), "--root-apfs", str(self.root)]
+                "--kernel", str(self.kernel), "--root-apfs" if legacy else "--helper-apfs", str(self.root)]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
                 patch.object(ramboot, "run_fastboot", side_effect=AssertionError("unexpected USB access")):
             return ramboot.main()
@@ -32,13 +32,13 @@ class ResidentKernelTests(unittest.TestCase):
         disk = self.folder / "system"
         disk.write_bytes(b"resident")
         with self.assertRaisesRegex(ValueError, "resident memory patch"):
-            self.invoke("run", "--window", "380000000", "--profile", "adaptive-kmem",
+            self.invoke("run", "--ram-gib", "14", "--profile", "adaptive-kmem",
                         "--system-apfs", str(disk))
 
-    def build(self, profile, window, *options):
+    def build(self, profile, ram_gib, *options):
         out = self.folder / profile
         self.assertEqual(self.invoke("build-payload", "--out", str(out), "--profile", profile,
-                                     "--window", window, *options), 0)
+                                     "--ram-gib", str(ram_gib), *options), 0)
         data = out.read_bytes()
         self.assertEqual(struct.unpack_from("<4sI", data), (b"XNUP", len(data) - 8))
         entries = {}
@@ -55,29 +55,30 @@ class ResidentKernelTests(unittest.TestCase):
     def test_layout_comparison_changes_only_one_argument(self):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"dodge: zone VA 12 GiB for resident md0\0"
                                 b"dodge: no memory for signature blob\0")
-        for window in ("340000000", "380000000"):
-            with self.subTest(window=window):
-                base = self.build("adaptive", window)
+        for ram_gib, encoded in ((13, b"340000000\0"), (14, b"380000000\0")):
+            with self.subTest(ram_gib=ram_gib):
+                base = self.build("adaptive", ram_gib)
                 self.assertNotIn(b"dodge_kmem", base[b"cmdline"])
-                self.assertEqual(base[b"memsize"], window.encode() + b"\0")
-                rebalanced = self.build("adaptive-kmem", window)
+                self.assertEqual(base[b"memsize"], encoded)
+                rebalanced = self.build("adaptive-kmem", ram_gib)
                 self.assertEqual(rebalanced[b"cmdline"].count(b" dodge_kmem=1 "), 1)
                 rebalanced[b"cmdline"] = rebalanced[b"cmdline"].replace(b" dodge_kmem=1", b"")
                 self.assertEqual(rebalanced, base)
         with self.assertRaisesRegex(ValueError, "13 or 14 GiB"):
-            self.build("adaptive-kmem", "360000000")
+            self.invoke("build-payload", "--profile", "adaptive-kmem", "--window", "360000000",
+                        "--out", str(self.folder / "bad"))
 
     def test_recovery_and_full_panel_geometry(self):
         kernel = self.kernel.read_bytes() + b"dodge: zone VA 12 GiB for resident md0\0dodge: no memory for signature blob\0"
         self.kernel.write_bytes(kernel)
         with self.assertRaisesRegex(ValueError, "recovery path"):
-            self.build("adaptive-recover", "380000000")
+            self.build("adaptive-recover", 14)
         self.kernel.write_bytes(kernel + b"GPU recovery completed; submissions resumed\0")
-        control = self.build("adaptive-kmem", "380000000")
-        default = self.build("adaptive-recover", "380000000")
+        control = self.build("adaptive-kmem", 14)
+        default = self.build("adaptive-recover", 14)
         for name, width in (("native", 1440), ("native-4x", 1440), ("large", 1200), ("larger", 1080)):
             with self.subTest(display=name):
-                result = self.build("adaptive-recover", "380000000", "--display", name)
+                result = self.build("adaptive-recover", 14, "--display", name)
                 self.assertEqual({**result, b"cmdline": control[b"cmdline"]}, control)
                 args = result[b"cmdline"][:-1].decode().split()
                 settings = dict(a.split("=", 1) for a in args)
@@ -107,30 +108,28 @@ class ResidentKernelTests(unittest.TestCase):
         self.invoke("build-payload", "--out", str(out), "--cmdline", "test=1")
         self.assertNotIn(b"dodge_ui_scale", out.read_bytes())
         for profile in ("desktop", "adaptive"):
-            self.assertEqual(self.build(profile, "380000000"),
-                             self.build(profile, "380000000", "--display", "native-4x"))
+            self.assertEqual(self.build(profile, 14), self.build(profile, 14, "--display", "native-4x"))
 
-    def test_guarded_scanout_needs_new_kernel_and_native_geometry(self):
+    def test_display_buffering_needs_new_kernel_and_native_geometry(self):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"dodge: zone VA 12 GiB for resident md0\0"
                                 b"dodge: no memory for signature blob\0GPU recovery completed; submissions resumed\0")
-        with self.assertRaisesRegex(ValueError, "guarded dodge scanout"):
-            self.build("adaptive-display", "380000000")
+        with self.assertRaisesRegex(ValueError, "display buffering"):
+            self.build("adaptive-display", 14)
         self.kernel.write_bytes(self.kernel.read_bytes() + b"dodge: native double buffer active\0")
-        for window, options in (("340000000", []), ("380000000", ["--display", "large"]),
-                                ("380000000", ["--display", "native"])):
-            with self.subTest(window=window, options=options), self.assertRaisesRegex(ValueError, "requires native-4x"):
-                self.build("adaptive-display", window, *options)
-        control = self.build("adaptive-display", "380000000")
+        for ram_gib, options in ((13, []), (14, ["--display", "large"]), (14, ["--display", "native"])):
+            with self.subTest(ram_gib=ram_gib, options=options), self.assertRaisesRegex(ValueError, "requires native-4x"):
+                self.build("adaptive-display", ram_gib, *options)
+        control = self.build("adaptive-display", 14)
         args = control[b"cmdline"][:-1].decode().split()
         for arg in ("gpu_coherent=1", "gpu_recover=1", "dodge_kmem=1", "fb_dcs=0",
                     "fb_flip=2", "dodge_ui_scale=4"):
             self.assertEqual(args.count(arg), 1)
         for name, mode in (("single", 0), ("probe", 1), ("double", 2)):
-            other = self.build("adaptive-display", "380000000", "--scanout", name)
+            other = self.build("adaptive-display", 14, "--display-buffering", name)
             self.assertEqual(other, {**control, b"cmdline": control[b"cmdline"].replace(
                 b"fb_flip=2", f"fb_flip={mode}".encode())})
         for extra in ("fb_dim=1", "fb_dpu_scale=1", "fb_dcs=4", "fb_idle_probe=3", "fb_flip=1"):
-            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "scanout|fb_flip"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "buffering|fb_flip"):
                 self.invoke("build-payload", "--out", str(self.folder / "bad"), "--cmdline",
                             "dodge_ui_scale=4 fb_dcs=0 fb_flip=2 " + extra)
 
@@ -140,7 +139,7 @@ class ResidentKernelTests(unittest.TestCase):
                 self.invoke("build-payload", "--out", str(self.folder / "bad"), "--cmdline",
                             "dodge_ui_scale=4 " + extra)
         with self.assertRaisesRegex(ValueError, "requires v57"):
-            self.build("desktop", "380000000", "--display", "native-4x", "--identity", "d22")
+            self.build("desktop", 14, "--display", "native-4x", "--identity", "d22")
         disk = self.folder / "system"
         disk.write_bytes(b"resident")
         with patch.object(ramboot, "require_xnuloader", return_value="idle"), \
@@ -150,10 +149,10 @@ class ResidentKernelTests(unittest.TestCase):
 
     def test_extended_window_needs_matching_layout_and_isolates_memory_change(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
-                   b"GPU recovery completed; submissions resumed", ramboot.SCANOUT_MARKER)
+                   b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER)
         self.kernel.write_bytes(b"\0".join(markers))
         with self.assertRaisesRegex(ValueError, "16 GiB resident layout"):
-            self.build("adaptive-display", "400000000")
+            self.build("adaptive-display", 16)
         self.kernel.write_bytes(b"\0".join((*markers, ramboot.EXTENDED_MARKER)))
         for value in ("382000000", "3c0000000", "3fe000000", "400000001", "402000000", "480000000"):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -162,32 +161,58 @@ class ResidentKernelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "resident system disk"):
                 ramboot.window_bytes("400000000", size)
         self.assertEqual(ramboot.window_bytes("400000000", 0x288ca0000), 16 << 30)
-        control = self.build("adaptive-display", "380000000")
-        trial = self.build("adaptive-display", "400000000")
+        control = self.build("adaptive-display", 14)
+        trial = self.build("adaptive-display", 16)
         self.assertEqual(trial, {**control, b"memsize": b"400000000\0"})
         with self.assertRaisesRegex(ValueError, "requires adaptive-display"):
             ramboot.desktop_cmdline(16 << 30, True, rebalance=True, recover=True)
 
-    def test_source_hold_and_gpu_ceiling_are_independent(self):
+    def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
-                   b"GPU recovery completed; submissions resumed", ramboot.SCANOUT_MARKER, ramboot.EXTENDED_MARKER)
+                   b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER, ramboot.EXTENDED_MARKER)
         self.kernel.write_bytes(b"\0".join(markers))
-        with self.assertRaisesRegex(ValueError, "surface hold"):
-            self.build("adaptive-display", "400000000", "--hold-surfaces")
-        self.kernel.write_bytes(b"\0".join((*markers, ramboot.SURFACE_MARKER)))
-        for window in ("380000000", "400000000"):
-            base = self.build("adaptive-display", window)
-            held = self.build("adaptive-display", window, "--hold-surfaces")
+        with self.assertRaisesRegex(ValueError, "protect-frame-source"):
+            self.build("adaptive-display", 16, "--protect-frame-source")
+        self.kernel.write_bytes(b"\0".join((*markers, ramboot.FRAME_SOURCE_MARKER)))
+        for ram_gib in (14, 16):
+            base = self.build("adaptive-display", ram_gib)
+            held = self.build("adaptive-display", ram_gib, "--protect-frame-source")
             cmd = base[b"cmdline"].replace(b"fb_flip=2 ", b"fb_flip=2 dodge_surface_hold=1 ")
             self.assertIn(b"dodge_surface_hold=1", cmd)
             self.assertEqual(held, {**base, b"cmdline": cmd})
-            fast = self.build("adaptive-display", window, "--hold-surfaces", "--gpu-mhz", "832")
+            fast = self.build("adaptive-display", ram_gib, "--protect-frame-source", "--gpu-max-mhz", "832")
             self.assertEqual(fast, {**held, b"cmdline": cmd.replace(b"adreno8_speed=7 ", b"adreno8_speed=10 ")})
             self.assertIn(b"adreno8_speed=10 ", fast[b"cmdline"])
         for mode in ("single", "probe"):
-            with self.assertRaisesRegex(ValueError, "double scanout"):
+            with self.assertRaisesRegex(ValueError, "display-buffering double"):
                 ramboot.desktop_cmdline(16 << 30, True, rebalance=True, recover=True,
-                                        scanout=mode, hold_surfaces=True)
+                                        display_buffering=mode, protect_frame_source=True)
+
+    def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
+        self.kernel.write_bytes(b"\0".join((
+            ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
+            b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER,
+            ramboot.EXTENDED_MARKER, ramboot.FRAME_SOURCE_MARKER,
+        )))
+        for ram_gib, window in ((14, "380000000"), (16, "400000000")):
+            for mode in ("single", "probe", "double"):
+                with self.subTest(ram_gib=ram_gib, mode=mode):
+                    new = self.folder / "new"
+                    old = self.folder / "old"
+                    self.invoke("build-payload", "--profile", "adaptive-display", "--out", str(new),
+                                "--ram-gib", str(ram_gib), "--display-buffering", mode, "--gpu-max-mhz", "607",
+                                *(["--protect-frame-source"] if mode == "double" else []))
+                    self.invoke("build-payload", "--profile", "adaptive-display", "--out", str(old),
+                                "--window", window, "--scanout", mode, "--gpu-mhz", "607",
+                                *(["--hold-surfaces"] if mode == "double" else []), legacy=True)
+                    self.assertEqual(old.read_bytes(), new.read_bytes())
+        for options in (("--display-buffering", "single", "--scanout", "double"),
+                        ("--display-buffering", "probe", "--protect-frame-source"),
+                        ("--ram-gib", "16", "--window", "380000000")):
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                self.invoke("run", "--system-apfs", "unused", "--profile", "adaptive-display", *options)
+            self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":

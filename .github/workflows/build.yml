@@ -1,4 +1,5 @@
-name: Build iOS 26.6.2
+name: Build OnePlus 13 · iOS 26.6.2
+run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
@@ -14,7 +15,7 @@ on:
         type: boolean
         default: true
       targets:
-        description: Which jobs to run
+        description: Build target (native-ramboot builds the RAM loader, XNU and graphics)
         type: choice
         required: true
         default: all
@@ -29,7 +30,8 @@ env:
   MESA_SHA: 794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5
 
 jobs:
-  boot-dodge-zero-write:
+  build-dodge-ramboot:
+    name: Build OnePlus 13 · ${{ inputs.targets == 'screen-firmware-only' && 'Screen firmware' || inputs.targets == 'memprobe-only' && 'Memory probe' || (inputs.targets == 'boot-only' || inputs.targets == 'all') && 'RAM boot image' || 'USB RAM loader' }}
     if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only' || inputs.targets == 'loader-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -51,7 +53,7 @@ jobs:
         with:
           repository: iola1999/hackios-xnu-kernel
           ref: 6d823338cce25fc60fc82036db2eb1f57197d63b
-          path: k90-kernel
+          path: upstream-kernel
           persist-credentials: false
 
       - name: Install UEFI and EFI loader build packages
@@ -61,35 +63,35 @@ jobs:
             build-essential git curl python3 python3-venv python3-pip \
             clang lld llvm nasm uuid-dev gawk
 
-      - name: Build zero-write dodge xnuloader (loader.efi)
+      - name: Build the OnePlus 13 USB RAM loader
         if: inputs.targets != 'screen-firmware-only'
         run: |
           mkdir -p dist-boot dist-boot-logs
           {
-            python3 repo/tools/apply_loader_dodge_zero_write.py k90-kernel
-            version="dodge-zw-${GITHUB_RUN_NUMBER}"
+            python3 repo/tools/patch_dodge_ram_loader.py upstream-kernel
+            version="dodge-ram-${GITHUB_RUN_NUMBER}"
             if [ "$MEMPROBE" = 1 ]; then
               python3 repo/uefi/probe/test_probe.py
-              python3 repo/uefi/probe/apply.py loader k90-kernel
-              version="dodge-mp-${GITHUB_RUN_NUMBER}"
+              python3 repo/uefi/probe/apply.py loader upstream-kernel
+              version="dodge-probe-${GITHUB_RUN_NUMBER}"
             fi
             (
-              cd k90-kernel
+              cd upstream-kernel
               BUILD_ID="$(git -C "$GITHUB_WORKSPACE/repo" rev-parse HEAD)" \
               LOADER_VERSION="$version" \
               EXTRA_CFLAGS="-DDIRECT_DODGE_PLAT -DDODGE_ZERO_WRITE" \
                 bash xnuloader/build.sh
             )
-            test -s k90-kernel/xnuloader/loader.efi
-            cp k90-kernel/xnuloader/loader.efi dist-boot/loader.efi
+            test -s upstream-kernel/xnuloader/loader.efi
+            cp upstream-kernel/xnuloader/loader.efi dist-boot/loader.efi
           } > dist-boot-logs/loader.log 2>&1
 
       - name: Package standalone USB loader for the verified screen firmware
         if: env.LOADER_ONLY == '1'
         run: |
-          python3 k90-kernel/xnuloader/mkpayload.py -o dist-boot/usb-payload.bin loader.efi=dist-boot/loader.efi --usb
+          python3 upstream-kernel/xnuloader/mkpayload.py -o dist-boot/usb-payload.bin loader.efi=dist-boot/loader.efi --usb
           cd dist-boot
-          grep -aq "XNULOADER-VERSION:dodge-zw-${GITHUB_RUN_NUMBER}" loader.efi
+          grep -aq "XNULOADER-VERSION:dodge-ram-${GITHUB_RUN_NUMBER}" loader.efi
           grep -aq "$GITHUB_SHA" loader.efi
           grep -aq "disabled in zero-write RAM-boot mode" loader.efi
           grep -aq "dodge-ui-scale" loader.efi
@@ -104,9 +106,9 @@ jobs:
         uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
           path: Mu-Silicium
-          key: uefi-dodge-zw-${{ hashFiles('repo/uefi/BASE', 'repo/uefi/apply.sh', 'repo/uefi/mu-*.patch', 'repo/uefi/files/**') }}
+          key: dodge-ramboot-uefi-${{ hashFiles('repo/uefi/BASE', 'repo/uefi/apply.sh', 'repo/uefi/mu-*.patch', 'repo/uefi/files/**') }}
 
-      - name: Build zero-write OnePlus 13 UEFI (dodgePkg)
+      - name: Build OnePlus 13 RAM-boot firmware (dodgePkg)
         if: env.LOADER_ONLY != '1'
         run: |
           mkdir -p dist-boot-logs
@@ -158,14 +160,14 @@ jobs:
           path: Mu-Silicium
           key: ${{ steps.uefi-cache.outputs.cache-primary-key }}
 
-      - name: Pack zero-write dodge boot.img (header v4) and verify
+      - name: Assemble and verify the OnePlus 13 RAM boot image (Android v4)
         if: env.LOADER_ONLY != '1' && inputs.targets != 'screen-firmware-only'
         run: |
           {
-            ln -sfn "$GITHUB_WORKSPACE/Mu-Silicium" k90-kernel/Mu-Silicium
-            cd k90-kernel
+            ln -sfn "$GITHUB_WORKSPACE/Mu-Silicium" upstream-kernel/Mu-Silicium
+            cd upstream-kernel
             args=()
-            boot_name=boot-dodge-zero-write.img
+            boot_name=boot-dodge-ramboot.img
             if [ "$MEMPROBE" = 1 ]; then
               printf '%032d' 0 > "$RUNNER_TEMP/probe-id"
               args+=("probe-id=$RUNNER_TEMP/probe-id")
@@ -207,7 +209,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: inputs.targets != 'screen-firmware-only'
         with:
-          name: ${{ env.LOADER_ONLY == '1' && 'dodge-loader' || inputs.targets == 'memprobe-only' && 'dodge-memprobe-template' || 'dodge-boot-zero-write' }}-${{ github.run_attempt }}
+          name: dodge-${{ env.LOADER_ONLY == '1' && 'ram-loader' || inputs.targets == 'memprobe-only' && 'memory-probe-template' || 'ramboot' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dist-boot/
           if-no-files-found: error
           retention-days: 7
@@ -225,7 +227,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: inputs.targets == 'screen-firmware-only'
         with:
-          name: dodge-screen-firmware-${{ github.run_attempt }}
+          name: dodge-screen-firmware-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dist-screen/
           if-no-files-found: error
           retention-days: 7
@@ -234,12 +236,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-boot-logs-${{ github.run_attempt }}
+          name: dodge-ramboot-logs-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dist-boot-logs/
           if-no-files-found: ignore
           retention-days: 7
 
-  build:
+  build-dodge-ios:
+    name: Build OnePlus 13 · ${{ matrix.part == 'kernel' && 'XNU kernel' || 'Userland and graphics' }}
     if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
@@ -380,7 +383,7 @@ jobs:
                 "HOST_GM4=$(brew --prefix m4)/bin/m4"
                 "UNIFDEF=$(command -v unifdef)")
           {
-            python3 "$GITHUB_WORKSPACE/repo/tools/apply_kernel_dodge.py" "$PWD"
+            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_kernel.py" "$PWD"
             bash xnu26/apply.sh
             git -C xnu-src/xnu-12377.121.6 diff --check -- osfmk/kern/zalloc.c bsd/kern/ubc_subr.c
             bash xnu26/deps-macos.sh --stage1
@@ -427,7 +430,7 @@ jobs:
             grep -aq "dodge: presentation gaps" "$kernel"
             grep -aq "dodge: GPU leaf" "$kernel"
             grep -aq "dodge: GPU recovery failed" "$kernel"
-            cp "$kernel" "$dist/xnu12377-dodge.bin"
+            cp "$kernel" "$dist/dodge-xnu-12377.bin"
             {
               echo "ath12k=$WITH_WIFI"
               git -C "$src" rev-parse HEAD
@@ -568,7 +571,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: ios26-${{ matrix.part }}-${{ inputs.image }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -578,7 +581,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: ios26-logs-${{ matrix.part }}-${{ inputs.image }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

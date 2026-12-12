@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Windows-native Phase 1 RAM-boot orchestrator for OnePlus 13 (dodge / SM8750).
+"""Build or upload an iOS RAM-boot payload for OnePlus 13 (dodge / SM8750).
 
-Implements the exact xnuloader RAM-upload protocol 1 (`oem ramdisk begin TOTAL WINDOW`,
-chunked `fastboot stage` blocks, `getvar ramdisk-state` verification), builds the XNUP
-payload (`kernel` + `ramdisk=root26.apfs` + `--identity v57` + `--memsize` + `--cmdline`),
-stages it, and runs `oem run`.
-
-Safety:
-  - By default `--dry-run` is NOT required for payload building, and `--boot-uefi` is NEVER
-    executed unless explicitly passed.
-  - Only communicates with `xnuloader` (checks `getvar product == xnuloader` and refuses
-    held/faulted states before uploading).
-  - Never flashes any partition; works with the zero-write `boot-dodge-zero-write.img`.
+build-payload is offline. run requires the USB loader from boot-dodge-ramboot.img.
+The system image is uploaded separately; the payload contains XNU and the helper disk.
 
 Usage:
   1. Check loader status and EFI memmap log:
@@ -19,17 +10,17 @@ Usage:
 
   2. Build XNUP payload only (no USB touch):
        python tools/ramboot.py build-payload \\
-           --kernel local/artifacts/kernel/xnu12377-dodge.bin \\
-           --root-apfs local/images/root26.apfs \\
-           --profile desktop --window 380000000 \\
+           --kernel local/artifacts/kernel/dodge-xnu-12377.bin \\
+           --helper-apfs local/images/root26.apfs \\
+           --profile adaptive-display --ram-gib 14 --display-buffering double \\
            --out local/images/payload-dodge.bin
 
   3. Full RAM-boot once phone is already in xnuloader:
        python tools/ramboot.py run \\
            --system-apfs local/images/system26.apfs \\
-           --root-apfs local/images/root26.apfs \\
-           --kernel local/artifacts/kernel/xnu12377-dodge.bin \\
-           --profile desktop --window 380000000
+           --helper-apfs local/images/root26.apfs \\
+           --kernel local/artifacts/kernel/dodge-xnu-12377.bin \\
+           --profile adaptive-display --ram-gib 14 --display-buffering double
 """
 from __future__ import annotations
 
@@ -44,6 +35,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+if __package__:
+    from .cli_compat import renamed_option
+else:
+    from cli_compat import renamed_option
 
 
 DEFAULT_FASTBOOT_CANDIDATES = [
@@ -62,15 +58,16 @@ KERNEL_RESERVE = 768 << 20
 ADAPTIVE_MARKER = b"cpufreq: dodge idle tick ready"
 KMEM_MARKER = b"dodge: zone VA 12 GiB for resident md0"
 EXTENDED_MARKER = b"dodge: resident 16 GiB, zone VA 10 GiB"
-SURFACE_MARKER = b"dodge: display source held through copy"
+FRAME_SOURCE_MARKER = b"dodge: display source held through copy"
 # Native modes never request a smaller framebuffer. Only the two explicit
 # comparison modes below use the panel scaler.
 SCALED_SIZES = {"large": (1200, 2640), "larger": (1080, 2376)}
 DEFAULT_DISPLAY = "native-4x"
 DISPLAY_MODES = (DEFAULT_DISPLAY, "native", *SCALED_SIZES)
 NATIVE_UI_ARG = "dodge_ui_scale=4"
-SCANOUT_MODES = {"single": 0, "probe": 1, "double": 2}
-SCANOUT_MARKER = b"dodge: native double buffer active"
+# The loader and shipped kernels consume the original numeric fb_flip values.
+DISPLAY_BUFFERING = {"single": 0, "probe": 1, "double": 2}
+DOUBLE_BUFFER_MARKER = b"dodge: native double buffer active"
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
 BASE_CMDLINE = (
@@ -84,7 +81,7 @@ DEFAULT_CMDLINE = BASE_CMDLINE.format(speed=1) + " vm_compression_limit=131072 "
 XNUP_MAGIC = 0x50554E58
 PAYLOAD_CONTAINER_MAX = 0x03700000  # 57,671,680 bytes
 MAX_DOWNLOAD = 0xFFFFFFFF
-DEFAULT_BLOCK_MB = 256
+DEFAULT_BLOCK_MIB = 256
 
 
 def window_bytes(value: str, system_bytes: int = 0) -> int:
@@ -104,22 +101,30 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
 
 
 def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
-                    recover: bool = False, display: str = DEFAULT_DISPLAY, scanout: str | None = None,
-                    gpu_mhz: int = 607, hold_surfaces: bool = False) -> str:
+                    recover: bool = False, display: str = DEFAULT_DISPLAY,
+                    display_buffering: str | None = None, gpu_mhz: int = 607,
+                    protect_frame_source: bool = False, scanout: str | None = None,
+                    hold_surfaces: bool = False) -> str:
+    # Saved R9/R10 host scripts call this function directly using the old keywords.
+    if scanout is not None:
+        if display_buffering is not None and display_buffering != scanout:
+            raise ValueError("conflicting display buffering modes")
+        display_buffering = scanout
+    protect_frame_source = protect_frame_source or hold_surfaces
     # No register tracing on submissions or 20-second observation loop at boot.
-    if gpu_mhz not in GPU_LEVELS or (scanout is None and (gpu_mhz != 607 or window == EXTENDED_WINDOW)):
+    if gpu_mhz not in GPU_LEVELS or (display_buffering is None and (gpu_mhz != 607 or window == EXTENDED_WINDOW)):
         raise ValueError("16 GiB or a higher GPU ceiling requires adaptive-display")
-    if hold_surfaces and scanout != "double":
-        raise ValueError("holding display surfaces requires double scanout")
+    if protect_frame_source and display_buffering != "double":
+        raise ValueError("--protect-frame-source requires --display-buffering double")
     cmdline = BASE_CMDLINE.format(speed=GPU_LEVELS[gpu_mhz] if adaptive else 1)
     cmdline += " adreno8_pause=0 adreno8_watch=0"
     # On dodge only the SMMU table walker advertises dma-coherent. Use the
     # driver's explicit synchronization path for the recovery experiment.
-    if scanout is not None:
+    if display_buffering is not None:
         if not (adaptive and rebalance and recover and window in DISPLAY_WINDOWS and display == "native-4x"):
             raise ValueError("adaptive-display requires native-4x and a 14 or 16 GiB window")
-        cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs=0 fb_flip={SCANOUT_MODES[scanout]}"
-        if hold_surfaces:
+        cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs=0 fb_flip={DISPLAY_BUFFERING[display_buffering]}"
+        if protect_frame_source:
             cmdline += " dodge_surface_hold=1"
     else:
         cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
@@ -273,18 +278,18 @@ def build_xnup_payload(
         raise ValueError("kernel lacks the Adreno recovery path")
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
     if "dodge_surface_hold=1" in args:
-        if flips != ["fb_flip=2"] or "fb_filter=2" in args or SURFACE_MARKER not in kernel:
-            raise ValueError("surface hold requires a supporting kernel and native double scanout without deferred filtering")
+        if flips != ["fb_flip=2"] or "fb_filter=2" in args or FRAME_SOURCE_MARKER not in kernel:
+            raise ValueError("--protect-frame-source needs a compatible kernel and native double buffering without deferred filtering")
     if flips:
-        if len(flips) != 1 or flips[0] not in {f"fb_flip={n}" for n in SCANOUT_MODES.values()}:
+        if len(flips) != 1 or flips[0] not in {f"fb_flip={n}" for n in DISPLAY_BUFFERING.values()}:
             raise ValueError("expected a single fb_flip=0, 1 or 2")
         if flips != ["fb_flip=0"]:
             if (scales != [NATIVE_UI_ARG] or [a for a in args if a.startswith("fb_dcs=")] != ["fb_dcs=0"]
                     or any(a.startswith(("fb_dim=", "fb_dpu_scale=", "fb_idle_probe="))
                            and not a.endswith("=0") for a in args)):
-                raise ValueError("guarded scanout needs native-4x, fb_dcs=0 and no other display overrides")
-            if SCANOUT_MARKER not in kernel:
-                raise ValueError("kernel lacks guarded dodge scanout")
+                raise ValueError("display buffering needs native-4x, fb_dcs=0 and no other display overrides")
+            if DOUBLE_BUFFER_MARKER not in kernel:
+                raise ValueError("kernel lacks OnePlus 13 display buffering support")
     add("kernel", kernel)
     add("ramdisk", root_apfs_path.read_bytes())
     if cmdline:
@@ -315,7 +320,7 @@ def upload_system_apfs(
     fastboot_exe: str,
     system_apfs: Path,
     window_hex: str,
-    block_mb: int = DEFAULT_BLOCK_MB,
+    block_mib: int = DEFAULT_BLOCK_MIB,
     serial: str = "xnuloader",
 ) -> None:
     if not system_apfs.is_file() or system_apfs.stat().st_size == 0:
@@ -335,7 +340,7 @@ def upload_system_apfs(
 
     print(
         f"[upload] protocol 1 chunked upload: {total / (1024*1024):.1f} MiB "
-        f"into window 0x{window:x} ({window / (1024**3):.1f} GiB), block={block_mb} MiB",
+        f"into window 0x{window:x} ({window / (1024**3):.1f} GiB), block={block_mib} MiB",
         flush=True,
     )
     run_fastboot(
@@ -346,7 +351,7 @@ def upload_system_apfs(
     )
     check_ramdisk_state(fastboot_exe, "receiving", 0, total, window, serial=serial)
 
-    block_bytes = block_mb * 1024 * 1024
+    block_bytes = block_mib * 1024 * 1024
     t0 = time.monotonic()
     with system_apfs.open("rb") as src, tempfile.TemporaryDirectory(prefix="dodge-ramdisk-") as td:
         before = os.fstat(src.fileno())
@@ -410,61 +415,67 @@ def main() -> int:
 
     p_pay = sub.add_parser("build-payload", help="Assemble XNUP payload locally without touching USB")
     p_pay.add_argument("--kernel", type=Path, required=True)
-    p_pay.add_argument("--root-apfs", type=Path, required=True)
     p_pay.add_argument("--out", type=Path, required=True)
     p_pay.add_argument("--identity", default="v57", choices=["v57", "d22"])
     p_pay.add_argument("--checkpoint", default="")
 
     p_run = sub.add_parser("run", help="Upload system26.apfs + XNUP payload to xnuloader and oem run")
     p_run.add_argument("--system-apfs", type=Path, required=True)
-    p_run.add_argument("--root-apfs", type=Path, required=True)
     p_run.add_argument("--kernel", type=Path, required=True)
     p_run.add_argument("--identity", default="v57", choices=["v57", "d22"])
-    p_run.add_argument("--block-mb", type=int, default=DEFAULT_BLOCK_MB)
+    renamed_option(p_run, "--block-mib", "--block-mb", type=int, default=DEFAULT_BLOCK_MIB,
+                   help="System upload block size in MiB (default: 256)")
     p_run.add_argument("--checkpoint", default="")
     p_run.add_argument("--skip-system-upload", action="store_true", help="Reuse system26.apfs already in RAM")
     p_run.add_argument("--no-run", action="store_true", help="Stage everything without sending oem run")
     p_run.add_argument("--payload-out", type=Path, default=None, help="Keep generated XNUP payload at this path")
 
     for parser in (p_pay, p_run):
-        parser.add_argument("--window", default=DEFAULT_WINDOW,
-                            help="Hex RAM window: 340000000 (13 GiB), 380000000 (14 GiB) or 400000000 (16 GiB trial)")
+        renamed_option(parser, "--helper-apfs", "--root-apfs", type=Path, required=True,
+                       help="Helper image (root26.apfs) packaged with XNU")
+        memory = parser.add_mutually_exclusive_group()
+        memory.add_argument("--ram-gib", type=int, choices=(13, 14, 16),
+                            help="RAM in GiB (default: 13; adaptive-display: 14 or 16)")
+        memory.add_argument("--window", default=DEFAULT_WINDOW, help=argparse.SUPPRESS)
         opts = parser.add_mutually_exclusive_group()
         opts.add_argument("--cmdline", default=DEFAULT_CMDLINE, help="Complete custom XNU boot arguments")
         opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem", "adaptive-recover", "adaptive-display"),
-                          help="adaptive-display uses native 4x, direct GPU imports, recovery and guarded scanout")
-        parser.add_argument("--scanout", choices=SCANOUT_MODES,
-                            help="adaptive-display only: single, probe (inspect DPU), or double (default)")
-        parser.add_argument("--gpu-mhz", type=int, choices=GPU_LEVELS,
-                            help="adaptive-display GPU ceiling; default 607, optional 832 for comparison")
-        parser.add_argument("--hold-surfaces", action="store_true",
-                            help="Mark each source in use until its pixels have been copied (double only)")
+                          help="adaptive-display uses native 4x, direct GPU imports, recovery and double buffering")
+        renamed_option(parser, "--display-buffering", "--scanout", choices=DISPLAY_BUFFERING,
+                       help="adaptive-display: single, probe (inspect only), or double (default)")
+        renamed_option(parser, "--gpu-max-mhz", "--gpu-mhz", type=int, choices=GPU_LEVELS,
+                       help="Maximum GPU clock for adaptive-display (default: 607 MHz)")
+        renamed_option(parser, "--protect-frame-source", "--hold-surfaces", action="store_true",
+                       help="Prevent reuse of a frame while it is being copied (double buffering only)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
     args = ap.parse_args()
     if args.cmd in ("build-payload", "run"):
+        if args.ram_gib is not None:
+            args.window = f"{args.ram_gib << 30:x}"
         window = window_bytes(args.window)
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
-        if ((args.scanout or args.gpu_mhz or args.hold_surfaces or window == EXTENDED_WINDOW)
+        if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
-            ap.error("scanout, GPU ceiling, surface hold and 16 GiB require --profile adaptive-display")
-        if args.hold_surfaces and args.scanout not in (None, "double"):
-            ap.error("--hold-surfaces requires --scanout double")
+            ap.error("--display-buffering, --gpu-max-mhz, --protect-frame-source and 16 GiB require --profile adaptive-display")
+        if args.protect_frame_source and args.display_buffering not in (None, "double"):
+            ap.error("--protect-frame-source requires --display-buffering double")
         if args.profile:
             native = args.profile == "adaptive-display"
             recover = native or args.profile == "adaptive-recover"
-            args.cmdline = desktop_cmdline(window, args.profile != "desktop",
-                                           rebalance=recover or args.profile == "adaptive-kmem",
-                                           recover=recover, display=args.display or DEFAULT_DISPLAY,
-                                            scanout=(args.scanout or "double") if native else None,
-                                            gpu_mhz=args.gpu_mhz or 607, hold_surfaces=args.hold_surfaces)
+            args.cmdline = desktop_cmdline(
+                window, args.profile != "desktop", rebalance=recover or args.profile == "adaptive-kmem",
+                recover=recover, display=args.display or DEFAULT_DISPLAY,
+                display_buffering=(args.display_buffering or "double") if native else None,
+                gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
+            )
 
     if args.cmd == "build-payload":
         build_xnup_payload(
             kernel_path=args.kernel,
-            root_apfs_path=args.root_apfs,
+            root_apfs_path=args.helper_apfs,
             out_path=args.out,
             cmdline=args.cmdline,
             identity=args.identity,
@@ -491,17 +502,17 @@ def main() -> int:
     if args.cmd == "run":
         total = args.system_apfs.stat().st_size
         window_bytes(args.window, total)
-        if not total or not 0 < args.block_mb <= MAX_DOWNLOAD // (1 << 20):
+        if not total or not 0 < args.block_mib <= MAX_DOWNLOAD // (1 << 20):
             ap.error("empty system disk or invalid transfer block size")
         if args.payload_out and any(args.payload_out.resolve() == p.resolve()
-                                    for p in (args.kernel, args.root_apfs, args.system_apfs)):
+                                    for p in (args.kernel, args.helper_apfs, args.system_apfs)):
             ap.error("--payload-out must not overwrite an input file")
         # Reject incompatible kernels and malformed payloads before uploading the disk.
         with tempfile.TemporaryDirectory(prefix="dodge-payload-") as td:
             pay_path = args.payload_out or (Path(td) / "payload-dodge.bin")
             build_xnup_payload(
                 kernel_path=args.kernel,
-                root_apfs_path=args.root_apfs,
+                root_apfs_path=args.helper_apfs,
                 out_path=pay_path,
                 cmdline=args.cmdline,
                 identity=args.identity,
@@ -515,7 +526,7 @@ def main() -> int:
             if window == EXTENDED_WINDOW and getvar(fb, "dodge-ram16", args.serial) != "1":
                 raise RuntimeError("loader does not support the 16 GiB resident layout")
             if not args.skip_system_upload:
-                upload_system_apfs(fb, args.system_apfs, args.window, args.block_mb, args.serial)
+                upload_system_apfs(fb, args.system_apfs, args.window, args.block_mib, args.serial)
             elif total > MAX_DOWNLOAD:
                 check_ramdisk_state(fb, "ready", total, total, window, args.serial)
             else:

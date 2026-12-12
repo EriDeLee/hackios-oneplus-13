@@ -1,14 +1,50 @@
-# hackios-oneplus-13
+# iOS 26.6.2 on OnePlus 13
 
-OnePlus 13 (`PJZ110` / `dodge`, Qualcomm SM8750) iOS 26.6.2 (`23G90`) bring-up workspace.
+`dodge` is the OnePlus 13 (`PJZ110`, Qualcomm SM8750). This port runs
+iOS 26.6.2 (`23G90`) from RAM at 1440×3168 with a 4× interface.
 
-## Scope
+The board code covers the display, Adreno 830, Synaptics S3910 touch and
+buttons. Camera bring-up uses stock OxygenOS `.402` data. Bluetooth audio,
+Wi-Fi, haptics and charging still need device verification.
 
-This public repository focuses on **reproducible OnePlus 13 hardware adaptation** and non-destructive RAM-boot bring-up so other OnePlus 13 owners can build and reuse the device port safely:
+## Build names and outputs
 
-- **OS baseline**: REDMI K90 (`annibale`, SM8750) `v0.2.8` XNU `12377.121.6` kernel and `arm64e` userland/Metal stack.
-- **Board adaptation**: OnePlus 13 (`dodge`) panel, Synaptics S3910 touch, WCN7850 (`peach_v2`), AudioReach, haptics, alert slider, Bluetooth audio, and camera drivers.
-- **Cloud build**: [`.github/workflows/build.yml`](.github/workflows/build.yml) builds the XNU kernel, `arm64e` userland libraries, Metal plugin, AIR compiler (`libannibaleair.dylib`), and OSMesa on GitHub Actions macOS runners.
+In [Actions](.github/workflows/build.yml), choose `native-ramboot` to build
+the USB RAM loader, XNU and graphics for use with verified screen firmware.
+`build-dodge-ramboot` runs on Ubuntu. `build-dodge-ios` runs the kernel and
+graphics jobs on macOS. Download names include the run number and attempt,
+for example `dodge-ram-loader-run24-1`.
+
+| Target | Download prefix | Contents |
+| --- | --- | --- |
+| `loader-only` | `dodge-ram-loader-` | USB loader (`loader.efi`, `usb-payload.bin`) and hashes |
+| `kernel-only` | `dodge-kernel-` | XNU `dodge-xnu-12377.bin` and build records |
+| `macos-only` | `dodge-kernel-`, `dodge-userland-graphics-` | XNU, arm64e userland, Metal and AIR |
+| `kernel-loader` | `dodge-kernel-`, `dodge-ram-loader-` | XNU and the USB loader |
+| `native-ramboot` | All three component prefixes above | Loader, XNU and graphics |
+| `boot-only` | `dodge-ramboot-` | Standalone firmware and loader image (`boot-dodge-ramboot.img`) |
+| `all` | `dodge-ramboot-`, `dodge-kernel-`, `dodge-userland-graphics-` | Standalone image, XNU and graphics |
+| `memprobe-only` | `dodge-memory-probe-template-` | Diagnostic template for `tools/memprobe.py` |
+| `screen-firmware-only` | `dodge-screen-firmware-` | Screen firmware for the diagnostic template |
+
+The patchers are `tools/patch_dodge_ram_loader.py` and `tools/patch_dodge_kernel.py`.
+The assembler accepts both `dodge-ram-N` and the earlier `dodge-zw-N` loader
+versions. For example, the verified #23 loader still reports `dodge-zw-23`.
+Use the original build ID and hashes for that archive.
+
+### Upstream compatibility
+
+The XNU `12377.121.6` and userland baseline comes from the Redmi K90
+(`annibale`, SM8750) port `v0.2.8`. Board detection distinguishes `dodge`
+from `annibale`. The OnePlus touch driver lives in
+[`bsd/dev/dodge/dodge_synaptics.c`](kernel/files/bsd/dev/dodge/dodge_synaptics.c).
+
+Some upstream names are runtime interfaces. The first boot program mounts
+the helper at `/annibale`; the Metal plugin loads `/annibale/lib/libannibaleair.dylib`.
+The matching libraries, service names, `/dev/annibale-*` devices, `kern.annibale.*`
+controls and upstream patch anchors retain those exact spellings.
+`DODGE_ZERO_WRITE` and `ZERO_WRITE` control the loader and firmware storage
+protections.
 
 ## Repository boundary
 
@@ -17,7 +53,7 @@ This public repository focuses on **reproducible OnePlus 13 hardware adaptation*
 
 ## EFI memory probe (PJZ110, 24 GiB)
 
-Select `memprobe-only` in Actions. Extract its `dodge-memprobe-template` artifact and run
+Select `memprobe-only` in Actions. Extract its `dodge-memory-probe-template-*` artifact and run
 `python tools/memprobe.py prepare BUNDLE local/trial.img` on the host. This verifies the
 manifest, embedded loader and firmware, then issues a fresh trial ID and prints the final
 boot image SHA-256. The CI template itself has no active trial ID.
@@ -51,8 +87,8 @@ driver list. It queries the UFS boot slot even when the diskless build has
 no UFS driver. Use USB for this comparison: firmware key input and charging
 information may be unavailable without the OnePlus project protocol.
 
-Extract `dodge-screen-firmware` separately. Use the **FD** SHA-256 printed by
-the CI verification step and the existing `dodge-memprobe-template` directory:
+Extract `dodge-screen-firmware-*` separately. Use the **FD** SHA-256 printed by
+the CI verification step and the extracted memory probe template directory:
 
 ```text
 python tools/memprobe.py prepare BUNDLE local/screen-trial.img --screen-firmware SCREEN/SILICIUM_UEFI.fd --screen-sha256 FD_SHA256
@@ -66,11 +102,14 @@ post-USB map.
 
 ## iOS 26 desktop experiments (PJZ110, 24 GiB)
 
-Build a payload offline using the helper APFS volume and XNU kernel. The
-resident system APFS volume is a separate input at transfer time.
+Build the helper disk from the extracted graphics package and the pinned
+`hackios-xnu-userland` checkout. `root26.apfs` is the small helper disk;
+`system26.apfs` is the iOS system disk uploaded separately. Use `--target both`
+for the first image build. To update only the helper and build a payload offline:
 
 ```text
-python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile desktop --window 380000000 --out local/desktop.bin
+python tools/build_images.py --target helper --ipsw-dir IPSW_DIR --userland-dist GRAPHICS_DIR --xnu-userland SOURCE_DIR --gpu-firmware GPU_DIR --out-dir local/images
+python tools/ramboot.py build-payload --kernel KERNEL --helper-apfs local/images/root26.apfs --profile desktop --ram-gib 14 --out local/desktop.bin
 ```
 
 | Profile | What it tests |
@@ -80,10 +119,10 @@ python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profi
 | `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
 | `adaptive-kmem` | Adds `dodge_kmem=1` to `adaptive`. Requires a kernel with the resident memory patch. |
 | `adaptive-recover` | Starts from `adaptive-kmem`, uses explicit GPU cache synchronization and enables Adreno recovery. |
-| `adaptive-display` | Direct GPU imports and recovery, with guarded native scanout. Requires 14 GiB (R9) or the optional 16 GiB layout (R10), V57 and native 4×. |
+| `adaptive-display` | Direct GPU imports and recovery with native double buffering. Requires 14 GiB (R9) or the optional 16 GiB layout (R10), V57 and native 4×. |
 
-For the experimental profiles, `340000000` selects the original 13 GiB
-window. `380000000` requests 14 GiB and halves the compressor backing pool
+`--ram-gib 13` selects the original RAM window. `--ram-gib 14` and
+`--ram-gib 16` halve the compressor backing pool
 to 1 GiB to leave room for kernel mappings. The input-page multiplier doubles
 to keep roughly the same page limit. Use the same window for the RAM upload
 and payload. A 14 GiB `adaptive` run reached the desktop and 607 MHz on
@@ -118,7 +157,7 @@ even if the kernel keeps running.
 ### Display size and GPU recovery
 
 ```text
-python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile adaptive-display --window 380000000 --out local/native-4x.bin
+python tools/ramboot.py build-payload --kernel KERNEL --helper-apfs HELPER --profile adaptive-display --ram-gib 14 --display-buffering double --out local/native-4x.bin
 ```
 
 `build-payload` and `run` default to **1440×3168 at 4×** (360×792 points).
@@ -143,7 +182,7 @@ status bar, calendar and clock artwork; the second-stage logo also appeared.
 
 Use `native-ramboot` in Actions to build the USB loader, kernel and graphics
 components without rebuilding the firmware. Rebuild `root26.apfs` with
-`tools/build_images.py --target root` and the new userland artifact. The updated
+`tools/build_images.py --target helper` and the new userland artifact. The updated
 helper also enables linear surfaces in the widget renderer and restores the
 widget service's registration notifications and 120-second fallback wake.
 The Metal plugin and dylib allow up to 20 MiB on the caller-memory path:
@@ -164,7 +203,7 @@ nearby buffer owners, outstanding submissions and recovery outcome under
 `dodge GPU and display records`. Collect the returned log before requesting a live
 log, which replaces the staged result.
 
-### Native scanout and desktop restarts
+### Display buffering and desktop restarts
 
 R8 used `gpu_coherent=1 gpu_recover=1` on the #21 kernel. Direct imports
 eliminated the repeated buffer copies, but the desktop still stalled, tore
@@ -173,7 +212,7 @@ for a private diagnostic counter, once per 256 draws. The new AIR patch
 removes the lookups. The frame log now includes the total and longest
 gaps of at least 90 ms, including idle time.
 
-With `--profile adaptive-display` select `--scanout` to compare:
+With `--profile adaptive-display` select `--display-buffering` to compare:
 
 | Mode | Behavior |
 | --- | --- |
@@ -212,22 +251,26 @@ disk and the new kernel. XNU reserves additional bootstrap page tables
 and reduces zone VA from 12 to 10 GiB to accommodate the physical mapping.
 
 ```text
-python tools/ramboot.py build-payload --profile adaptive-display --window 400000000 --kernel KERNEL --root-apfs HELPER --out local/native-16g.bin
+python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --kernel KERNEL --helper-apfs HELPER --out local/native-16g.bin
 ```
 
 Check `dodge-ram16=1` on the loader and `dodge: resident 16 GiB, zone VA 10 GiB`
-in the kernel log. Keep the same kernel and helper for the `380000000`
+in the kernel log. Keep the same kernel and helper for the `--ram-gib 14`
 control. Test the following options separately:
 
-* `--hold-surfaces`: keep the source IOSurfaces marked in use until the
-  display thread finishes reading them. Requires `--scanout double`.
-* `--gpu-mhz 832`: separate GPU comparison for the Sun v2 power table.
+* `--protect-frame-source`: prevent reuse of the source frame until the
+  display thread finishes copying it. Requires `--display-buffering double`.
+* `--gpu-max-mhz 832`: separate GPU comparison for the Sun v2 power table.
   Stock .402 uses a different 832 MHz power level on v1. Keep the 607 MHz
   default when the revision is unknown. Thermal limits still apply.
 
 `dodge: GPU peak` records per-client mapping totals by type at new 256 MiB
 bands starting at 512 MiB. Imported surfaces and caller memory can share
 pages. Do not add them to the process footprint.
+
+Older scripts can still pass the previous option names. `--help` shows the
+current names. The USB protocol and kernel arguments (`memsize`, `fb_flip`,
+`dodge_surface_hold`) use the same encoding as #23.
 
 ### Camera bring-up
 
@@ -246,7 +289,7 @@ together under `local/camera/oxygenos-16.0.2.402/`:
   `etc/camera/camera_engmode.xml` from the same stock `odm` image.
 
 ```text
-python tools/camera_dodge.py --stock local/camera/oxygenos-16.0.2.402 --out local/camera/board.json
+python tools/inspect_dodge_camera.py --stock local/camera/oxygenos-16.0.2.402 --out local/camera/board.json
 ```
 
 The tool verifies stock input hashes before using the V5.6.1 sensor tables.
@@ -261,7 +304,7 @@ The .402 driver skips the missing regulator and retains the delay, consistent
 with [OnePlus's camera driver](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/d50b305f7da9e14715a25120a4ac7b1a4b8b97c3/vendor/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor_utils/cam_sensor_util.c#L2276-L2293).
 Other unresolved supplies block preview export.
 
-For a separate service test, `tools/build_images.py --target root` accepts
+For a separate service test, `tools/build_images.py --target helper` accepts
 `--camera-bridge` to load the existing 23G90 media library in the capture
 services. The kernel saves the first four `dodge: camera exit` records
 independently of the display records. The bridge alone cannot enable preview.
@@ -270,7 +313,7 @@ independently of the display records. The bridge alone cannot enable preview.
 
 The progress-screen logo is rendered by the USB loader before iOS takes
 over. Use `kernel-loader` in Actions to build the kernel and the standalone
-loader together, or `loader-only` for just the loader. Extract `dodge-loader-*`
+loader together, or `loader-only` for just the loader. Extract `dodge-ram-loader-*`
 and combine it with a previously verified diskless **screen probe image**:
 
 ```text

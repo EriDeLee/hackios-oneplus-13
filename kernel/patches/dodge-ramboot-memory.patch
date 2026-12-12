@@ -16,10 +16,10 @@ diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
 +	 * consumes a GiB of VA in the physical aperture. Trade zone VA
 +	 * for that space before sizing metadata, restrictions and submaps.
 +	 */
-+	extern bool annibale_platform_is_dodge(void);
++	extern bool platform_is_dodge(void);
 +	uint32_t dodge_kmem = 0;
 +	if (PE_parse_boot_argn("dodge_kmem", &dodge_kmem, sizeof(dodge_kmem)) &&
-+	    dodge_kmem == 1 && annibale_platform_is_dodge()) {
++	    dodge_kmem == 1 && platform_is_dodge()) {
 +		if (max_mem == (16ULL << 30) && sane_size > (4ULL << 30) && sane_size <= (6ULL << 30)) {
 +			zone_va_size = 10ULL << 30;
 +			printf("dodge: resident 16 GiB, zone VA 10 GiB, VM %llu MiB\n",
@@ -88,8 +88,8 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
  			VM_KERN_MEMORY_SECURITY);
  
 +		/* Like the page-wise path, fail the load if allocation failed. */
-+		extern bool annibale_platform_is_dodge(void);
-+		if (*blob_addr_p == 0 && annibale_platform_is_dodge()) {
++		extern bool platform_is_dodge(void);
++		if (*blob_addr_p == 0 && platform_is_dodge()) {
 +			static bool reported;
 +			if (!__atomic_exchange_n(&reported, true, __ATOMIC_RELAXED)) {
 +				printf("dodge: no memory for signature blob (%llu bytes)\n", (uint64_t)allocation_size);
