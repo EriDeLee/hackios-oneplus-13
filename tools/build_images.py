@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import plistlib
 import stat
@@ -1566,6 +1567,61 @@ def _stage_display_audio(root: VNode, directory: Path) -> None:
         v_put_host_file(root, f"lib/{AUDIO_DRIVER}/{name}", bundle / name, mode=0o644)
 
 
+RADIO_JOBS = {
+    "com.apple.wifid": "/usr/sbin/wifid",
+    "com.apple.bluetoothd": "/usr/sbin/bluetoothd",
+    "com.apple.bluetoothaudiod": "/usr/sbin/bluetoothaudiod",
+    "com.apple.bluetoothuserd": "/usr/libexec/bluetoothuserd",
+    "com.apple.bluetoothuiservice": "/System/Library/CoreServices/BluetoothUIService.app/BluetoothUIService",
+    "com.apple.BlueTool": "/usr/sbin/BlueTool",
+}
+
+
+def stage_radio(root: VNode, directory: Path, userland: Path) -> None:
+    """Only the GLO .402 Peach v2 + Ganges set. Board and regulatory data come from ODM."""
+    wanted = {"amss20.bin", "tmel_peach_20.elf", "bdwlan.elf", "regdb.bin", "phy_ucode20.elf",
+              "aux_ucode20.elf", "gngbtfw20.mbn", "gngbtfw20.ver", "gngbtnv20.bin"}
+    wanted.update(f"gngbtnv20.b{n:02x}" for n in (0x11, *range(0x24, 0x28), *range(0x29, 0x34),
+                                                 *range(0x3a, 0x41), 0x42, 0x43))
+    check = hashlib.sha256()
+    for name in sorted(wanted):
+        data = (directory / name).read_bytes()
+        check.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+        v_put_bytes(root, f"fw/{name}", data, mode=0o600)
+    if check.hexdigest() != "5b15bd95c656c27a69a5b13f18b6f428f35be738c18252bdb2c57b38427b1641":
+        raise ValueError("wrong Peach/Ganges firmware or board data for OxygenOS .402")
+    blue = (userland / "dodge-blue").read_bytes()
+    if b"OnePlus 13 Ganges 2.0" not in blue or b"kern.annibale.bt_ready" not in blue:
+        raise ValueError("the radio needs the OnePlus 13 BlueTool adapter")
+    v_put_bytes(root, "bin/dodge-blue", blue, mode=0o755)
+    print(f"[helper] verified {len(wanted)} private Peach v2/Ganges files", flush=True)
+
+
+def pipeline_count(data: bytes) -> int:
+    """Validate native ANNHARV1 record boundaries and checksums before seeding a RAM boot."""
+    if not 80 <= len(data) <= 16 << 20 or not data.startswith(b"ANNHARV1"):
+        raise ValueError("invalid Metal pipeline cache")
+    shape, reserved = struct.unpack_from("<II", data, 8)
+    if not 0 < shape <= 65536 or reserved:
+        raise ValueError("invalid Metal pipeline shape")
+    pos, count = 16, 0
+    while pos < len(data):
+        if len(data) - pos < 64 or count >= 512:
+            raise ValueError("truncated or oversized Metal pipeline list")
+        magic, n = struct.unpack_from("<II", data, pos)
+        lengths = struct.unpack_from("<4I", data, pos + 40)
+        if magic != 0x48455243 or not shape + 64 + sum(lengths) <= n <= len(data) - pos:
+            raise ValueError("bad Metal pipeline record")
+        h = 2166136261
+        for byte in memoryview(data)[pos:pos + n - 4]:
+            h = ((h ^ byte) * 16777619) & 0xffffffff
+        if h != struct.unpack_from("<I", data, pos + n - 4)[0]:
+            raise ValueError("Metal pipeline checksum mismatch")
+        pos += n
+        count += 1
+    return count
+
+
 def build_helper_vtree(
     volumes: dict[str, object],
     userland_dist: Path,
@@ -1574,6 +1630,8 @@ def build_helper_vtree(
     include_on_demand_jobs: bool = True,
     camera_bridge: bool = False,
     display_audio_dir: Path | None = None,
+    radio_firmware: Path | None = None,
+    pipeline_cache: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1604,6 +1662,10 @@ def build_helper_vtree(
     with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
     if with_audio:
         _stage_display_audio(root, audio)
+    if radio_firmware:
+        if not with_audio:
+            raise ValueError("Bluetooth audio requires the on-demand audio service and HAL")
+        stage_radio(root, radio_firmware, userland_dist)
 
     metal_bundle = userland_dist / METAL_BUNDLE
     if not (metal_bundle / METAL_PLUGIN).is_file():
@@ -1641,7 +1703,19 @@ def build_helper_vtree(
     if rc_jobs.is_file():
         v_put_bytes(root, "etc/rc.jobs", rc_jobs.read_bytes().replace(b"\r\n", b"\n"), mode=0o644)
     v_put_bytes(root, "etc/motd", b"Darwin on OnePlus 13 (dodge) Phase 1 RAM-boot\n", mode=0o644)
-    v_put_bytes(root, "etc/var.skel", _generate_var_skel(os_vol, userland_dir), mode=0o644)
+    skeleton = _generate_var_skel(os_vol, userland_dir)
+    if pipeline_cache:
+        data = pipeline_cache.read_bytes()
+        count = pipeline_count(data)
+        name = "db/annibale-pipeharvest/backboardd.harvest"
+        if b"\t/private/var/db/annibale-pipeharvest\n" not in skeleton:
+            raise ValueError("missing prewarm directory in var.skel")
+        skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
+        if len(skeleton) > 16383:
+            raise ValueError("var.skel cannot hold a Metal pipeline seed")
+        v_put_bytes(root, f"var/{name}", data, mode=0o600)
+        print(f"[helper] seed {count} compositor pipelines", flush=True)
+    v_put_bytes(root, "etc/var.skel", skeleton, mode=0o644)
 
     sysver = plistlib.loads(os_vol.get("/System/Library/CoreServices/SystemVersion.plist").open().read())
     build_ver = sysver["ProductBuildVersion"]
@@ -1762,6 +1836,7 @@ def build_helper_vtree(
         job.pop("_LimitLoadToDeviceTree", None)
         if label == "com.apple.backboardd":
             job.setdefault("EnvironmentVariables", {})["OS_ACTIVITY_DT_MODE"] = "YES"
+            job["EnvironmentVariables"]["DODGE_PRESENT_SYNC"] = "deferred"
         if label == "com.apple.timed":
             job["RunAtLoad"] = True
             job["KeepAlive"] = {"SuccessfulExit": False}
@@ -1777,12 +1852,22 @@ def build_helper_vtree(
             # Only the stock service which owns the volume-controller endpoint.
             # Keep Bluetooth, USB audio and analytics out of this exception.
             audio_job = with_audio and label == AUDIO_JOB
-            if label in explicit_set or (not audio_job and any(w in label for w in MKJOBS_DENY)):
+            radio_job = radio_firmware is not None and label in RADIO_JOBS
+            if label in explicit_set or (not (audio_job or radio_job) and any(w in label for w in MKJOBS_DENY)):
                 continue
             job = _normalize_job(plistlib.loads(ino.open().read()), flags)
             prog = job.get("Program") or (job.get("ProgramArguments") or [""])[0]
             if job.get("Disabled") is True or not job.get("MachServices") or not program_present(prog):
                 continue
+            if radio_job:
+                if prog != RADIO_JOBS[label]:
+                    raise ValueError(f"unexpected radio executable: {label}")
+                job.pop("_LimitLoadToDeviceTree", None)
+                if label == "com.apple.BlueTool":
+                    if "com.apple.BlueTool" not in job["MachServices"]:
+                        raise ValueError("missing BlueTool endpoint")
+                    job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-blue"],
+                           "UserName": "mobile", "MachServices": {"com.apple.BlueTool": True}}
             if audio_job and (job.get("Label") != AUDIO_JOB or prog != "/usr/libexec/audiomxd" or
                               not all(job["MachServices"].get(k) for k in AUDIO_SERVICES)):
                 raise ValueError("unexpected 23G90 audio service configuration")
@@ -1811,6 +1896,8 @@ def build_helper_vtree(
             if label == "com.apple.timed":
                 job["RunAtLoad"] = True
                 job["KeepAlive"] = {"SuccessfulExit": False}
+            if radio_job and label == "com.apple.wifid":
+                job["RunAtLoad"] = True
             job["StandardErrorPath"] = "/dev/console"
             job["StandardOutPath"] = "/dev/console"
             job.setdefault("EnvironmentVariables", {})["RWA_PACKED16"] = "1"
@@ -1826,6 +1913,19 @@ def build_helper_vtree(
             job_dicts[fname] = job
             on_demand_count += 1
 
+    if radio_firmware:
+        needed = set(RADIO_JOBS) | {"com.apple.configd", "com.apple.mDNSResponder"}
+        missing = sorted(label for label in needed if label + ".plist" not in job_dicts)
+        if missing:
+            raise ValueError(f"missing radio jobs: {missing}")
+    cache_tool = userland_dist / "dodge-cache"
+    if cache_tool.is_file():
+        v_put_host_file(root, "bin/dodge-cache", cache_tool, mode=0o755)
+        label = "org.hakios.dodge.pipeline-cache"
+        job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-cache"], "StartInterval": 60,
+               "ProcessType": "Background", "StandardErrorPath": "/dev/console"}
+        job_dicts[label + ".plist"] = job
+        v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if camera_bridge and "com.apple.cameracaptured.plist" not in job_dicts:
         raise ValueError("camera bridge requires the on-demand camera capture service")
     if with_audio and f"{AUDIO_JOB}.plist" not in job_dicts:
@@ -1866,12 +1966,16 @@ def main() -> int:
     renamed_option(ap, "--core-jobs-only", "--no-rest-jobs", action="store_true",
                    help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
+    ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
+    ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest from a preceding RAM boot")
     ap.add_argument("--display-audio-dir", type=Path,
                     help="Use a display-audio-only artifact with an existing userland-graphics directory")
     renamed_option(ap, "--keep-update-firmware", "--keep-update-fw", action="store_true",
                    help="Keep unused Apple /usr/standalone/update blobs")
     ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
+    if (args.radio_firmware or args.pipeline_cache) and (args.core_jobs_only or args.target == "system"):
+        ap.error("radio and pipeline options require a helper build with on-demand jobs")
     if args.camera_bridge and (args.core_jobs_only or args.target == "system"):
         ap.error("--camera-bridge requires a helper build with on-demand jobs")
     if args.display_audio_dir is not None and (args.core_jobs_only or args.target == "system"):
@@ -1902,6 +2006,7 @@ def main() -> int:
                 include_on_demand_jobs=not args.core_jobs_only,
                 camera_bridge=args.camera_bridge,
                 display_audio_dir=args.display_audio_dir,
+                radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
             )
             write_apfs_from_vtree(
                 mkapfs,

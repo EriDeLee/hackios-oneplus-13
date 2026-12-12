@@ -12,7 +12,7 @@ the added board checks and the OnePlus touch driver have their own names.
    - Allow `platform_is_sm8750()` for all Adreno 830 dispatch/IOKit paths.
    - Replace unaligned `memcpy`/`memset` in `adreno8_zap.c` with natural-aligned `zap_write()`/`zap_zero()`.
 3. Board-isolated init order (`annibale_input.c`, `annibale_audio.c`, `annibale_battery.c`, `annibale_goodix.c`, `annibale_ufs.c`):
-   - On `dodge`: share opt-in SM8750 clock/thermal control, skip K90-only Goodix, UFS mailbox, haptic, battery/IPA/modem, torch, ADSP, AudioReach, mic, camera, Iris, MHI.
+    - On `dodge`: share opt-in SM8750 clock/thermal control, use OnePlus-only camera identification and radio paths.
    - On `dodge`: run `adreno8_init()` synchronously first, then `annibale_buttons_init()`, then `dodge_synaptics_init()` (so GPU power bring-up precedes S3910 touch).
 4. Synaptics S3910 touch driver (`dodge_synaptics.c` + `04-bsd%conf%files.patch`):
    - Copy `kernel/files/bsd/dev/dodge/dodge_synaptics.c` and register in `bsd/conf/files`.
@@ -29,6 +29,7 @@ from __future__ import annotations
 import shutil
 import sys
 from pathlib import Path
+from patch_dodge_radio import patch_radio
 
 
 def replace_once(path: Path, old: str, new: str) -> None:
@@ -267,6 +268,10 @@ dodgeKeptBudget(bool displayClient)
 \t/* R10 frequently alternates 35.7 and 27.6 MiB render targets.
 \t * Allow a second pair only in backboardd while at least 1 GiB
 \t * is available. No pages are allocated just to fill the pool. */
+\t/* Leave the lower thresholds alone. R13: 153-159 MiB kept with
+\t * misses costing up to 67 ms. Two additional native blur targets
+\t * fit only while more than 1.5 GiB of actual VM remains available. */
+\tif (displayClient && available >= (1536ull << 20)) return 232ull << 20;
 \tif (displayClient && available >= (1024ull << 20)) return 160ull << 20;
 \tif (available < (384ull << 20)) return 0;
 \treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
@@ -280,7 +285,7 @@ static uint64_t
 dodgeTargetCapacity(uint64_t bytes, bool displayClient)
 {
 \tif (!displayClient || !gGPUKeep || bytes < DODGE_LARGE_TARGET ||
-\t    bytes > (36ull << 20) || dodgeKeptBudget(true) != (160ull << 20)) return bytes;
+\t    bytes > (36ull << 20) || dodgeKeptBudget(true) < (160ull << 20)) return bytes;
 \tuint64_t step = bytes < (16ull << 20) ? 512ull << 10 : 1ull << 20;
 \treturn (bytes + step - 1) & ~(step - 1);
 }
@@ -992,6 +997,148 @@ def patch_display_pipeline(iokit: Path, repo_root: Path) -> None:
 \tbool inline_draw = fThreads <= 1 || fDiff ||""")
 
 
+def patch_direct_display(iokit: Path, repo_root: Path) -> None:
+    for name in ("DodgeScanout.inc", "DodgeRetirement.inc"):
+        shutil.copy2(repo_root / "kernel/files/iokit/Kernel" / name, iokit / name)
+    cpp = iokit / "MiniIOMobileFramebuffer.cpp"
+    flip = iokit / "MiniFramebufferFlip.inc"
+    gpu = iokit / "AnnibaleGPU.cpp"
+    submit = iokit / "AnnibaleGPUSubmit.inc"
+    replace_once(flip, '#include "DodgeAdaptiveRefresh.inc"',
+                 '#include "DodgeAdaptiveRefresh.inc"\n#include "DodgeScanout.inc"')
+    replace_once(flip, "MiniIOMobileFramebufferQuiesce(void)\n{",
+                 "MiniIOMobileFramebufferQuiesce(void)\n{\n\tif (!dd_restore()) return false;")
+    replace_once(flip, "MiniIOMobileFramebufferPowerOff(void)\n{",
+                 "MiniIOMobileFramebufferPowerOff(void)\n{\n\tif (!dd_restore()) return;")
+    replace_once(cpp, "\tvoid discardDodgeFrame(void);", """\tvoid discardDodgeFrame(void);
+\tstatic void dodgeReaper(void *, wait_result_t);
+\tbool dodgePresent(const uint8_t *, MiniIOSurface **, const DodgeFrameStamp &);""")
+    replace_once(cpp, '#include "MiniFramebufferPacing.inc"',
+                 '#include "MiniFramebufferPacing.inc"\n#include "DodgeRetirement.inc"')
+    replace_once(cpp, "\tdodge_refresh_start();", """\tdodge_refresh_start();
+\tif (gDodgeProtectFrameSource && gDodgeDirect == 1 && !gDiff && !gTouchLat && !gRecSeconds) {
+\t\tdodge_scan_start();
+\t\tif (dodge_scan.armed) {
+\t\t\tif (panel_thread_start(&IOMobileFramebuffer::dodgeReaper, this, &thread) == KERN_SUCCESS) {
+\t\t\t\tthread_set_thread_name(thread, "AA569 frame retirement");
+\t\t\t\tthread_deallocate(thread);
+\t\t\t} else dodge_scan.armed = false;
+\t\t}
+\t}""")
+    replace_once(cpp, "\tbool overlap = pipeline && dodge_spare_ready();", """\tRowTiming row_timing = {};
+\tif (dodge_scan.pending) {
+\t\tAbsoluteTime deadline;
+\t\tclock_interval_to_deadline(50, kMillisecondScale, &deadline);
+\t\twhile (dodge_scan.pending) {
+\t\t\tif (IOLockSleepDeadline(fLock, &dodge_scan.pending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+\t\t\t    dodge_scan.pending) {
+\t\t\t\tdiscardDodgeFrame();
+\t\t\t\treturn;
+\t\t\t}
+\t\t}
+\t}
+\tif (pipeline && dodgePresent(swap, surfaces, stamps[0])) {
+\t\tlayers = 1;
+\t\tfSingleLayer = true;
+\t\tfIslandFresh = false;
+\t\tfRowHashRows = fWholeFrames = fUnhashed = 0;
+\t\tfAllChangedSeq = ++fRowSeq;
+\t\tflip.stale0 = 0;
+\t\tflip.stale1 = (int32_t)flip.rows;
+\t\tsource_begin = source_end = 0;
+\t\tdrew_panel = dodge_scan.pending;
+\t} else {
+\tif (dodge_scan.armed) dodge_scan.misses++;
+\tif ((dodge_scan.switched || dodge_scan.stalled) && !dd_restore()) {
+\t\tdiscardDodgeFrame();
+\t\treturn;
+\t}
+\tbool overlap = pipeline && dodge_spare_ready();""")
+    replace_once(cpp, "\tRowTiming row_timing = {};\n\tsource_begin =", "\tsource_begin =")
+    replace_once(cpp, "\tflip_present(swap_id);\n\tdrawn =", "\tflip_present(swap_id);\n\t}\n\tdrawn =")
+    replace_once(cpp, "\t\tdodge_report_pipeline(blocked, held);",
+                 "\t\tdodge_report_pipeline(blocked, held);\n\t\tdd_report();")
+    # Lock order: presenter -> GPU. The submission path never enters the
+    # presenter. Check again after gpuWait (it can drop gGPULock).
+    replace_once(iokit / "MiniIOSurface.h", "struct DodgeFrameStamp {\n\tuint32_t fence, seed;\n};",
+                 """struct DodgeFrameStamp {
+\tuint32_t fence, seed;
+};
+bool MiniIOSurfaceBeginScan(MiniIOSurface *, const DodgeFrameStamp &);
+void MiniIOSurfaceEndScan(MiniIOSurface *);""")
+    replace_once(gpu, '#include "AnnibaleGPUWait.inc"', """#include "AnnibaleGPUWait.inc"
+
+static MiniIOSurface *dodgeReading;
+
+bool
+MiniIOSurfaceBeginScan(MiniIOSurface *s, const DodgeFrameStamp &stamp)
+{
+\tif (!gGPULock || !gGPUCoherent || !stamp.fence) return false;
+\tIOLockLock(gGPULock);
+\tbool valid = !dodgeReading && !gGPUReported && s->drawn == stamp.fence &&
+\t    __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE) == stamp.seed &&
+\t    annibale_gpu_ready() && annibale_gpu_done(stamp.fence);
+\tif (valid) dodgeReading = s;
+\tIOLockUnlock(gGPULock);
+\treturn valid;
+}
+
+void
+MiniIOSurfaceEndScan(MiniIOSurface *s)
+{
+\tIOLockLock(gGPULock);
+\tif (s == dodgeReading) {
+\t\tdodgeReading = NULL;
+\t\tIOLockWakeup(gGPULock, &dodgeReading, false);
+\t}
+\tIOLockUnlock(gGPULock);
+}""")
+    replace_once(submit, "\tseg_room = mach_absolute_time();", """\tif (dodgeReading) {
+\t\tAbsoluteTime deadline;
+\t\tclock_interval_to_deadline(65, kMillisecondScale, &deadline);
+\t\twhile (dodgeReading) {
+\t\t\tbool conflict = false;
+\t\t\tfor (uint32_t i = 0; i < request->nr_bos; i++) {
+\t\t\t\tstruct gpu_buffer *b = buffer(bos[i].handle);
+\t\t\t\tif (b && b->surface && (b->surface == dodgeReading ||
+\t\t\t\t    b->surface->backing == dodgeReading->memory)) {
+\t\t\t\t\tconflict = true;
+\t\t\t\t\tbreak;
+\t\t\t\t}
+\t\t\t}
+\t\t\tif (!conflict) break;
+\t\t\tif (IOLockSleepDeadline(gGPULock, &dodgeReading, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+\t\t\t\tioUnlock(io, acq);
+\t\t\t\tret = kIOReturnTimeout;
+\t\t\t\tgoto out;
+\t\t\t}
+\t\t}
+\t}
+\tseg_room = mach_absolute_time();""")
+    # Avoid building a subdescriptor for metadata probes. A real import
+    # still validates the range and retains the exact descriptor as before.
+    memory = iokit / "AnnibaleGPUMemory.inc"
+    replace_once(memory, """\tmemory = IOSubMemoryDescriptor::withSubRange(pixelsMemory, pixelsOffset, size, kIODirectionInOut);
+\tif (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
+\t\tOSSafeReleaseNULL(memory);""", """\tif (!pixelsMemory || !size || size > GPU_BUFFER_MAX || pixelsOffset > pixelsMemory->getLength() ||
+\t    size > pixelsMemory->getLength() - pixelsOffset) {""")
+    replace_once(memory, """\t\trequest->handle = 0;
+\t\tmemory->release();
+\t\tMiniIOSurfaceDrop(s);
+\t\treturn kIOReturnSuccess;
+\t}
+\tMiniIOSurfaceProbe""", """\t\trequest->handle = 0;
+\t\tMiniIOSurfaceDrop(s);
+\t\treturn kIOReturnSuccess;
+\t}
+\tmemory = IOSubMemoryDescriptor::withSubRange(pixelsMemory, pixelsOffset, size, kIODirectionInOut);
+\tif (!memory) {
+\t\tMiniIOSurfaceDrop(s);
+\t\treturn kIOReturnNoMemory;
+\t}
+\tMiniIOSurfaceProbe""")
+
+
 def patch_native_display(iokit: Path, repo_root: Path) -> None:
     cpp = iokit / "MiniIOMobileFramebuffer.cpp"
     flip = iokit / "MiniFramebufferFlip.inc"
@@ -1051,6 +1198,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
     patch_frame_source_protection(iokit)
     patch_adaptive_refresh(iokit, repo_root)
     patch_display_pipeline(iokit, repo_root)
+    patch_direct_display(iokit, repo_root)
     # With no boot-time recording, the runtime arm path allocates on demand.
     replace_once(cpp, "\t} else if (ensureRecBuffer(96)) {",
                  "\t} else if (!platform_is_dodge() && ensureRecBuffer(96)) {")
@@ -1376,6 +1524,8 @@ annibale_audio_init(void)
 \t\t\t}
 \t\t}
 \t\tannibale_outbox_init();
+\t\tannibale_camera_init();
+\t\tmhi_pcie_init();
 \t\treturn;
 \t}
 
@@ -1901,6 +2051,25 @@ annibale_buttons_init(void)
 \t\t}""",
     )
 
+    for name in ("dodge_camera_probe.inc", "dodge_camera_board.inc"):
+        shutil.copy2(repo_root / "kernel/files/bsd/dev/dodge" / name, upstream_drivers / name)
+    replace_once(upstream_drivers / "annibale_camera.c",
+                 "void\nannibale_camera_init(void)\n{\n\tstatic bool initialized = false;",
+                 """#include "dodge_camera_board.inc"
+
+void
+annibale_camera_init(void)
+{
+\tstatic bool initialized = false;
+\tif (platform_is_dodge()) {
+\t\tuint32_t identify = 0;
+\t\tif (!initialized && PE_parse_boot_argn("dodge_camera_id", &identify, sizeof(identify)) && identify == 1) {
+\t\t\tinitialized = true;
+\t\t\tdodge_camera_identify();
+\t\t}
+\t\treturn;
+\t}""")
+    patch_radio(kdir, repo_root)
     print("patch_dodge_kernel.py: OnePlus 13 kernel patches applied cleanly")
     return 0
 

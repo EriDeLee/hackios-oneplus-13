@@ -1,0 +1,239 @@
+/* .402 5D0D primary sensor identification, independent of the K90 ISP.
+ * A single read of 0016 over SDA1/SCL1. Use GPIO open drain for this
+ * transaction: no shared Titan reset, queue writes or capture DMA. */
+#include "dodge_camera_probe.inc"
+
+struct dodge_cam_board {
+	vm_offset_t core, owner, obs, out[2];
+	uint32_t apid[DCAM_COUNT], gpio[3], io[3];
+	uint8_t saved[2][6];
+	uint32_t ahb, cfg, cmd, clock;
+	bool pins, mclk, branch;
+};
+static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
+static const uint32_t dc_pins[] = {90, 115, 116};
+
+static bool
+dc_channel(struct dodge_cam_board *b, unsigned index, unsigned ppid, int gpio)
+{
+	unsigned n = reg_rd(b->core, 4) & 0x7ffu;
+	if (!n || n > 1024) return false;
+	for (unsigned i = 0; i < n; i++) {
+		uint32_t map = reg_rd(b->core, 0x2000 + 4 * i);
+		if (((map >> 8) & 0xfff) != ppid) continue;
+		if (gpio >= 0) {
+			if (reg_rd(b->owner, 4 * i) & 7) continue;
+			b->out[gpio] = ml_io_map(0x0c500000ul + i * 4096ul, 4096);
+			if (!b->out[gpio]) return false;
+		}
+		b->apid[index] = i;
+		return true;
+	}
+	return false;
+}
+
+static bool
+dc_spmi(vm_offset_t channel, uint8_t off, uint8_t *data, bool write)
+{
+	uint32_t status = 0;
+	annibale_spmi_lock();
+	if (write) reg_wr(channel, 0x10, *data);
+	reg_wr(channel, 0, (write ? 0u : 13u << 27) | (uint32_t)off << 4);
+	for (unsigned i = 0; i < 500; i++) {
+		status = reg_rd(channel, 8) & 15;
+		if (status) break;
+		delay_for_interval(1, NSEC_PER_USEC);
+	}
+	if (status == 1 && !write) *data = (uint8_t)reg_rd(channel, 0x18);
+	annibale_spmi_unlock();
+	return status == 1;
+}
+
+static bool
+dc_read(struct dodge_cam_board *b, unsigned index, uint8_t off, uint8_t *data)
+{
+	return dc_spmi(b->obs + 32 * b->apid[index], off, data, false);
+}
+
+static bool
+dc_gpio(struct dodge_cam_board *b, unsigned pin, uint8_t off, uint8_t data)
+{
+	uint8_t check;
+	return dc_spmi(b->out[pin], off, &data, true) &&
+	    dc_read(b, pin ? DCAM_VANA : DCAM_PINS, off, &check) && check == data;
+}
+
+static bool
+dc_prepare(struct dodge_cam_board *b)
+{
+	static const uint16_t ids[] = {0x88c, 0x88e, 0x14d, 0xc45, 0xc41, 0xc44, 0xc46};
+	b->core = ml_io_map(CAM_SPMI_CORE_PHYS, CAM_SPMI_CORE_SIZE);
+	b->owner = ml_io_map(0x0c42d000ul, 0x4000);
+	b->obs = ml_io_map(CAM_SPMI_OBSRV_PHYS, 0x8000);
+	tlmm_base = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	gcc_base = ml_io_map(GCC_PHYS, GCC_SIZE);
+	mclkcc_base = ml_io_map(MCLKCC_PHYS, MCLKCC_SIZE);
+	if (!b->core || !b->owner || !b->obs || !tlmm_base || !gcc_base || !mclkcc_base ||
+	    (reg_rd(b->core, 0) >> 28) != 7) return false;
+	for (unsigned i = 0; i < 3; i++) {
+		b->gpio[i] = reg_rd(tlmm_base, dc_pins[i] * 4096);
+		b->io[i] = reg_rd(tlmm_base, dc_pins[i] * 4096 + 4);
+		if (b->gpio[i] == UINT32_MAX || b->io[i] == UINT32_MAX ||
+		    (b->gpio[i] & 0x3c) || ((b->gpio[i] & 0x200) && (b->io[i] & 2)) ||
+		    (b->gpio[i] & 0x1800) == 0x800) return false;
+	}
+	for (unsigned i = 0; i <= DCAM_VAF; i++) {
+		uint8_t type = 0, status = 0, en = 0;
+		if (!dc_channel(b, i, ids[i], i < 2 ? (int)i : -1) ||
+		    !dc_read(b, i, 4, &type) || type != (i < 2 ? 0x10 : 4)) {
+			printf("dodge: camera owner/type unavailable resource %u type %#x\n", i, type);
+			return false;
+		}
+		if (i < 2) {
+			for (unsigned j = 0; j < sizeof(dc_regs); j++)
+				if (!dc_read(b, i, dc_regs[j], &b->saved[i][j])) return false;
+			if ((b->saved[i][5] & 128) && (b->saved[i][4] & 128)) return false;
+		} else {
+			uint32_t address = annibale_cmd_db_lookup(dodge_cam_requests[i].rpmh, NULL, NULL);
+			if (((address >> 16) & 15) != 4 || !dc_read(b, i, 8, &status) ||
+			    !dc_read(b, i, 0x46, &en) || ((status | en) & 128)) {
+				printf("dodge: camera shared rail %u not idle\n", i);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static enum dodge_cam_claim
+dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request *req)
+{
+	struct dodge_cam_board *b = ctx;
+	if (key == DCAM_PINS) {
+		if (!dc_prepare(b)) return DCAM_DENIED;
+		/* VIN1, bias disabled, drive 2, output, low, enabled. Do not
+		 * turn on an inherited high output when changing the direction. */
+		const uint8_t setup[] = {1, 5, 2, 1, 0, 128};
+		b->pins = true;
+		for (unsigned i = 0; i < 2; i++) {
+			if (!dc_gpio(b, i, 0x44, 0)) return DCAM_PARTIAL;
+			for (unsigned j = 0; j < sizeof(dc_regs); j++)
+				if (!dc_gpio(b, i, dc_regs[j], setup[j])) return DCAM_PARTIAL;
+		}
+		return DCAM_HELD;
+	}
+	if (key == DCAM_VANA || key == DCAM_RESET_HIGH)
+		return dc_gpio(b, key == DCAM_VANA, 0x44, 128) ? DCAM_HELD : DCAM_PARTIAL;
+	if (req->rpmh) {
+		uint8_t status;
+		if (!dc_read(b, key, 8, &status) || (status & 128)) return DCAM_DENIED;
+		if (!annibale_rpmh_regulator(req->rpmh, req->uv / 1000, true, ANNIBALE_RPMH_MODE_HPM))
+			return DCAM_PARTIAL;
+		for (unsigned i = 0; i < 100; i++) {
+			if (!dc_read(b, key, 8, &status)) return DCAM_PARTIAL;
+			if (status & 128) return DCAM_HELD;
+			delay_for_interval(20, NSEC_PER_USEC);
+		}
+		return DCAM_PARTIAL;
+	}
+	if (key == DCAM_TITAN) {
+		/* This bus path needs only the independent MCLK AHB gate. */
+		b->ahb = reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR);
+		if (b->ahb == UINT32_MAX) return DCAM_DENIED;
+		b->branch = true;
+		return cbcr_enable(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, false) ? DCAM_HELD : DCAM_PARTIAL;
+	}
+	if (key == DCAM_MCLK) {
+		b->cmd = reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR);
+		b->cfg = reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR);
+		b->clock = reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR);
+		if ((b->cmd & 3) || b->cfg == UINT32_MAX || (b->clock & 1) || req->hz != 19200000)
+			return DCAM_DENIED;
+		b->mclk = true;
+		tlmm_config_pin(90, 1, 0, 1, false, false);
+		return (reg_rd(tlmm_base, 90 * 4096) & 0x3c) == 4 &&
+		    cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, (b->cfg & ~CAM_RCG_FIELDS) | 1, 2) &&
+		    cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true) ? DCAM_HELD : DCAM_PARTIAL;
+	}
+	if (key == DCAM_CCI) {
+		for (unsigned i = 1; i <= 2; i++) {
+			reg_wr(tlmm_base, dc_pins[i] * 4096 + 4, 0);
+			tlmm_config_pin(dc_pins[i], 0, 3, 0, false, false);
+		}
+		delay_for_interval(50, NSEC_PER_USEC);
+		return tlmm_get_in(115) && tlmm_get_in(116) ? DCAM_HELD : DCAM_PARTIAL;
+	}
+	return DCAM_DENIED;
+}
+
+static bool
+dc_restore_pin(struct dodge_cam_board *b, unsigned i)
+{
+	uint32_t off = dc_pins[i] * 4096;
+	reg_wr(tlmm_base, off + 4, b->io[i] & 2);
+	reg_wr(tlmm_base, off, b->gpio[i]);
+	return reg_rd(tlmm_base, off) == b->gpio[i];
+}
+
+static bool
+dc_release(void *ctx, enum dodge_cam_resource key)
+{
+	struct dodge_cam_board *b = ctx;
+	const struct dodge_cam_request *req = &dodge_cam_requests[key];
+	if (req->rpmh) {
+		uint32_t mv = key == DCAM_VAF ? 2800 : req->uv / 1000;
+		bool ok = annibale_rpmh_regulator(req->rpmh, mv, false, ANNIBALE_RPMH_MODE_LPM);
+		uint8_t en = 0;
+		return ok && dc_read(b, key, 0x46, &en) && !(en & 128);
+	}
+	if (key == DCAM_RESET_HIGH || key == DCAM_VANA) return dc_gpio(b, key == DCAM_VANA, 0x44, 0);
+	if (key == DCAM_PINS && b->pins) {
+		bool ok = true;
+		for (unsigned i = 0; i < 2; i++) {
+			ok = dc_gpio(b, i, 0x46, 0) && ok;
+			for (unsigned j = 0; j < sizeof(dc_regs); j++)
+				ok = dc_gpio(b, i, dc_regs[j], b->saved[i][j]) && ok;
+		}
+		return ok;
+	}
+	if (key == DCAM_CCI) {
+		bool ok = dc_restore_pin(b, 1);
+		return dc_restore_pin(b, 2) && ok;
+	}
+	if (key == DCAM_MCLK && b->mclk) {
+		reg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, b->clock);
+		bool ok = cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, b->cfg, b->cmd);
+		return dc_restore_pin(b, 0) && ok && !(reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & 1);
+	}
+	if (key == DCAM_TITAN && b->branch) {
+		reg_wr(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, b->ahb);
+		return !((reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) ^ b->ahb) & 1);
+	}
+	return false;
+}
+
+static void
+dc_delay(void *ctx __unused, uint32_t us)
+{
+	delay_for_interval(us, NSEC_PER_USEC);
+}
+
+static enum dodge_cam_status
+dc_id(void *ctx __unused, struct dodge_cam_result *r)
+{
+	uint16_t repeat;
+	if (!od_i2c_read16_reg16(115, 116, 0x1a, 0x0016, &r->chip) ||
+	    !od_i2c_read16_reg16(115, 116, 0x1a, 0x0016, &repeat) || repeat != r->chip) return DCAM_IO;
+	return r->chip == 0x9186 ? DCAM_MATCH : DCAM_DIFFERENT;
+}
+
+static void
+dodge_camera_identify(void)
+{
+	struct dodge_cam_board board = {0};
+	struct dodge_cam_result r;
+	const struct dodge_cam_ops ops = {&board, dc_claim, dc_release, dc_delay, NULL, NULL, dc_id};
+	bool ok = dodge_camera_probe_main(&ops, &r);
+	printf("dodge: main camera GPIO115/116 id %#x status %u step %u pending %#x verified %u\n",
+	    r.chip, (unsigned)r.status, (unsigned)r.failed_at, r.pending, ok ? 1u : 0u);
+}

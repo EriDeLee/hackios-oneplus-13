@@ -193,13 +193,124 @@ def enabled(node: dict) -> bool:
     return node.get("status", b"okay\0") in (b"ok\0", b"okay\0")
 
 
-def board_routes(tree: dict) -> list[dict]:
+def phandles(tree: dict) -> dict[int, str]:
     paths = {}
     for name, node in tree.items():
         if "phandle" in node:
             handle, = cells(node["phandle"])
             require(handle not in paths, "duplicate phandle")
             paths[handle] = name
+    return paths
+
+
+def main_control(tree: dict, paths: dict, route: dict) -> dict:
+    """Resolve the .402 control path separately from the CSI data path."""
+    bus = "/soc/qcom,cci0@ac7b000"
+    sensor = bus + "/qcom,cam-sensor0"
+    cci, node = tree[bus], tree[sensor]
+    pmic = "/soc/qcom,spmi@c42d000/qcom,pm8550ve@8/pinctrl@8800"
+
+    def link(props, name):
+        handle, = cells(props[name])
+        path = paths[handle]
+        require(enabled(tree[path]), f"disabled {name} dependency")
+        return path
+
+    def one(props, name):
+        value, = cells(props[name])
+        return value
+
+    def text(props, name):
+        value, = strings(props[name])
+        return value
+
+    def pmic_output(path, pin):
+        p = tree[path]
+        require(path.rsplit("/", 1)[0] == pmic and text(p, "pins") == f"gpio{pin}" and
+                text(p, "function") == "normal" and "output-low" in p and "output-high" not in p and
+                "input-disable" in p and one(p, "power-source") == 1, "unexpected camera PMIC output")
+        return dict(controller=pmic, pin=pin, initial="low", power_source=1, drive=one(p, "qcom,drive-strength"))
+
+    require(route["slot"] == one(node, "cell-index") == one(cci, "cell-index") == 0 and
+            enabled(cci) and enabled(node) and cells(cci["reg"]) == (0xac7b000, 0x1000) and
+            route["bus"] == dict(kind="CCI", base=0xac7b000, master=1,
+                                 pins={"cci_i2c_sda1": "gpio115", "cci_i2c_scl1": "gpio116"}) and
+            one(node, "cci-master") == 1 and one(node, "csiphy-sd-index") == route["phy"] == 5 and
+            route["phy_base"] == 0xadb3000, "unexpected main camera route")
+    require(not route["probe_intent"] and not {"iic-freq-mode", "need-write-probe-register",
+                                               "probe-reg-setting"}.intersection(node), "main probe override")
+    standard = tree[bus + "/qcom,i2c_standard_mode"]
+    timing = {k: one(standard, k) for k in standard if k.startswith("hw-") or k == "cci-clk-src"}
+    require(enabled(standard) and timing["cci-clk-src"] == 37500000 and
+            timing["hw-thigh"] + timing["hw-tlow"] == 375 and
+            strings(cci["clock-names"]) == ["cci_0_clk_src", "cci_0_clk"] and
+            cells(cci["clock-rates"]) == (37500000, 0) * len(strings(cci["clock-cntl-level"])),
+            "main sensor needs the standard 100 kHz CCI timing")
+    clocks = [(paths[h], index) for h, index in struct.iter_unpack(">II", cci["clocks"])]
+    camcc = "/soc/clock-controller@ade0000"
+    clk, index = cells(node["clocks"])
+    require(clocks == [(camcc, 20), (camcc, 19)] and enabled(tree[camcc]) and
+            paths[clk] == "/soc/clock-controller@1760000" and enabled(tree[paths[clk]]) and index == 2 and
+            route["mclk_hz"] == 19200000 and strings(node["gpio-req-tbl-label"]) == ["CAMIF_MCLK1", "CAM_RESET1"],
+            "unexpected camera clocks")
+    active = strings(node["pinctrl-names"]).index("cam_default")
+    mclk_pin, reset_pin = (paths[h] for h in cells(node[f"pinctrl-{active}"]))
+    mux = tree[mclk_pin + "/mux"]
+    require(route["mclk"] == dict(controller=mclk_pin.rsplit("/", 1)[0], pin=90, flags=0) and
+            text(mux, "pins") == "gpio90" and text(mux, "function") == "cam_mclk" and
+            route["reset"] == dict(controller=pmic, pin=5, flags=0), "main clock/reset pin mismatch")
+    reset = pmic_output(reset_pin, 5)
+
+    # The clock supply is a shared domain, not a seventh sensor voltage.
+    domain = link(node, "cam_clk-supply")
+    gdsc = tree[domain]
+    require(domain == link(cci, "gdscr-supply") and cells(gdsc["reg"]) == (0xadf134c, 4) and
+            text(gdsc, "regulator-name") == "cam_cc_titan_top_gdsc", "unexpected camera power domain")
+    parent = link(gdsc, "parent-supply")
+    votes = []
+    for resource in ("mxc.lvl", "mmcx.lvl", "cx.lvl"):
+        regulator = tree[parent]
+        driver = tree[parent.rsplit("/", 1)[0]]
+        require(text(driver, "compatible") == "qcom,rpmh-arc-regulator" and
+                text(driver, "qcom,resource-name") == resource, "camera domain parent mismatch")
+        name = text(regulator, "regulator-name")
+        votes.append(dict(name=name, rpmh=resource, init_level=one(regulator, "qcom,init-voltage-level")))
+        if resource != "cx.lvl":
+            parent = link(regulator, name + "-parent-supply")
+
+    loads = dict(zip(strings(node["regulator-names"]), cells(node["rgltr-load-current"]), strict=True))
+    rails = {}
+    for key, r in route["rails"].items():
+        path = link(node, key + "-supply")
+        reg = tree[path]
+        require(r["min_uv"] == r["max_uv"] and text(reg, "regulator-name") == r["name"] and
+                loads[key] > 0, f"ambiguous {key} request")
+        others = sorted(p for p, props in tree.items() if p != sensor and enabled(props) and
+                        any(k.endswith("-supply") and value == reg["phandle"] for k, value in props.items()))
+        info = dict(name=r["name"], requested_uv=r["min_uv"], load_ua=loads[key], other_nodes=others)
+        if key == "cam_vana":
+            require(text(reg, "compatible") == "regulator-fixed" and r["active_high"] and
+                    r["enable"] == dict(controller=pmic, pin=7, flags=0) and
+                    one(reg, "regulator-enable-ramp-delay") == 135, "unexpected main analog supply")
+            info.update(enable=pmic_output(link(reg, "pinctrl-0"), 7), active_high=True, ramp_us=135)
+        else:
+            driver = tree[path.rsplit("/", 1)[0]]
+            require(text(driver, "compatible") == "qcom,rpmh-vrm-regulator", "expected voltage regulator")
+            info.update(rpmh=text(driver, "qcom,resource-name"), init_uv=one(reg, "qcom,init-voltage"),
+                        dt_mode=one(reg, "qcom,init-mode") if "qcom,init-mode" in reg else None)
+        rails[key] = info
+    require({k: v.get("rpmh") for k, v in rails.items()} ==
+            dict(cam_vana=None, cam_v_custom2="ldob14", cam_v_custom1="ldom6",
+                 cam_vdig="ldom2", cam_vio="ldom5", cam_vaf="ldom7"), "main supply routing")
+    return dict(bus=route["bus"], standard_timing=timing, cci_clocks=clocks,
+                mclk=dict(controller=paths[clk], index=index, frequency=route["mclk_hz"], gpio=90),
+                reset=reset, rails=rails, shared_domain=dict(path=domain, parents=votes),
+                phy=route["phy"], phy_base=route["phy_base"])
+
+
+def board_routes(tree: dict, paths: dict | None = None) -> list[dict]:
+    if paths is None:
+        paths = phandles(tree)
 
     def gpio(spec):
         handle, pin, flags = spec
@@ -285,6 +396,23 @@ def board_routes(tree: dict) -> list[dict]:
     return routes
 
 
+def check_main_module(modules: dict, control: dict) -> None:
+    main, = [m for m in modules.values() if m["slot"] == 0]
+    require(main["listed_by_engmode"] and not main["unresolved_power"] and not main["skipped_regulators"] and
+            main["identity"] == dict(slave=0x34, bus_address_7bit=0x1a, address_bytes=2, data_bytes=2,
+                                     id_register=0x16, expected_id=0x9186, id_mask=0xffff, frequency_mode=0),
+            "unexpected main sensor probe")
+    on = {k: 1 for k in control["rails"]}
+    on.update(mclk=control["mclk"]["frequency"], reset=1)
+    for name, expected in (("power_up", on), ("power_down", dict.fromkeys(on, 0))):
+        steps = main[name]
+        require(len(steps) == len(on) and {v["resource"]: v["value"] for v in steps} == expected,
+                f"missing or repeated main {name} resource")
+    require([s["resource"] for s in main["power_up"][-2:]] == ["mclk", "reset"] and
+            [s["resource"] for s in main["power_down"][:2]] == ["reset", "mclk"], "main reset order")
+    control.update(expected_identity=main["identity"], detected_sensor=None)
+
+
 def match_module(m: SensorModule, route: dict, expected: str) -> dict:
     slot = route["slot"]
     require(m.slot == slot and m.name in SENSORS[slot], "module attached to the wrong port")
@@ -324,13 +452,17 @@ def main() -> None:
     with (args.stock / "camera.ko").open("rb") as stream:
         require(hashlib.file_digest(stream, "sha256").hexdigest() == CAMERA_KO, f"camera.ko does not match {BUILD}")
     overlay_id, overlay, overlay_sha = stock_overlay(args.stock)
-    routes, bases = None, {}
+    routes, control, bases = None, None, {}
     for index, base, digest in stock_bases(args.stock, overlay):
-        sample = board_routes(resolve_overlay(base, overlay))
+        tree = resolve_overlay(base, overlay)
+        paths = phandles(tree)
+        sample = board_routes(tree, paths)
+        main = main_control(tree, paths, sample[0])
         require(routes is None or routes == sample, "camera routes differ across supported SoC revisions")
-        routes = sample
+        require(control is None or control == main, "main camera controls differ across supported SoC revisions")
+        routes, control = sample, main
         bases[index] = digest
-    require(routes is not None, "no matching stock SoC trees")
+    require(overlay_id == 5 and set(bases) == set(range(2, 10)), "incomplete production .402 board set")
     print(f"{BUILD}: production 5D0D overlay {overlay_id}, {len(bases)} matching SoC trees")
     files = [args.stock / "camera_engmode.xml", *sorted(args.stock.glob("com.qti.sensormodule.dodge*.bin"))]
     require(len(files) == 9 and all(p.stat().st_size <= 16 << 20 for p in files), "expected eight stock modules and XML")
@@ -359,6 +491,8 @@ def main() -> None:
             print(f"  stock driver skips {', '.join(skipped)} and preserves the delay")
     require({v["slot"] for v in modules.values() if v["listed_by_engmode"]} == set(expected),
             "a camera listed by engineering mode has no corresponding module")
+    check_main_module(modules, control)
+    print("Main ID candidate 0x9186: CCI0 M1 at 100 kHz, PM8550VE GPIO5 reset / GPIO7 analog enable")
     for r in routes:
         print(f"{r['role']}: {r['bus']['kind']} {r['bus']['base']:#x}, CSI PHY {r['phy']}, "
               f"{r['mclk_hz']} Hz, {len(r['rails'])} supplies")
@@ -373,7 +507,8 @@ def main() -> None:
             json.dump(dict(format="dodge-camera-offline-v1", hardware_verified=False, source=BUILD,
                            stock_partitions=STOCK, camera_ko=CAMERA_KO, odm_files=hashes,
                            base_trees=bases, overlay=overlay_id,
-                           overlay_sha256=overlay_sha, routes=routes, modules=modules), fp, indent=2, allow_nan=False)
+                           overlay_sha256=overlay_sha, routes=routes, modules=modules, main_control=control),
+                      fp, indent=2, allow_nan=False)
             fp.write("\n")
 
 

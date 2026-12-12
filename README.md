@@ -392,7 +392,7 @@ can qualify fixed 120 Hz independently of adaptive refresh.
 
 For `backboardd` only, new 8–36 MiB GPU buffers use 512 KiB capacity
 increments below 16 MiB and 1 MiB increments above it when at least 1 GiB
-is available. The idle pool still tops out at 160 MiB. The driver tries the
+is available. The R13 idle pool topped out at 160 MiB. The driver tries the
 original size if the larger allocation fails. `dodge: display targets`
 reports reuse, new allocations and their slowest duration separately from
 the system-wide GPU statistics.
@@ -426,6 +426,57 @@ test, swipe between home pages continuously for 30 s. Use consecutive
 `dodge: refresh target` **new frames / elapsed time** and frame intervals
 to evaluate sustained animation, separate from app launches and idle.
 
+### R15 native display and radio trial (hardware results pending)
+
+Build `macos-only` with Wi-Fi enabled. Use the matching kernel and graphics
+artifacts together. Keep board files, cache records and the generated helper
+under `local/`. For the PJZ110 5D0D / Sun v2 / bin 232 unit:
+
+```text
+python tools/build_images.py --target helper --ipsw-dir IPSW_DIR --userland-dist GRAPHICS_DIR --xnu-userland SOURCE_DIR --gpu-firmware GPU_DIR --camera-bridge --radio-firmware RADIO_DIR --out-dir local/images/r15
+python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --direct-display --gpu-max-mhz 1100 --camera-id --radio-mac LOCAL_UNICAST_MAC --kernel KERNEL --helper-apfs local/images/r15/root26.apfs --out local/images/r15/oneplus-13.bin
+```
+
+Adaptive refresh requests `dl_max=1` for SpringBoard animations. After a
+successful AA569 test, `--direct-display` checks the existing nonsecure
+display route and a private, read-only mapping of the boot picture. The
+[display mapper](kernel/files/iokit/Kernel/DodgeScanout.inc) can map up to
+three compositor buffers at their actual pitches (5760 or 5888 bytes).
+These windows map existing pages. They do not expand the 43 MiB splash
+region or force iOS to allocate three surfaces. Incompatible handoffs and
+multilayer swaps use the R14 copy path. The [retirement thread](kernel/files/iokit/Kernel/DodgeRetirement.inc)
+checks both source addresses, both pitches, the transfer counter and link
+idle before releasing each direct frame. `dodge: direct` counts confirmed
+presentations by source generation. Separate submissions can contain
+identical pixels. USB screenshots reflect the last idle copy during motion.
+
+The large render-target pool can retain 232 MiB while at least 1536 MiB
+is free. Smaller budgets still apply under memory pressure. Metal coalesces
+duplicate resource marks per commit and waits for a retained output fence
+only on deferred compositor work. To reuse compiled pipeline inputs with
+RAM-backed `/private/var`, collect the final log first, then the loader's
+`oem recording` payload after an orderly return. Check for `ANNHARV1` and
+pass it as `--pipeline-cache FILE` in the next helper build. A cold reset
+loses uncollected records. This uses the recording channel, not a data
+partition. The first boot starts cold.
+
+`RADIO_DIR` holds 34 files from the same CPH2653 `.402` release:
+
+* `modem`: `image/tmel_peach_20.elf`, plus `amss20.bin`, `phy_ucode20.elf`
+  and `aux_ucode20.elf` under `image/peach`.
+* `odm`: `etc/wifi/peach/bdwlan.elf` and `etc/wifi/peach/regdb.bin`.
+* `bluetooth`: `image/gngbtfw20.mbn`, `image/gngbtfw20.ver` and the
+  26 `image/gngbtnv20.*` variants. Use the original basenames.
+
+The helper verifies this set by digest. The kernel requires a cold RC0,
+`17cb:110e`, a 32 KiB second aperture after BAR0 assignment and the loader's
+128 MiB DMA allocation. The Ganges path verifies the UART ROM and board ID
+before selecting firmware and handing H4 to iOS. Check `dodge: Peach`,
+`dodge: Ganges`, radio registration, an actual DHCP lease and a Bluetooth
+audio route separately. See the [OnePlus port](https://github.com/wuxianlin/hakios_devices_dodge/tree/a13be6f)
+for the BAR order and copy-engine sizes, and [Peach bring-up](https://github.com/Cube-Oakley/omarchy-mobile/tree/main/devices/oneplus13)
+for Ganges ELF and TME-Lite protocol references.
+
 ### Camera bring-up
 
 The iOS 26.6.2 system disk includes `Camera.app`. Its home-screen tag is
@@ -452,6 +503,32 @@ and checks that the four camera routes agree. It checks single-stream RAW10
 timing against the main and front register tables. The report includes private
 initialization sequences for offline analysis. Real module IDs and the first
 frame still need device verification.
+
+`main_control` records the six main-sensor supplies, other consumers, the
+shared Titan clock domain and the PM8550VE reset and analog enable pins.
+The focus rail starts at 2.8 V; the main module requests 3.0 V. The analog
+enable needs 135 µs in addition to the module delays.
+
+The [main chip-ID probe](kernel/files/bsd/dev/dodge/dodge_camera_probe.inc)
+uses CCI0 master 1, queue 1 at 100 kHz. It reads two bytes at `0x0016` from
+7-bit address `0x1a` and expects `0x9186`. A failed power-up unwinds acquired
+resources in reverse. Once the sensor is powered, shutdown follows the
+module's separate power-down order even if the ID differs. See the OnePlus
+[power sequence](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor_utils/cam_sensor_util.c#L2414-L2523)
+and [short read](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_cci/cam_cci_core.c#L1779-L2008).
+
+`--camera-id` uses the [board adapter](kernel/files/bsd/dev/dodge/dodge_camera_board.inc)
+to check pin ownership and idle rails, drive reset and analog power, vote
+for the sensor supplies, clock MCLK1 at 19.2 MHz and read the ID twice on
+GPIO115/116 in open-drain mode. This avoids resetting the shared CCI block.
+Look for `dodge: main camera` with `id 0x9186`, `pending 0` and `verified 1`.
+Sensor identification precedes CSI capture and Camera preview. To test the
+power transaction and the separate CCI queue path on a host:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror tools/test_dodge_camera.c -o local/test-dodge-camera
+./local/test-dodge-camera
+```
 
 For the telephoto slot only, the stock board omits `cam_v_custom1`.
 The .402 driver skips the missing regulator and retains the delay, consistent

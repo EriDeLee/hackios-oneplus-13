@@ -212,7 +212,21 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertEqual(cmd.count(b" dodge_adaptive_refresh=1 "), 1)
         self.assertNotIn(b"fb_hz=", cmd)
         self.assertNotIn(b"fb_ca_hz=", cmd)
-        self.assertEqual({**adaptive, b"cmdline": cmd.replace(b" dodge_adaptive_refresh=1", b"")}, control)
+        self.assertEqual({**adaptive, b"cmdline": cmd.replace(b" dodge_adaptive_refresh=1 dl_max=1", b"")}, control)
+        opts = ("--adaptive-refresh", "--direct-display", "--gpu-max-mhz", "1100")
+        with self.assertRaisesRegex(ValueError, "retirement"):
+            self.build("adaptive-display", 16, *opts)
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0".join(ramboot.DIRECT_MARKERS))
+        direct = self.build("adaptive-display", 16, *opts)
+        self.assertIn(b"dodge_direct=1", direct[b"cmdline"])
+        with self.assertRaisesRegex(ValueError, "Peach"):
+            self.build("adaptive-display", 16, *opts, "--radio-mac", "02:11:22:33:44:55")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0".join(ramboot.RADIO_MARKERS))
+        with self.assertRaisesRegex(ValueError, "unicast"):
+            self.build("adaptive-display", 16, *opts, "--radio-mac", "03:11:22:33:44:55")
+        self.assertIn(b"pcie=10 ", self.build("adaptive-display", 16, *opts,
+                                               "--radio-mac", "02:11:22:33:44:55")[b"cmdline"])
+        self.kernel.write_bytes(adaptive[b"kernel"])
         peak = self.build("adaptive-display", 16, "--adaptive-refresh", "--gpu-max-mhz", "1100")
         self.assertEqual(peak, {**adaptive, b"cmdline": cmd.replace(b"adreno8_speed=10 ", b"adreno8_speed=14 ")})
         self.assertIn(b"adreno8_speed=14 ", peak[b"cmdline"])

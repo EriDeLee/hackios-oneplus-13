@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['tools/patch_dodge_radio.py', 'kernel/files/iokit/Kernel/DodgeScanout.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -243,8 +246,8 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'R15: ')) || inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -289,7 +292,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -355,7 +358,7 @@ jobs:
           df -h "$GITHUB_WORKSPACE"
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -374,7 +377,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -402,6 +405,8 @@ jobs:
             bash xnu26/deps-macos.sh --stage2
             wifi_obj=xnu-deps/build/ath12k/out/ath12k.o
             if [ "$WITH_WIFI" = true ]; then
+              bash tools/mk-ath12k.sh fetch
+              python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_radio.py" "$PWD"
               MAX_JOBS=2 bash tools/mk-ath12k.sh
               test -s "$wifi_obj"
             else
@@ -431,6 +436,15 @@ jobs:
             grep -aq "dodge: AA569 write progress" "$kernel"
             grep -aq "dodge: native pipeline" "$kernel"
             grep -aq "dodge: native overlap stopped" "$kernel"
+            grep -aq "dodge: direct splash check" "$kernel"
+            grep -aq "AA569 frame retirement" "$kernel"
+            grep -aq "dodge: direct stopped" "$kernel"
+            grep -aq "dodge: direct %u confirmed" "$kernel"
+            grep -aq "dodge: Ganges 2.0 verified on SE14" "$kernel"
+            grep -aq "dodge: main camera GPIO115/116" "$kernel"
+            grep -aq "dodge: Peach v2 17cb:110e" "$kernel"
+            grep -aq "dodge: Peach v2 RC0 SID 1401" "$kernel"
+            if [ "$WITH_WIFI" = true ]; then grep -aq "OnePlus 13 Peach v2" "$kernel"; fi
             grep -aq "dodge: AA569 fixed demand verified" "$kernel"
             grep -aq "dodge: AA569 automatic fallback measured" "$kernel"
             grep -aq "dodge: AA569 120 Hz confirmed" "$kernel"
@@ -499,6 +513,7 @@ jobs:
           obj="$RUNNER_TEMP/userland-obj"
           {
             git -C "$K" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-metal.patch"
+            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_metal.py" "$K/tools/userland-driver"
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-widgets.patch"
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-air-draw.patch"
             cp "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-mesa-cache.patch" "$U/tools/mesa/rebase-26/zz-dodge-cache.patch"
@@ -535,12 +550,31 @@ jobs:
             bundle="$dist/AnnibaleMetal.bundle"
             mkdir -p "$bundle"
             cp "$obj/"*.dylib "$obj/input26-service" "$obj/hello_dyn" "$dist/"
+            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -Wall -Wextra -Werror \
+              "$GITHUB_WORKSPACE/repo/userland/dodge_cache.c" -o "$dist/dodge-cache"
+            /usr/bin/codesign --force --sign - "$dist/dodge-cache"
+            python3 - "$U/userland/src/services/bluetool.c" "$obj/dodge-blue.c" <<'PY'
+          from pathlib import Path
+          import sys
+          s = Path(sys.argv[1]).read_text()
+          old = 'xpc_dictionary_set_int64(reply, "result", 0);'
+          assert s.count(old) == 1
+          s = s.replace(old, 'xpc_dictionary_set_int64(reply, "result", ready == 1 ? 0 : 1);')
+          s = s.replace('Qualcomm WCN7850, brought up by the kernel', 'OnePlus 13 Ganges 2.0')
+          s = s.replace('waited < 40000', 'waited < 12000')
+          Path(sys.argv[2]).write_text(s)
+          PY
+            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -fblocks \
+              "$obj/dodge-blue.c" -o "$dist/dodge-blue"
+            /usr/bin/codesign --force --sign - "$dist/dodge-blue"
+            /usr/bin/codesign --verify --strict "$dist/dodge-blue" "$dist/dodge-cache"
             grep -aq "WidgetRenderer_Default" "$dist/libannibale-sbmetal-experiment.dylib"
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
             /usr/bin/codesign --force --sign - "$bundle"
             for metal in "$bundle/AnnibaleMetal" "$dist/libannibalemetal.dylib"; do
               grep -aq "dodge: native Metal buffer accepted" "$metal"
+              grep -aq "dodge: native Metal output fence" "$metal"
             done
 
             python3 -m venv "$RUNNER_TEMP/mesa-venv"
@@ -612,7 +646,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -622,7 +656,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

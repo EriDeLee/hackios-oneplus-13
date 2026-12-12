@@ -73,6 +73,12 @@ NATIVE_UI_ARG = "dodge_ui_scale=4"
 # The loader and shipped kernels consume the original numeric fb_flip values.
 DISPLAY_BUFFERING = {"single": 0, "probe": 1, "double": 2}
 DOUBLE_BUFFER_MARKER = b"dodge: native double buffer active"
+DIRECT_MARKERS = (b"dodge: direct splash check", b"dodge: direct stopped", b"AA569 frame retirement",
+                  b"dodge: direct %u confirmed", b"dodge: native pipeline")
+RADIO_MARKERS = (b"dodge: Ganges 2.0 verified on SE14", b"dodge: Peach v2 RC0 SID 1401",
+                 b"dodge: Peach v2 17cb:110e", b"OnePlus 13 Peach v2")
+RADIO_ARGS = ("dodge_radio=1 pcie=10 pcie_power=1 pcie_aop_pdc=1 pcie_sleep_clock=board pcie_fw=2 "
+              "wifi_station=1 wifi_quiet=1 pcie_bt_en=1 bt=4 bt_baud=3000000")
 ADAPTIVE_REFRESH_MARKERS = (b"dodge: AA569 120 Hz confirmed", b"dodge: LTPO demand transfers verified",
                             b"dodge: refresh handoff sync", b"dodge: frame source changed",
                             b"dodge: starting AA569 display after platform services")
@@ -111,13 +117,18 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     recover: bool = False, display: str = DEFAULT_DISPLAY,
                     display_buffering: str | None = None, gpu_mhz: int = 607,
                     protect_frame_source: bool = False, adaptive_refresh: bool = False, scanout: str | None = None,
-                    hold_surfaces: bool = False) -> str:
+                    hold_surfaces: bool = False, direct_display: bool = False,
+                    radio_mac: str | None = None, camera_id: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
             raise ValueError("conflicting display buffering modes")
         display_buffering = scanout
     protect_frame_source = protect_frame_source or hold_surfaces
+    if direct_display and not adaptive_refresh:
+        raise ValueError("--direct-display requires --adaptive-refresh")
+    if (radio_mac is not None or camera_id) and (window != EXTENDED_WINDOW or not display_buffering):
+        raise ValueError("board peripherals require the 16 GiB native display profile")
     if adaptive_refresh:
         if display_buffering != "double" or window != EXTENDED_WINDOW:
             raise ValueError("--adaptive-refresh requires --ram-gib 16 and --display-buffering double")
@@ -138,7 +149,15 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         if protect_frame_source:
             cmdline += " dodge_surface_hold=1"
         if adaptive_refresh:
-            cmdline += " dodge_adaptive_refresh=1"
+            cmdline += " dodge_adaptive_refresh=1 dl_max=1"
+        if direct_display:
+            cmdline += " dodge_direct=1 fb_threads=2 outbox_mb=16"
+        if camera_id:
+            cmdline += " dodge_camera_id=1"
+        if radio_mac is not None:
+            if not re.fullmatch(r"(?i)[0-9a-f][26ae](?::[0-9a-f]{2}){5}", radio_mac):
+                raise ValueError("Wi-Fi requires a locally administered unicast address")
+            cmdline += f" {RADIO_ARGS} wifi_mac={radio_mac.lower()}"
     else:
         cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
     cmdline += " vm_compressor_codec=1"
@@ -283,6 +302,21 @@ def encode_xnup_payload(
         raise ValueError("kernel lacks the Adreno recovery path")
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
     refresh = [arg for arg in args if arg.startswith("dodge_adaptive_refresh=")]
+    direct = [arg for arg in args if arg.startswith("dodge_direct=")]
+    if any(a.startswith(("pcie=", "dodge_radio=", "bt=")) for a in args):
+        mac = [a for a in args if a.startswith("wifi_mac=")]
+        if (window != EXTENDED_WINDOW or not set(RADIO_ARGS.split()).issubset(args) or
+                not all(s in kernel for s in RADIO_MARKERS) or len(mac) != 1 or
+                not re.fullmatch(r"wifi_mac=[0-9a-f][26ae](?::[0-9a-f]{2}){5}", mac[0]) or
+                any(a.startswith(("lowdma=", "lowdma_mb=", "pcie_bdf=", "wifi_join=", "net_wireless=")) for a in args)):
+            raise ValueError("radio requires the PJZ110 Peach v2 kernel, Ganges and loader-provided DMA")
+    if any(a.startswith("dodge_camera_id=") for a in args) and (
+            "dodge_camera_id=1" not in args or window != EXTENDED_WINDOW or b"dodge: main camera GPIO115/116" not in kernel):
+        raise ValueError("camera identification requires the PJZ110 main camera probe")
+    if direct and (direct != ["dodge_direct=1"] or not refresh or "dl_max=1" not in args or
+                   any(a.startswith(("fb_diff=", "rec_", "touch_lat=")) for a in args) or
+                   not all(marker in kernel for marker in DIRECT_MARKERS)):
+        raise ValueError("direct display requires AA569 retirement support, adaptive refresh and no recording")
     if refresh:
         if (refresh != ["dodge_adaptive_refresh=1"] or window != EXTENDED_WINDOW or
                 "dodge_surface_hold=1" not in args or flips != ["fb_flip=2"] or
@@ -528,7 +562,11 @@ def main() -> int:
         renamed_option(parser, "--protect-frame-source", "--hold-surfaces", action="store_true",
                        help="Prevent reuse of a frame while it is being copied (double buffering only)")
         parser.add_argument("--adaptive-refresh", action="store_true",
-                            help="Try verified AA569 120 Hz and LTPO self-refresh (16 GiB, double; protects frame sources)")
+                             help="Try verified AA569 120 Hz and LTPO self-refresh (16 GiB, double; protects frame sources)")
+        parser.add_argument("--direct-display", action="store_true",
+                            help="Try three zero-copy windows after AA569 qualification, with protected copy fallback")
+        parser.add_argument("--radio-mac", help="Enable the .402 Peach v2/Ganges helper with a local unicast Wi-Fi MAC")
+        parser.add_argument("--camera-id", action="store_true", help="Read the main camera ID and release the sensor")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -541,8 +579,8 @@ def main() -> int:
         window = window_bytes(args.window)
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
-        if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or
-             window == EXTENDED_WINDOW)
+        if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
+             args.radio_mac is not None or args.camera_id or window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
             ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
         if args.adaptive_refresh and (window != EXTENDED_WINDOW or args.display_buffering not in (None, "double")):
@@ -557,7 +595,8 @@ def main() -> int:
                 recover=recover, display=args.display or DEFAULT_DISPLAY,
                 display_buffering=(args.display_buffering or "double") if native else None,
                 gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
-                adaptive_refresh=args.adaptive_refresh,
+                adaptive_refresh=args.adaptive_refresh, direct_display=args.direct_display,
+                radio_mac=args.radio_mac, camera_id=args.camera_id,
             )
 
     if args.cmd == "build-payload":
