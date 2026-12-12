@@ -20,6 +20,8 @@ static struct {
 	uint32_t peak, automatic_hz;    /* demand may support a faster cadence than automatic transfers */
 	uint32_t boot_vsync, boot_auto;
 	bool mode2, changed, triggered, floor_set, failed, republish, slow_wake;
+	uint32_t moving_samples, early_counts;
+	bool overlap, launched_idle;
 	uint64_t sample_start, sample_flips;
 	uint32_t sample_count;
 } dodge_refresh;
@@ -195,6 +197,7 @@ dodge_restore_automatic(void)
 		dodge_refresh.sample_start = 0;
 	}
 	flip.needStart = false;
+	dodge_refresh.overlap = dodge_refresh.launched_idle = false;
 	dodge_refresh.triggered = false;
 	return true;
 }
@@ -253,6 +256,29 @@ dodge_tx_idle(void)
 	    !(dcs_rd(DSI_STATUS) & (DSI_STATUS_DMA_BUSY | DSI_STATUS_MDP_BUSY));
 }
 
+/* Sun's command encoder signals retire on WR_PTR, but waits for TX_COMPLETE
+ * before the next kickoff. Only use the spare while this particular transfer
+ * is demonstrably reading the other slot. A pointer at the last row is stale. */
+static uint32_t
+dodge_active_line(void)
+{
+	uint32_t line = flip_rd(dodge_write_line);
+	if (!line || line >= flip.rows || !dodge_flip.pending || dodge_flip.target != (unsigned)flip.shown ||
+	    (dcs_rd(DSI_STATUS) & (DSI_STATUS_MDP_BUSY | DSI_STATUS_DMA_BUSY)) != DSI_STATUS_MDP_BUSY ||
+	    (flip_rd(dodge_auto_reg) & FLIP_AUTOREFRESH_ENABLE) ||
+	    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) || !dodge_sources_match()) return 0;
+	return line;
+}
+
+static bool
+dodge_writer_advancing(void)
+{
+	uint32_t line = dodge_active_line();
+	if (!line) return false;
+	IODelay(15);
+	return dodge_active_line() > line;
+}
+
 /* Wait past the transition before establishing a quiet baseline. A counter
  * that keeps ticking without link activity cannot acknowledge a flip. */
 static unsigned
@@ -292,6 +318,8 @@ dodge_boot_transfer(const char *stage, unsigned index, unsigned candidates = 0)
 	for (unsigned i = 0; i < 20 && !(dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY); i++) IOSleep(1);
 	if (!(dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY)) return dodge_demand_failure("no DSI start", index);
 	IOSleep(3); /* native transfer is ~6.9 ms; poll only the tail */
+	bool advancing = !candidates && dodge_writer_advancing();
+	bool counted = advancing && dodge_counter(1) - dodge_flip.before[1] == 1;
 	if (!dodge_dsi_idle(10000)) return dodge_demand_failure("DSI busy", index);
 	for (unsigned i = 0; i < 40; i++) {
 		uint32_t a = dcs_frames() - panel, b = flip_rd(dodge_mdp_frames) - mdp;
@@ -302,6 +330,8 @@ dodge_boot_transfer(const char *stage, unsigned index, unsigned candidates = 0)
 		bool valid = dodge_flip.use_mdp ? b == 1 : a == 1 && (!candidates || (candidates & 1));
 		if (valid && dodge_tx_idle() && flip_taken(0, false)) {
 			if (candidates) IOLog("dodge: AA569 demand counter %s\n", dodge_flip.use_mdp ? "MDP" : "INTF");
+			if (advancing) dodge_refresh.moving_samples++;
+			if (counted) dodge_refresh.early_counts++;
 			return true;
 		}
 		IODelay(25);
@@ -474,6 +504,9 @@ dodge_refresh_start(void)
 	}
 	if (dodge_enable_self_refresh() || dodge_fixed_demand()) {
 		dodge_refresh.peak = 120;
+		dodge_refresh.overlap = dodge_refresh.moving_samples >= 24 && !dodge_flip.use_mdp;
+		IOLog("dodge: AA569 write progress %u, early counts %u, overlap %u\n",
+		    dodge_refresh.moving_samples, dodge_refresh.early_counts, (unsigned)dodge_refresh.overlap);
 	} else {
 		bool restored = dodge_restore_automatic();
 		if (restored && dodge_refresh.floor_set && !dodge_refresh.failed && dodge_dsi_idle(10000) &&

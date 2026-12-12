@@ -677,27 +677,26 @@ static bool gDodgeProtectFrameSource;""",
         """\t\tfSwapSurfaces[slot][layer] = sid == 0 ? NULL :
 \t\t    (gDodgeProtectFrameSource ? MiniIOSurfaceAcquireDisplay(sid) : MiniIOSurfaceCopy(sid));""",
     )
-    # show() has four completion paths, including GPU and latch timeouts.
-    # On this path the presenter releases every layer outside both framebuffer
-    # locks, then frees exactly one queue slot regardless of how show() exited.
+    # With protected sources, release the layers outside both framebuffer
+    # locks, then free exactly one queue slot on every exit. The native path
+    # can do this as soon as its private copy has passed the stamp check.
     text = cpp.read_text(encoding="utf-8")
     before, body = text.split("\nIOMobileFramebuffer::show(", 1)
     if body.count("finishSwapLocked();") != 4:
         raise RuntimeError("Unexpected display completion paths")
     body = body.replace("finishSwapLocked();", "if (!gDodgeProtectFrameSource) finishSwapLocked();")
     cpp.write_text(before + "\nIOMobileFramebuffer::show(" + body, encoding="utf-8")
+    replace_once(cpp, "\tvoid show(const uint8_t * swap, MiniIOSurface ** surfaces);",
+                 """\tvoid show(const uint8_t * swap, MiniIOSurface ** surfaces, bool &released);
+\tvoid releaseDodgeFrame(MiniIOSurface **surfaces);
+\tvoid discardDodgeFrame(void);""")
+    replace_once(cpp, "IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)",
+                 "IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool &released)")
     replace_once(
         pacing, "\t\t\tshow(swap, surfaces);",
-        """\t\t\tshow(swap, surfaces);
-\t\t\tif (gDodgeProtectFrameSource) {
-\t\t\t\tfor (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-\t\t\t\t\tMiniIOSurfaceReleaseDisplay(surfaces[layer]);
-\t\t\t\t\tsurfaces[layer] = NULL;
-\t\t\t\t}
-\t\t\t\tIOLockLock(fSwapLock);
-\t\t\t\tfinishSwapLocked();
-\t\t\t\tIOLockUnlock(fSwapLock);
-\t\t\t}""",
+        """\t\t\tbool released = false;
+\t\t\tshow(swap, surfaces, released);
+\t\t\tif (gDodgeProtectFrameSource && !released) releaseDodgeFrame(surfaces);""",
     )
     # GPU waits drop gGPULock to let other submissions proceed. Retain the
     # actual fence waited for, not whatever is current after the wait.
@@ -765,26 +764,12 @@ MiniIOSurfaceWaitForFrame(MiniIOSurface *surface, uint64_t milliseconds, DodgeFr
 \t\t\tuint32_t latest = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
 \t\t\tuint32_t seed = __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE);
 \t\t\tif (latest == stamps[layer].fence && seed == stamps[layer].seed) continue;
-\t\t\t/* The row hashes and the off-screen slot may describe different
-\t\t\t * generations. Force a complete copy before that slot can flip. */
-\t\t\tflip.drew = false;
-\t\t\tflip.stale0 = 0;
-\t\t\tflip.stale1 = (int32_t)flip.rows;
-\t\t\tflip.band0 = INT32_MAX;
-\t\t\tflip.band1 = INT32_MIN;
-\t\t\tfRowHashRows = fWholeFrames = fUnhashed = 0;
-\t\t\tfBufferSeq[flip.shown ^ 1] = 0;
-\t\t\tfAllChangedSeq = ++fRowSeq;
-\t\t\tfIslandFresh = false;
 \t\t\tstatic unsigned dropped;
 \t\t\tif (++dropped <= 4 || (dropped & (dropped - 1)) == 0) {
 \t\t\t\tIOLog("dodge: frame source changed #%u swap %u sid %u fence %u/%u seed %u/%u\\n",
 \t\t\t\t    dropped, swap_id, s->sid, stamps[layer].fence, latest, stamps[layer].seed, seed);
 \t\t\t}
-\t\t\tIOLockUnlock(fLock);
-\t\t\tIOLockLock(fSwapLock);
-\t\t\tfStatLost++;
-\t\t\tIOLockUnlock(fSwapLock);
+\t\t\tdiscardDodgeFrame();
 \t\t\treturn;
 \t\t}
 \t}
@@ -873,14 +858,138 @@ def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
     replace_once(cpp, "\t\treportFrameTimes();", "\t\treportFrameTimes();\n\t\tdodge_refresh_stats();")
     replace_once(cpp, '\tpublishModes();\n\tsetName("disp0");',
                  '\tdodge_refresh_stats();\n\tpublishModes();\n\tsetName("disp0");')
-    # At 120 Hz don't read the entire native image twice just to rediscover
-    # a full-screen swipe. Recheck periodically and after pauses. Keep the
-    # existing partial-update path for sparse frames, including a ticking clock.
+
+
+def patch_display_pipeline(iokit: Path, repo_root: Path) -> None:
+    """Overlap native copies with AA569 transfers without queueing another iOS surface."""
+    source = repo_root / "kernel/files/iokit/Kernel/DodgeDisplayPipeline.inc"
+    shutil.copy2(source, iokit / source.name)
+    cpp = iokit / "MiniIOMobileFramebuffer.cpp"
     rows = iokit / "MiniFramebufferRows.inc"
+    replace_once(cpp, '#include "MiniFramebufferPacing.inc"',
+                 '#include "DodgeDisplayPipeline.inc"\n#include "MiniFramebufferPacing.inc"')
+    # Report the time actually spent waiting in SwapEnd. The existing
+    # "swaps waited" statistic counts even a handoff that took a few us.
+    replace_once(cpp, "\tuint64_t        fSwapTime;",
+                 "\tuint64_t        fDodgeBlocked;\n\tuint64_t        fSwapTime;")
+    replace_once(cpp, "\tfStatHeld += fSwapsWaiting >= swapQueue();",
+                 """\tbool blocked = fSwapsWaiting >= swapQueue();
+\tuint64_t blocked_at = blocked && gDodgeProtectFrameSource ? mach_absolute_time() : 0;""")
+    replace_once(cpp, "\t\t\tfStatLost++;                    /* (the GPU has stopped answering:",
+                 """\t\t\tfStatHeld++;
+\t\t\tif (blocked_at) fDodgeBlocked += mach_absolute_time() - blocked_at;
+\t\t\tfStatLost++;                    /* (the GPU has stopped answering:""")
+    replace_once(cpp, "\tunsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;",
+                 """\tfStatHeld += blocked;
+\tif (blocked_at) fDodgeBlocked += mach_absolute_time() - blocked_at;
+\tunsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;""")
+    replace_once(cpp, "\t\tunsigned different;",
+                 """\t\tunsigned different;
+\t\tIOLockLock(fSwapLock);
+\t\tuint32_t held = fStatHeld, lost = fStatLost, late = fStatSwapsLate;
+\t\tuint64_t blocked = fDodgeBlocked;
+\t\tfStatHeld = fStatLost = fStatSwapsLate = 0;
+\t\tfDodgeBlocked = 0;
+\t\tIOLockUnlock(fSwapLock);""")
+    replace_once(cpp, "\t\t    fStatHeld, fStatLost, fStatSwapsLate);", "\t\t    held, lost, late);")
+    replace_once(cpp, "\n\t\tfStatSwapsLate = 0;\n", "\n")
+    replace_once(cpp, "\t\tfStatHeld = fStatLost = fStatOnBeat = 0;", "\t\tfStatOnBeat = 0;")
+    replace_once(cpp, "\twhile ((target = flip_target(fBase)) == NULL) {",
+                 """\tbool pipeline = protect && dodge_refresh.triggered && dodge_refresh.peak == 120 &&
+\t    fGraphics && !fRecBase && !fDiff && !gTouchLat && fSwapsShown >= 8 &&
+\t    surfaces[0] && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
+\t    surfaces[0]->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') &&
+\t    surfaces[0]->info.width == 1440 && surfaces[0]->info.height == 3168 &&
+\t    surfaces[0]->info.bytesPerElement == 4 && !surfaces[0]->info.planeCount;
+\tbool overlap = pipeline && dodge_spare_ready();
+\twhile ((target = overlap ? flip.va[flip.shown ^ 1] : flip_target(fBase)) == NULL) {""")
+    replace_once(cpp, "\tnoteLatch(copy_began);\n\tRowTiming row_timing = {};",
+                 """\tif (!overlap) noteLatch(copy_began);
+\tuint64_t rows_at = pipeline ? mach_absolute_time() : 0;
+\tRowTiming row_timing = {};""")
+    replace_once(cpp, "\tflip_present(swap_id);",
+                 """\tif (pipeline) {
+\t\tuint64_t cost = mach_absolute_time() - rows_at;
+\t\tdodge_pipeline.frames++;
+\t\tdodge_pipeline.acquire += rows_at - copy_began;
+\t\tdodge_pipeline.rows += cost;
+\t\tif (cost > dodge_pipeline.longest_rows) dodge_pipeline.longest_rows = cost;
+\t}
+\tif (overlap) {
+\t\t/* Only the private slot is needed from here. The previous display
+\t\t * transfer can drain in parallel with the next iOS submission. */
+\t\trecorded = NULL;
+\t\tuint64_t release_at = mach_absolute_time();
+\t\tIOLockUnlock(fLock);
+\t\treleaseDodgeFrame(surfaces);
+\t\treleased = true;
+\t\tIOLockLock(fLock);
+\t\tuint64_t tail = mach_absolute_time();
+\t\tdodge_pipeline.release += tail - release_at;
+\t\tdodge_pipeline.overlapped++;
+\t\tbool finished = dodge_finish_transfer(target);
+\t\tdodge_pipeline.tail += mach_absolute_time() - tail;
+\t\tif (!finished) {
+\t\t\tdodge_pipeline.missed++;
+\t\t\tdodge_refresh.overlap = false;
+\t\t\tIOLog("dodge: native overlap stopped, previous transfer unconfirmed\\n");
+\t\t\tdiscardDodgeFrame();
+\t\t\treturn;
+\t\t}
+\t\tnoteLatch(tail);
+\t}
+\tif (flip.drew && dodge_refresh.overlap) {
+\t\tdodge_refresh.launched_idle = pipeline && !flip.pending && !dodge_flip.pending && dodge_tx_idle();
+\t}
+\tflip_present(swap_id);""")
+    replace_once(cpp, "\tif (fGraphics) {\n\t\trecordFrame(swap, recorded,",
+                 "\tif (fGraphics && !released) {\n\t\trecordFrame(swap, recorded,")
+    replace_once(cpp, "\t\tdodge_refresh_stats();",
+                 "\t\tdodge_refresh_stats();\n\t\tdodge_report_pipeline(blocked, held);")
+
+    # One partition per helper, one rendezvous. Copy a changed row while
+    # it is hot, including rows changed since this particular slot's last
+    # use. Compare all rows so an identical swap never inflates the FPS.
+    replace_once(rows, "\tbool            filter, unscaled, allDirty, hashPhase, hashKnown, dpuScaleCopy, dpuScaleWhole;",
+                 """\tbool            filter, unscaled, allDirty, hashPhase, hashKnown, dpuScaleCopy, dpuScaleWhole;
+\tbool            nativeCopy;""")
+    replace_once(rows, "\t\tfRowHash[r] = h0;",
+                 """\t\tfRowHash[r] = h0;
+\t\tif (job->nativeCopy && (job->allDirty || fRowChanged[r] > job->bufferSeq)) {
+\t\t\tmemcpy(job->dstBase + (size_t)r * 5760, w, 5760);
+\t\t}""")
     replace_once(rows, "\tif (fWholeFrames >= 2 && fUnhashed < ROWS_UNHASHED) {",
-                 """\tbool moving = dodge_refresh.peak == 120 && job->unscaled && gap < 12000000ull &&
-\t    job->sw == 1440 && job->sh == 3168 && fWholeFrames >= 1;
-\tif ((moving || fWholeFrames >= 2) && fUnhashed < ROWS_UNHASHED) {""")
+                 """\tbool native = gDodgeProtectFrameSource && dodge_refresh.triggered && dodge_refresh.peak == 120 &&
+\t    flip.ready && fSwapsShown >= 8 && !job->dpuScaleCopy && !fIsland.h && !fRecBase && !gTouchLat &&
+\t    fPanelWidth == 1440 && fPanelHeight == 3168 && fRowBytes == 5760 &&
+\t    job->unscaled && !job->sx && !job->sy && !job->px0 && !job->py0 &&
+\t    job->sw == 1440 && job->sh == 3168 && job->stride >= 5760 &&
+\t    job->pixelFormat == FOURCC('B', 'G', 'R', 'A') && fBase == flip.va[flip.shown ^ 1];
+\tif (!native && fWholeFrames >= 2 && fUnhashed < ROWS_UNHASHED) {""")
+    replace_once(rows, "\tjob->hashKnown = known;",
+                 """\tjob->hashKnown = known;
+\tif (native) {
+\t\tjob->nativeCopy = true;
+\t\tjob->dstBase = fBase;
+\t\tjob->allDirty = !known || fAllChangedSeq > job->bufferSeq;
+\t\tdodge_pipeline.fused++;
+\t}""")
+    replace_once(rows, "\tif (!has_dirty_band) {\n\t\tfStatUnchanged++;",
+                 """\tif (!has_dirty_band) {
+\t\t/* Fusing may already have repaired rows left stale in the spare
+\t\t * by an earlier flip. Do not repair them again on every idle swap. */
+\t\tif (job.nativeCopy) {
+\t\t\tfBufferSeq[targetBuf] = fRowSeq;
+\t\t\tfLastBufSeqAfter = fRowSeq;
+\t\t}
+\t\tfStatUnchanged++;""")
+    replace_once(rows, "\tbool inline_draw = fThreads <= 1 || fDiff ||",
+                 """\tif (job.nativeCopy) {
+\t\tfBufferSeq[targetBuf] = fRowSeq;
+\t\tfLastBufSeqAfter = fRowSeq;
+\t\treturn;
+\t}
+\tbool inline_draw = fThreads <= 1 || fDiff ||""")
 
 
 def patch_native_display(iokit: Path, repo_root: Path) -> None:
@@ -891,7 +1000,7 @@ def patch_native_display(iokit: Path, repo_root: Path) -> None:
     replace_once(flip, "static void\nflip_note_taken(void)",
                  '#include "DodgeDisplayBuffering.inc"\n\nstatic void\nflip_note_taken(void)')
     # Both the polling loop and the final read after a timeout must confirm
-    # the address change and the panel counter before reusing either slot.
+    # the address change and the panel counter before a new submission.
     for indent in ("\t\t", "\t"):
         prefix = "\n" + indent + "if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0"
         replace_once(flip, prefix + ") {", prefix + " && dodge_flip_latched()) {")
@@ -941,6 +1050,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
     patch_ui_surface_layout(iokit, repo_root)
     patch_frame_source_protection(iokit)
     patch_adaptive_refresh(iokit, repo_root)
+    patch_display_pipeline(iokit, repo_root)
     # With no boot-time recording, the runtime arm path allocates on demand.
     replace_once(cpp, "\t} else if (ensureRecBuffer(96)) {",
                  "\t} else if (!platform_is_dodge() && ensureRecBuffer(96)) {")

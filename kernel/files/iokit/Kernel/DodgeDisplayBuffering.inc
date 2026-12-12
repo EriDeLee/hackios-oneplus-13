@@ -44,19 +44,26 @@ dodge_begin_flip(int which)
 }
 
 static bool
+dodge_sources_match(void)
+{
+	uint64_t pa = flip.pa[dodge_flip.target];
+	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+		if ((flip.pipes & (1u << p)) &&
+		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR) != pa + flip.offset[p]) return false;
+	}
+	return true;
+}
+
+static bool
 dodge_flip_latched(void)
 {
 	if (!dodge_flip.pending) return true;
 	for (unsigned n = 1; n <= 2; n++) {
 		if ((dodge_flip.intfs & (1u << n)) && dodge_counter(n) == dodge_flip.before[n]) return false;
 	}
-	uint64_t pa = flip.pa[dodge_flip.target];
-	for (unsigned p = 0; p < FLIP_PIPES; p++) {
-		if ((flip.pipes & (1u << p)) &&
-		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR) != pa + flip.offset[p]) return false;
-	}
+	if (!dodge_sources_match()) return false;
 	dodge_flip.pending = false;
-	loader_set_scanout_pa(pa);
+	loader_set_scanout_pa(flip.pa[dodge_flip.target]);
 	return true;
 }
 

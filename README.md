@@ -358,7 +358,7 @@ demand test exited before the first burst completed. The driver restored
 of interaction (44.26 FPS). WinUSB uploaded the same 41 system blocks in
 58.73 seconds, down from 133.26 seconds with file staging.
 
-### R13 display handoff and buffer reuse (pending device verification)
+### R13 display handoff and buffer reuse
 
 The driver waits for two sync edges and an idle link after disabling
 automatic transfers. It checks which counters stay still for 35 ms, then
@@ -374,6 +374,35 @@ is available. The idle pool still tops out at 160 MiB. The driver tries the
 original size if the larger allocation fails. `dodge: display targets`
 reports reuse, new allocations and their slowest duration separately from
 the system-wide GPU statistics.
+
+Run 27 drained one outstanding automatic transfer. The panel link then
+completed three 24-transfer bursts in 198.660, 198.616 and 198.639 ms,
+including one after idle. SpringBoard reported a 120 Hz mode. The first
+eight interaction windows had 1912 confirmed frames in 41.96 s (45.57 FPS,
+up from 44.26 in R12), with no perceptible improvement. Even a later
+five-second sample with no gaps above 90 ms had 418 new frames in 5.008 s
+(83.47 FPS); 361 of 420 submissions had to wait for the previous one.
+
+### R14 native presentation (pending device verification)
+
+The panel transfer took 6.88 ms in R13. Waiting until the end of a transfer
+before starting a copy would leave only 1.45 ms before the next 120 Hz
+refresh. As in the stock [Sun command encoder](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/display-drivers/msm/sde/sde_encoder_phys_cmd.c#L2333-L2398),
+the [OnePlus presenter](kernel/files/iokit/Kernel/DodgeDisplayPipeline.inc)
+distinguishes a transfer in progress from a completed transfer. It can
+prepare the spare slot while both pipes read the other slot. It checks
+the source generation before releasing it to iOS and requires a completed
+transfer before submitting the prepared slot. The native BGRA path compares
+and copies rows in one pass, including stale rows in the spare.
+
+`dodge: AA569 write progress` reports how many startup transfers showed
+an advancing write pointer and whether overlap qualified. `dodge: native
+pipeline` separates acquiring the spare, processing rows, releasing the
+source and waiting for the previous transfer to finish. The last field
+measures the producer's average wait when the queue was full. For a desktop
+test, swipe between home pages continuously for 30 s. Use consecutive
+`dodge: refresh target` **new frames / elapsed time** and frame intervals
+to evaluate sustained animation, separate from app launches and idle.
 
 ### Camera bring-up
 
