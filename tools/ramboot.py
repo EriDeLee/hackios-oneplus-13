@@ -64,6 +64,8 @@ SCALED_SIZES = {"large": (1200, 2640), "larger": (1080, 2376)}
 DEFAULT_DISPLAY = "native-4x"
 DISPLAY_MODES = (DEFAULT_DISPLAY, "native", *SCALED_SIZES)
 NATIVE_UI_ARG = "dodge_ui_scale=4"
+SCANOUT_MODES = {"single": 0, "probe": 1, "double": 2}
+SCANOUT_MARKER = b"dodge: native double buffer active"
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
 BASE_CMDLINE = (
@@ -94,13 +96,18 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
 
 
 def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
-                    recover: bool = False, display: str = DEFAULT_DISPLAY) -> str:
+                    recover: bool = False, display: str = DEFAULT_DISPLAY, scanout: str | None = None) -> str:
     # No register tracing on submissions or 20-second observation loop at boot.
     cmdline = BASE_CMDLINE.format(speed=7 if adaptive else 1)
     cmdline += " adreno8_pause=0 adreno8_watch=0"
     # On dodge only the SMMU table walker advertises dma-coherent. Use the
     # driver's explicit synchronization path for the recovery experiment.
-    cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
+    if scanout is not None:
+        if not (adaptive and rebalance and recover and window == MAX_WINDOW and display == "native-4x"):
+            raise ValueError("adaptive-display requires native-4x and a 14 GiB window (--window 380000000)")
+        cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs=0 fb_flip={SCANOUT_MODES[scanout]}"
+    else:
+        cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
     cmdline += " vm_compressor_codec=1"
     if window == MAX_WINDOW:
         # The extra GiB of physical mapping also costs a GiB of kernel VA.
@@ -242,6 +249,17 @@ def build_xnup_payload(
             raise ValueError("dodge_kmem requires a dodge kernel with the resident memory patch")
     if "gpu_recover=1" in args and b"GPU recovery completed; submissions resumed" not in kernel:
         raise ValueError("kernel lacks the Adreno recovery path")
+    flips = [arg for arg in args if arg.startswith("fb_flip=")]
+    if flips:
+        if len(flips) != 1 or flips[0] not in {f"fb_flip={n}" for n in SCANOUT_MODES.values()}:
+            raise ValueError("expected a single fb_flip=0, 1 or 2")
+        if flips != ["fb_flip=0"]:
+            if (scales != [NATIVE_UI_ARG] or [a for a in args if a.startswith("fb_dcs=")] != ["fb_dcs=0"]
+                    or any(a.startswith(("fb_dim=", "fb_dpu_scale=", "fb_idle_probe="))
+                           and not a.endswith("=0") for a in args)):
+                raise ValueError("guarded scanout needs native-4x, fb_dcs=0 and no other display overrides")
+            if SCANOUT_MARKER not in kernel:
+                raise ValueError("kernel lacks guarded dodge scanout")
     add("kernel", kernel)
     add("ramdisk", root_apfs_path.read_bytes())
     if cmdline:
@@ -388,8 +406,10 @@ def main() -> int:
                             help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
         opts = parser.add_mutually_exclusive_group()
         opts.add_argument("--cmdline", default=DEFAULT_CMDLINE, help="Complete custom XNU boot arguments")
-        opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem", "adaptive-recover"),
-                          help="adaptive-recover adds explicit GPU cache synchronization and Adreno recovery to adaptive-kmem")
+        opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem", "adaptive-recover", "adaptive-display"),
+                          help="adaptive-display uses native 4x, direct GPU imports, recovery and guarded scanout")
+        parser.add_argument("--scanout", choices=SCANOUT_MODES,
+                            help="adaptive-display only: single, probe (inspect DPU), or double (default)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -398,11 +418,15 @@ def main() -> int:
         window = window_bytes(args.window)
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
+        if args.scanout and args.profile != "adaptive-display":
+            ap.error("--scanout requires --profile adaptive-display")
         if args.profile:
-            recover = args.profile == "adaptive-recover"
+            native = args.profile == "adaptive-display"
+            recover = native or args.profile == "adaptive-recover"
             args.cmdline = desktop_cmdline(window, args.profile != "desktop",
                                            rebalance=recover or args.profile == "adaptive-kmem",
-                                           recover=recover, display=args.display or DEFAULT_DISPLAY)
+                                           recover=recover, display=args.display or DEFAULT_DISPLAY,
+                                           scanout=(args.scanout or "double") if native else None)
 
     if args.cmd == "build-payload":
         build_xnup_payload(

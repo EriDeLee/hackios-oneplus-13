@@ -415,7 +415,10 @@ jobs:
             grep -aq "ramfs: file page allocation failed, kr=" "$kernel"
             grep -aq "page-table allocation failed, kr=" "$kernel"
             grep -aq "dodge: GPU allocation recovery" "$kernel"
-            grep -aq "dodge first GPU error" "$kernel"
+            grep -aq "dodge GPU and display records" "$kernel"
+            grep -aq "dodge: display exit" "$kernel"
+            grep -aq "dodge: native double buffer active" "$kernel"
+            grep -aq "dodge: presentation gaps" "$kernel"
             grep -aq "dodge: GPU leaf" "$kernel"
             grep -aq "dodge: GPU recovery failed" "$kernel"
             cp "$kernel" "$dist/xnu12377-dodge.bin"
@@ -440,6 +443,8 @@ jobs:
           {
             git -C "$K" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-metal.patch"
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-widgets.patch"
+            git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-air-draw.patch"
+            cp "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-mesa-cache.patch" "$U/tools/mesa/rebase-26/zz-dodge-cache.patch"
             for target in hello_dyn input26-service libannibale.dylib \
                 libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
                 libannibale-app.dylib libannibale-tweaks.dylib \
@@ -508,6 +513,7 @@ jobs:
             export PATH="$AIR_VENV:$AIR_BISON:$PATH" PYTHONHASHSEED=0
             ln -sfn "$(xcrun --find ld)" "$K/xnu-deps/host/bin/ld64"
             (cd "$U" && PREPARE=1 REBASE=26 VERSION=26.2.5 SHA256="$MESA_SHA" bash tools/mk-mesa.sh)
+            grep -Fq 'size >= (8u << 20)' "$K/xnu-deps/build/mesa/mesa-26.2.5/src/freedreno/drm/freedreno_bo_cache.c"
             python3 tools/k90auto/setup-mesa-arm64e.py
             python3 tools/k90auto/build-air.py
             cp "$K/out/ios26-resume/bbmetal-device/libannibaleair.dylib" "$dist/"
@@ -531,9 +537,13 @@ jobs:
                   actual = struct.unpack("<III", f.read(12))
               assert actual == (0xfeedfacf, 0x0100000c, 0x00000000), (p, actual)
           record = json.loads((d / "air-build-record.json").read_text())
+          air = (d / "libannibaleair.dylib").read_bytes()
+          # The local symbol _fd_perf_batch_cuts may still exist. Reject the
+          # unprefixed string used by the expensive dynamic lookup in R8.
+          assert b"\0fd_perf_batch_cuts\0" not in air, "draw-time symbol lookup still present"
           assert hashlib.sha256(header.read_bytes()).hexdigest() == record[
               "tree_sha256:air_metal_reflection.h"], "Metal/AIR reflection headers differ"
-          assert hashlib.sha256((d / "libannibaleair.dylib").read_bytes()).hexdigest() == record[
+          assert hashlib.sha256(air).hexdigest() == record[
               "library_sha256"], "AIR artifact differs from signed build record"
           PY
             du -sh "$tree" "$K/xnu-deps/build/mesa"

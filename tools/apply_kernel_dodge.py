@@ -19,7 +19,7 @@ Changes made (all strictly preserving K90 behavior on `annibale` while isolating
    - Swap volume-up (PON RESIN 0x40) and volume-down (PM8550 SID1 GPIO6 0x18d active-low) on `dodge`.
    - Split observer reads to <= 4 bytes on `dodge`; require exact PPID and EE0 owner; map 4 MiB chnls window and configure missing GPIO6 input/pull-up/enable via opcode 0 if needed.
 6. Display (`MiniIOMobileFramebuffer.cpp`, `MiniFramebufferFlip.inc`, `MiniFramebufferUserClient.inc`):
-   - On `dodge`: inherit GOP resolution (1440x3168) when `fbwidth`/`fbheight` are not explicitly overridden, disable K90 flip/dim/DCS (`fb_dcs=4`) path, and skip Goodix display power hook.
+   - On `dodge`: inherit native GOP geometry. An explicit fb_flip can opt into guarded native scanout without K90 scaling, dimming or panel commands.
 7. Resident RAM boot: opt-in zone VA sizing, allocator failure codes and an out-of-memory return for signature storage.
 8. Preserve 39-bit GPU addresses during TLB invalidation, serialize health checks and retain fault/recovery evidence.
 """
@@ -42,11 +42,12 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
     # Apply after the K90 zalloc change. The file/GPU drivers are overlaid
     # from xnu/files after the Apple patches, so edit those sources directly.
     patches = kdir / "xnu26" / "patches"
-    name = "dodge-kmem.patch"
-    source = repo_root / "kernel" / "patches" / name
-    (patches / name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    names = ("dodge-kmem.patch", "dodge-display-exit.patch")
+    for name in names:
+        source = repo_root / "kernel" / "patches" / name
+        (patches / name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     last = "90-bsd%netinet%raw_ip.c.patch\n"
-    replace_once(patches / "series", last, last + name + "\n")
+    replace_once(patches / "series", last, last + "".join(n + "\n" for n in names))
 
     bsd = kdir / "xnu" / "files" / "bsd"
     replace_once(
@@ -243,7 +244,94 @@ AnnibaleGPUUserClient::start(IOService * provider)""",
         """\tif (request->fence == 0 && !slotIsolated) {
 \t\tif (!gGPUReported) adreno8_say("dodge: GPU terminal: no fence after recovery\\n");""",
     )
+    patch_display_memory(memory)
     patch_gpu_evidence(xfiles, repo_root)
+
+
+def patch_display_memory(memory: Path) -> None:
+    # On PJZ110 md0 occupies over 10 GiB. Limit idle reuse, never live
+    # buffers. Mesa hands large targets back without its own 3-second cache.
+    replace_once(
+        memory,
+        "#define GPU_KEPT_BYTES          (256ull << 20)",
+        """#define GPU_KEPT_BYTES          (256ull << 20)
+#define DODGE_LARGE_TARGET     (8ull << 20)
+extern "C" uint32_t memorystatus_get_available_page_count(void);
+
+static uint64_t
+dodgeKeptBudget(void)
+{
+\tif (!annibale_platform_is_dodge()) return GPU_KEPT_BYTES;
+\tuint64_t available = (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE;
+\t/* Leave room for a burst of four 40 MiB targets above the 344 MiB
+\t * idle-trim threshold observed with the resident 14 GiB window. */
+\tif (available < (384ull << 20)) return 0;
+\treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
+}""",
+    )
+    replace_once(memory, "\tif (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 ||",
+                 """\tuint64_t budget = dodgeKeptBudget();
+\tif (gGPUKeep == 0 || size > budget || size > GPU_KEPT_BYTES / 4 ||""")
+    replace_once(memory, "\t\tif (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {",
+                 "\t\tif (place != NULL && fKeptBytes + size <= budget) {")
+    replace_once(
+        memory,
+        "\tstruct gpu_kept * found = NULL;\n\tuint64_t old;",
+        """\t/* Reuse a just-retired target before wiring another full frame. */
+\tif (size >= DODGE_LARGE_TARGET && fLeftCount && annibale_platform_is_dodge()) {
+\t\treap(&garbage, GPU_REAP_SUBMIT_BUDGET);
+\t\tif (gGPUReported || !annibale_gpu_ready()) {
+\t\t\tioUnlock(io, acq);
+\t\t\tgpuGarbageFlush(&garbage);
+\t\t\treturn kIOReturnNotReady;
+\t\t}
+\t}
+\tstruct gpu_kept * found = NULL;
+\tuint64_t old;""",
+    )
+    # A concurrent return, or the reap above, can be newer than this
+    # request. Unsigned subtraction would expire the very entry we want.
+    replace_once(memory, "k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET",
+                 "k->memory != NULL && began > k->since && began - k->since > old && expired < GPU_EXPIRE_BUDGET")
+    # Only after a cache miss, before the old allocation path drops
+    # gGPULock and flushes garbage. Do not wait on in-flight work or move
+    # an object into another client. Drop at most one bounded batch.
+    replace_once(
+        memory,
+        """\tioUnlock(io, acq);
+\tgpuGarbageFlush(&garbage);
+\t/*
+\t * Memory of the buffer's own""",
+        """\tif (size >= DODGE_LARGE_TARGET && dodgeKeptBudget() < (96ull << 20)) {
+\t\tuint64_t trimmed = 0;
+\t\tfor (unsigned i = 0; i < GPU_CLIENTS && trimmed < size; i++) {
+\t\t\tAnnibaleGPUUserClient *c = gGPUClients[i];
+\t\t\tif (!c || !c->fKeptBytes) continue;
+\t\t\tfor (unsigned j = 0; j < GPU_KEPT && trimmed < size &&
+\t\t\t    garbage.memory_count < GPU_GARBAGE_CAP; j++) {
+\t\t\t\tstruct gpu_kept *k = &c->fKept[j];
+\t\t\t\tif (!k->memory || k->size < DODGE_LARGE_TARGET) continue;
+\t\t\t\tuint64_t bytes = k->size;
+\t\t\t\tif (!c->dropKept(k, &garbage)) {
+\t\t\t\t\tioUnlock(io, acq);
+\t\t\t\t\tgpuGarbageFlush(&garbage);
+\t\t\t\t\treturn kIOReturnNotReady;
+\t\t\t\t}
+\t\t\t\ttrimmed += bytes;
+\t\t\t}
+\t\t}
+\t}
+\tioUnlock(io, acq);
+\tgpuGarbageFlush(&garbage);
+\t/*
+\t * Memory of the buffer's own""",
+    )
+    submit = memory.with_name("AnnibaleGPUSubmit.inc")
+    replace_once(submit, '\t\t    "%u buffers, %llu MB; %u completion interrupts\\n",',
+                 '\t\t    "%u buffers, %llu MB; %u completion interrupts; client %d, pending %u, kept %llu MiB\\n",')
+    replace_once(submit, "\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen);",
+                 """\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen,
+\t\t    fPid, fLeftCount, fKeptBytes >> 20);""")
 
 
 def patch_gpu_evidence(xfiles: Path, repo_root: Path) -> None:
@@ -323,12 +411,84 @@ def patch_gpu_evidence(xfiles: Path, repo_root: Path) -> None:
 \t\t\tconst char *line = dodge_gpu_log_line(i);
 \t\t\tif (line == NULL) break;
 \t\t\tif (!*line) continue;
-\t\t\tif (!header) loader_log_puts("\\n--- dodge first GPU error ---\\n");
+\t\t\tif (!header) loader_log_puts("\\n--- dodge GPU and display records ---\\n");
 \t\t\theader = true;
 \t\t\tloader_log_puts(line);
 \t\t}
 \t\tloader_log_append_msgbuf();""",
     )
+
+
+def patch_native_display(iokit: Path, repo_root: Path) -> None:
+    cpp = iokit / "MiniIOMobileFramebuffer.cpp"
+    flip = iokit / "MiniFramebufferFlip.inc"
+    source = repo_root / "kernel/files/iokit/Kernel/DodgeScanout.inc"
+    shutil.copy2(source, iokit / source.name)
+    replace_once(flip, "static void\nflip_note_taken(void)",
+                 '#include "DodgeScanout.inc"\n\nstatic void\nflip_note_taken(void)')
+    # Both the polling loop and the final read after a timeout must confirm
+    # the address change and the panel counter before reusing either slot.
+    for indent in ("\t\t", "\t"):
+        prefix = "\n" + indent + "if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0"
+        replace_once(flip, prefix + ") {", prefix + " && dodge_flip_latched()) {")
+    replace_once(flip, "\t\tflip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);\n\t}",
+                 "\t\tflip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);\n\t}\n\tdodge_begin_flip(which);")
+    replace_once(flip, "\tdpu_scale_report_scanout(flip.pa[which]);",
+                 "\tif (!dodge_flip.intfs) dpu_scale_report_scanout(flip.pa[which]);")
+    replace_once(
+        flip,
+        "static void\nflip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)\n{\n\tuint64_t b;",
+        """extern "C" bool annibale_platform_is_dodge(void);
+
+static void
+flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+{
+\tuint64_t b;
+
+\tif (annibale_platform_is_dodge()) {
+\t\tif (gDcs || gDim || gDpuScale || gFBIdleProbe || vinfo.v_width != 1440 ||
+\t\t    vinfo.v_rowbytes != 5760 || !dodge_scanout(fb, fbBase, bytes, rows)) {
+\t\t\tIOLog("MiniIOMobileFramebuffer: dodge Phase 1: keeping GOP framebuffer (flip/dim/dcs off)\\n");
+\t\t}
+\t\treturn;
+\t}""",
+    )
+    # Hardware pacing replaces the independent software delay only once the
+    # guarded flip is live. A timed-out latch must not spin the presenter
+    # forever (with a one-entry queue, fSwapsWaiting cannot exceed one).
+    replace_once(cpp, "\tif (gOnTheBeat) {", "\tif (gOnTheBeat && !dodge_flip.intfs) {")
+    replace_once(cpp, "\t\tif (refresh_failed || fSwapsWaiting > 1) {",
+                 "\t\tif (dodge_flip.intfs || refresh_failed || fSwapsWaiting > 1) {")
+    replace_once(cpp, "\tif (unfinished && !gpu_up) {",
+                 """\tif (unfinished && dodge_flip.intfs && gpu_up) {
+\t\t/* A partially rendered surface must never reach a scanout slot. */
+\t\tIOLockLock(fSwapLock);
+\t\tfStatLost++;
+\t\tfinishSwapLocked();
+\t\tIOLockUnlock(fSwapLock);
+\t\treturn;
+\t}
+\tif (unfinished && !gpu_up) {""")
+    # With no boot-time recording, the runtime arm path allocates on demand.
+    replace_once(cpp, "\t} else if (ensureRecBuffer(96)) {",
+                 "\t} else if (!annibale_platform_is_dodge() && ensureRecBuffer(96)) {")
+    # The existing interval histogram excludes every gap >= 90 ms. Keep
+    # those wall-clock gaps visible even for a completely stalled window.
+    replace_once(cpp, "\tuint64_t        fLastFrame;",
+                 "\tuint64_t        fDodgeMaxGap, fDodgeGapTime;\n\tuint64_t        fLastFrame;")
+    replace_once(cpp, "\t\t\tbool counted = fLastFrameRefresh != 0 && refreshes > 0 && refreshes <= 240;",
+                 "\t\t\tbool counted = !dodge_flip.intfs && fLastFrameRefresh != 0 && refreshes > 0 && refreshes <= 240;")
+    replace_once(cpp, "\t\t\t\tfFramePauses++;",
+                 """\t\t\t\tfFramePauses++;
+\t\t\t\tfDodgeGapTime += nanos;
+\t\t\t\tif (nanos > fDodgeMaxGap) fDodgeMaxGap = nanos;""")
+    replace_once(cpp, "\tfFramePauses = fFrameLongest = 0;",
+                 """\tif (fFramePauses && annibale_platform_is_dodge()) {
+\t\tIOLog("dodge: presentation gaps >=90ms (includes idle): %u, total %llu ms, longest %llu ms\\n",
+\t\t    fFramePauses, fDodgeGapTime, fDodgeMaxGap);
+\t}
+\tfDodgeGapTime = fDodgeMaxGap = 0;
+\tfFramePauses = fFrameLongest = 0;""")
 
 
 def main() -> int:
@@ -1142,28 +1302,7 @@ annibale_buttons_init(void)
 \tif (!annibale_platform_is_dodge() && gFBScale != 0 && gFBScale != kFBDefaultScale) {""",
     )
 
-    flip_inc = iokit / "MiniFramebufferFlip.inc"
-    replace_once(
-        flip_inc,
-        """static void
-flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
-{
-\tuint64_t b;
-
-\tif ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||""",
-        """extern "C" bool annibale_platform_is_dodge(void);
-
-static void
-flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
-{
-\tuint64_t b;
-
-\tif (annibale_platform_is_dodge()) {
-\t\tIOLog("MiniIOMobileFramebuffer: dodge Phase 1: keeping GOP framebuffer (flip/dim/dcs off)\\n");
-\t\treturn;
-\t}
-\tif ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||""",
-    )
+    patch_native_display(iokit, repo_root)
 
     uc_inc = iokit / "MiniFramebufferUserClient.inc"
     replace_once(

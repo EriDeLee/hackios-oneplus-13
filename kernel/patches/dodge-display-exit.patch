@@ -1,0 +1,32 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1756,6 +1756,28 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ 	proc_transend(p, 1);
+ 	proc_unlock(p);
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && CONFIG_MEMORYSTATUS
++	/* The exit reason is committed, the process lock is out of the way, and
++	 * the task's ledger is still available. No descriptions or user data. */
++	if (!strcmp(p->p_comm, "backboardd") || !strcmp(p->p_comm, "SpringBoard")) {
++		extern bool annibale_platform_is_dodge(void);
++		extern uint32_t memorystatus_get_available_page_count(void);
++		extern int adreno8_say(const char *, ...);
++		if (annibale_platform_is_dodge()) {
++			adreno8_say("dodge: display exit %s pid %d status %#x signal %d reason %u:%#llx "
++			    "jetsam %#x footprint %llu peak %llu limit %llu MiB available %llu MiB at %llu ticks\n",
++			    p->p_comm, proc_getpid(p), (unsigned)rv, (int)WTERMSIG(rv),
++			    exit_reason ? exit_reason->osr_namespace : 0u,
++			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL,
++			    (unsigned)jetsam_flags, (unsigned long long)get_task_phys_footprint(task) >> 20,
++			    (unsigned long long)get_task_phys_footprint_lifetime_max(task) >> 20,
++			    (unsigned long long)get_task_phys_footprint_limit(task) >> 20,
++			    ((unsigned long long)memorystatus_get_available_page_count() * PAGE_SIZE) >> 20,
++			    (unsigned long long)mach_absolute_time());
++		}
++	}
++#endif
++
+ 	proc_prepareexit(p, rv, perf_notify);
+ 
+ 	/* Last thread to terminate will call proc_exit() */

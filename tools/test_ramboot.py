@@ -110,6 +110,30 @@ class ResidentKernelTests(unittest.TestCase):
             self.assertEqual(self.build(profile, "380000000"),
                              self.build(profile, "380000000", "--display", "native-4x"))
 
+    def test_guarded_scanout_needs_new_kernel_and_native_geometry(self):
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"dodge: zone VA 12 GiB for resident md0\0"
+                                b"dodge: no memory for signature blob\0GPU recovery completed; submissions resumed\0")
+        with self.assertRaisesRegex(ValueError, "guarded dodge scanout"):
+            self.build("adaptive-display", "380000000")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"dodge: native double buffer active\0")
+        for window, options in (("340000000", []), ("380000000", ["--display", "large"]),
+                                ("380000000", ["--display", "native"])):
+            with self.subTest(window=window, options=options), self.assertRaisesRegex(ValueError, "requires native-4x"):
+                self.build("adaptive-display", window, *options)
+        control = self.build("adaptive-display", "380000000")
+        args = control[b"cmdline"][:-1].decode().split()
+        for arg in ("gpu_coherent=1", "gpu_recover=1", "dodge_kmem=1", "fb_dcs=0",
+                    "fb_flip=2", "dodge_ui_scale=4"):
+            self.assertEqual(args.count(arg), 1)
+        for name, mode in (("single", 0), ("probe", 1), ("double", 2)):
+            other = self.build("adaptive-display", "380000000", "--scanout", name)
+            self.assertEqual(other, {**control, b"cmdline": control[b"cmdline"].replace(
+                b"fb_flip=2", f"fb_flip={mode}".encode())})
+        for extra in ("fb_dim=1", "fb_dpu_scale=1", "fb_dcs=4", "fb_idle_probe=3", "fb_flip=1"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "scanout|fb_flip"):
+                self.invoke("build-payload", "--out", str(self.folder / "bad"), "--cmdline",
+                            "dodge_ui_scale=4 fb_dcs=0 fb_flip=2 " + extra)
+
     def test_native_scale_cannot_silently_downsample_or_use_a_legacy_loader(self):
         for extra in ("fbwidth=1200", "fbheight=2640", "fbscale=2", "fbpitch=460", "dodge_ui_scale=4"):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "native-4x"):

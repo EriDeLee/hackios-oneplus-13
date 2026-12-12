@@ -1,0 +1,93 @@
+diff --git a/tools/mesa/air/air_metal_render_draw.inc b/tools/mesa/air/air_metal_render_draw.inc
+--- a/tools/mesa/air/air_metal_render_draw.inc
++++ b/tools/mesa/air/air_metal_render_draw.inc
+@@ -36,11 +36,8 @@
+ 
+ static uint64_t draw_phase_us[6];
+-static void *draw_phase_identity;
+-static unsigned draw_phase_cuts_now, draw_phase_cuts_prev;
+ /* Vertices and indices walked in this window: the corner rounding is built out of geometry, so a
+  * per-draw cost that follows the vertex count is vertex work and one that does not is per-call
+  * overhead. */
+ static uint64_t draw_phase_verts;
+-static void *draw_phase_flush;
+ static unsigned draw_phase_count;
+ 
+@@ -68,26 +65,18 @@ draw_phase_done(uint64_t began)
+        * the lines this replaces stay comparable; the three that follow split it. The difference
+        * between `total` and the sum of the parts is the work this layer does around the driver's
+        * calls, which is what tells a Metal-side cost from a Mesa-side one. */
+-      if (draw_phase_identity == NULL) {
+-         /* Which function the pipe actually dispatches to. The driver's own fd_draw_vbo and
+-          * fd_context_flush are timed inside the pipe library, and both disagree with the time
+-          * spent at the call site, so naming the targets settles whether the difference is in the
+-          * driver, in a queue in front of it, or in a wrapper nobody has timed. */
+-         void *draw_symbol = dlsym(RTLD_DEFAULT, "fd_perf_draw_vbo_symbol");
+-         void *flush_symbol = dlsym(RTLD_DEFAULT, "fd_perf_context_flush_symbol");
++      /* The fd_perf_* symbols are private in the arm64e AIR image. Never
++       * enter dyld for diagnostics with the process-wide render lock held.
++       * R8 repeatedly stalled here on the 256th draw of a timing window. */
++      static bool measured;
++      if (!measured) {
+          uint64_t spin = 0, spin_was = 0;
+ 
+-         /* What one pair of clock reads costs, so a later reading of the three phases can be told
+-          * apart from the cost of the clock itself. */
++         measured = true;
+          for (unsigned i = 0; i < 256; i++) {
+             spin_was = draw_mark();
+             spin += draw_mark() - spin_was;
+          }
+-         printf("rwa draw_vbo: pipe %p %s the timed fd_draw_vbo (%p); flush %p %s the timed "
+-                "fd_context_flush (%p); clock pair adds %llu us over 256\n", draw_phase_identity,
+-                draw_phase_identity == draw_symbol ? "is" : "is not", draw_symbol,
+-                draw_phase_flush, draw_phase_flush == flush_symbol ? "is" : "is not",
+-                flush_symbol, (unsigned long long)spin);
+          /* Two reads a draw is the floor; six more are what the split adds. Above a microsecond a
+           * pair the marks would be the cost they are meant to measure, so they are dropped and the
+           * window carries the answer instead. */
+@@ -98,20 +87,14 @@ draw_phase_done(uint64_t began)
+          }
+       }
+-      {
+-         unsigned *cuts = dlsym(RTLD_DEFAULT, "fd_perf_batch_cuts");
+-
+-         draw_phase_cuts_now = cuts ? *cuts : 0;
+-      }
+       printf("rwa draw: 256 draws, checks %llu us, attachments+state %llu us, bindings "
+              "%llu us, draw %llu us, total %llu us; clear %llu, draw_vbo %llu, resolve %llu, "
+-             "batch cuts %u, verts %llu\n",
++             "verts %llu\n",
+               (unsigned long long)draw_phase_us[0], (unsigned long long)draw_phase_us[1],
+               (unsigned long long)draw_phase_us[2],
+               (unsigned long long)(draw_phase_us[3] + draw_phase_us[4] + draw_phase_us[5]),
+               (unsigned long long)whole,
+               (unsigned long long)draw_phase_us[3], (unsigned long long)draw_phase_us[4],
+-              (unsigned long long)draw_phase_us[5], draw_phase_cuts_now - draw_phase_cuts_prev,
++              (unsigned long long)draw_phase_us[5],
+               (unsigned long long)draw_phase_verts);
+-      draw_phase_cuts_prev = draw_phase_cuts_now;
+       draw_phase_verts = 0;
+       for (unsigned i = 0; i < 6; i++)
+@@ -467,8 +450,4 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * the textures under it.
+     */
+-   if (draw_phase_identity == NULL) {
+-      draw_phase_identity = (void *)pipe->draw_vbo;
+-      draw_phase_flush = (void *)pipe->flush;
+-   }
+    draw_phase_add(0, began);
+    mark = draw_mark();
+@@ -716,10 +695,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+          call_took = draw_mark() - call_began;
+          if (call_took > 20000) {
+-            Dl_info where = { 0 };
+-            const char *what = dladdr((void *)pipe->draw_vbo, &where) != 0 && where.dli_sname != NULL
+-                               ? where.dli_sname : "?";
+-            printf("rwa draw call: pipe %p draw_vbo %p wall %llu us (%s)\n", (void *)pipe,
+-                   (void *)pipe->draw_vbo, (unsigned long long)call_took, what);
++            printf("rwa draw call: pipe %p draw_vbo %p wall %llu us\n", (void *)pipe,
++                   (void *)pipe->draw_vbo, (unsigned long long)call_took);
+             fflush(stdout);
+          }
+       }

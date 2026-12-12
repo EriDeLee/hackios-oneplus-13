@@ -1,0 +1,21 @@
+--- a/src/freedreno/drm/freedreno_bo_cache.c
++++ b/src/freedreno/drm/freedreno_bo_cache.c
+@@ -207,8 +207,18 @@
+ get_bucket(struct fd_bo_cache *cache, uint32_t size)
+ {
+    int i;
+ 
++#ifdef __APPLE__
++   /* Large render targets already have a bounded reuse pool in AnnibaleGPU.
++    * Skip the second, time-only Mesa cache on both allocation and release.
++    * This also avoids growing 1440x3168 scratch images to a 40 MiB bucket.
++    * fd_bo_cache_alloc has already aligned size to os_page_size. Keep the
++    * command ring and small textures on their usual fast path. */
++   if (!is_ring_cache(cache) && size >= (8u << 20))
++      return NULL;
++#endif
++
+    /* hmm, this is what intel does, but I suppose we could calculate our
+     * way to the correct bucket size rather than looping..
+     */
+    for (i = 0; i < cache->num_buckets; i++) {

@@ -80,6 +80,7 @@ python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profi
 | `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
 | `adaptive-kmem` | Adds `dodge_kmem=1` to `adaptive`. Requires a kernel with the resident memory patch. |
 | `adaptive-recover` | Starts from `adaptive-kmem`, uses explicit GPU cache synchronization and enables Adreno recovery. |
+| `adaptive-display` | Direct GPU imports and recovery, with guarded native scanout. Requires a 14 GiB window, V57 and native 4×. |
 
 For the experimental profiles, `340000000` selects the original 13 GiB
 window. `380000000` requests 14 GiB and halves the compressor backing pool
@@ -117,7 +118,7 @@ even if the kernel keeps running.
 ### Display size and GPU recovery
 
 ```text
-python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile adaptive-recover --window 380000000 --out local/native-4x.bin
+python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile adaptive-display --window 380000000 --out local/native-4x.bin
 ```
 
 `build-payload` and `run` default to **1440×3168 at 4×** (360×792 points).
@@ -137,7 +138,8 @@ and the BGRA swap was 1440×3168 → 1440×3168. The artwork catalog ends at 3×
 The new `libdodge-display.dylib` asks for the available logo, calendar and
 clock-face artwork at 3× while preserving the 4× layout. If iOS cannot select
 a status bar for the embedded display, it tries the compact split layout.
-Look for `dodge-display:` in the log. These changes still need a device run.
+Look for `dodge-display:` in the log. The R7 and R8 desktops showed the
+status bar, calendar and clock artwork; the second-stage logo also appeared.
 
 Use `native-ramboot` in Actions to build the USB loader, kernel and graphics
 components without rebuilding the firmware. Rebuild `root26.apfs` with
@@ -159,8 +161,43 @@ The driver can recover from a failed health check before allocating or
 releasing buffers. A failed unmap still retains the backing pages. The
 returned log reserves separate space for the first errors, page type,
 nearby buffer owners, outstanding submissions and recovery outcome under
-`dodge first GPU error`. Collect the returned log before requesting a live
+`dodge GPU and display records`. Collect the returned log before requesting a live
 log, which replaces the staged result.
+
+### Native scanout and desktop restarts
+
+R8 used `gpu_coherent=1 gpu_recover=1` on the #21 kernel. Direct imports
+eliminated the repeated buffer copies, but the desktop still stalled, tore
+and restarted. Seven sampled render stalls were in a loader symbol lookup
+for a private diagnostic counter, once per 256 draws. The new AIR patch
+removes the lookups. The frame log now includes the total and longest
+gaps of at least 90 ms, including idle time.
+
+With `--profile adaptive-display` select `--scanout` to compare:
+
+| Mode | Behavior |
+| --- | --- |
+| `single` | Draw into the inherited boot framebuffer, as on R8. |
+| `probe` | Enable the display register clocks and inspect the inherited route and counters. Keep the original frame address. |
+| `double` (profile default) | Check the route, sources, pitch, reserved addresses and moving frame counters before switching between two native frames. |
+
+PJZ110 reserves 43 MiB for the display. At a 5760-byte pitch, slot A starts
+at `0xfc800000` and the next 1 MiB-aligned slot at `0xfda00000`. Look for
+`dodge: native double buffer active` on the device. An unrecognized layout
+keeps the boot framebuffer. Once active, the driver checks the flush, frame
+counter and source addresses before reusing the previous slot. The K90
+panel commands and scaling stay off.
+
+Large render targets (8 MiB or more) skip Mesa's second reuse cache. The
+kernel admits up to 96 MiB of idle buffers per GPU client, reducing that
+budget under pressure. The 96 MiB recording buffer is allocated on demand.
+These are mitigations to test: R8's final message buffer had already lost
+the exit reasons. The next kernel saves up to 16 `dodge: display exit`
+records separately, with the process, signal, reason namespace and code,
+footprint, peak, limit and available memory. In XNU 12377 namespace 1 is
+jetsam, 2 is a signal and 20 is the watchdog.
+
+### Assembling the USB loader
 
 The progress-screen logo is rendered by the USB loader before iOS takes
 over. Use `kernel-loader` in Actions to build the kernel and the standalone
