@@ -11,7 +11,7 @@ Changes made (all strictly preserving K90 behavior on `annibale` while isolating
    - Allow `annibale_platform_is_sm8750()` for all Adreno 830 dispatch/IOKit paths.
    - Replace unaligned `memcpy`/`memset` in `adreno8_zap.c` with natural-aligned `zap_write()`/`zap_zero()`.
 3. Board-isolated init order (`annibale_input.c`, `annibale_audio.c`, `annibale_battery.c`, `annibale_goodix.c`, `annibale_ufs.c`):
-   - On `dodge`: skip K90-only Goodix, cpufreq, UFS mailbox, haptic, battery/IPA/modem, torch, ADSP, AudioReach, mic, camera, Iris, MHI.
+   - On `dodge`: share opt-in SM8750 clock/thermal control, skip K90-only Goodix, UFS mailbox, haptic, battery/IPA/modem, torch, ADSP, AudioReach, mic, camera, Iris, MHI.
    - On `dodge`: run `adreno8_init()` synchronously first, then `annibale_buttons_init()`, then `annibale_synaptics_init()` (so GPU power bring-up precedes S3910 touch).
 4. Synaptics S3910 touch driver (`annibale_synaptics.c` + `04-bsd%conf%files.patch`):
    - Copy `kernel/files/bsd/dev/annibale/annibale_synaptics.c` and register in `bsd/conf/files`.
@@ -188,8 +188,12 @@ annibale_platform_is_sm8750(void)
 \tannibale_ufs_init();
 \tannibale_net_init();
 \tannibale_bt_probe_init();""",
-        """\tif (annibale_platform_is_annibale()) {
+        """\t/* Both boards use SCMI performance domains 0/1 and TSENS2 sensors 1..8 for GX.
+\t * Without cpufreq=1/2/3 the initializer returns before mapping any hardware. */
+\tif (annibale_platform_is_sm8750()) {
 \t\tannibale_cpufreq_init();
+\t}
+\tif (annibale_platform_is_annibale()) {
 \t\tannibale_goodix_init();
 \t\tannibale_ufs_init();
 \t\tannibale_net_init();
@@ -199,6 +203,50 @@ annibale_platform_is_sm8750(void)
 \t\tannibale_ufs_init();
 \t\tannibale_net_init();
 \t\tannibale_bt_probe_init();
+\t}""",
+    )
+
+    # GPU votes are raised by submissions, but only the governor thread lowers
+    # them at idle. A failed SCMI handshake must not leave half of that path live.
+    freq_c = ann / "annibale_cpufreq.c"
+    replace_once(
+        freq_c,
+        "static bool governing;",
+        "static bool governing;\nstatic bool dodge_idle_tick_ready;",
+    )
+    replace_once(
+        freq_c,
+        "annibale_gpu_temperature(int32_t *tenths)\n{",
+        """annibale_gpu_temperature(int32_t *tenths)
+{
+\tif (annibale_platform_is_dodge() && !os_atomic_load(&dodge_idle_tick_ready, acquire)) {
+\t\treturn false;
+\t}""",
+    )
+    replace_once(
+        freq_c,
+        "\tscmi_doorbell = (volatile uint32_t *)(ml_io_map(SCMI_DOORBELL_PHYS, SCMI_DOORBELL_SIZE) + SCMI_DOORBELL);",
+        """\tvm_offset_t doorbell = ml_io_map(SCMI_DOORBELL_PHYS, SCMI_DOORBELL_SIZE);
+\tif (scmi_shmem == NULL || doorbell == 0) {
+\t\ttell("cpufreq: SCMI mapping unavailable\\n");
+\t\treturn;
+\t}
+\tscmi_doorbell = (volatile uint32_t *)(doorbell + SCMI_DOORBELL);""",
+    )
+    replace_once(
+        freq_c,
+        """\tif (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {
+\t\tthread_deallocate(thread);
+\t}""",
+        """\tif (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {
+\t\tthread_deallocate(thread);
+\t\tif (annibale_platform_is_dodge()) {
+\t\t\tos_atomic_store(&dodge_idle_tick_ready, true, release);
+\t\t\ttell("cpufreq: dodge idle tick ready, mode %u\\n", mode);
+\t\t}
+\t} else if (annibale_platform_is_dodge()) {
+\t\tgoverning = false;
+\t\ttell("cpufreq: dodge idle tick unavailable; keeping GX at boot speed\\n");
 \t}""",
     )
 
@@ -375,7 +423,22 @@ annibale_battery_init(void)
     gpu_disp.write_text(gpu_text.replace("annibale_platform_is_annibale()", "annibale_platform_is_sm8750()"), encoding="utf-8")
 
     gpu_cpp = iokit / "AnnibaleGPU.cpp"
-    replace_once(gpu_cpp, "bool annibale_platform_is_annibale(void);", "bool annibale_platform_is_sm8750(void);")
+    replace_once(
+        gpu_cpp,
+        "bool annibale_platform_is_annibale(void);",
+        "bool annibale_platform_is_sm8750(void);\nbool annibale_platform_is_dodge(void);",
+    )
+    # A child has a state page of its own, but the pixels belong to the parent.
+    # Synchronize the same backing that surfaceBuffer() maps into the GPU.
+    replace_once(
+        gpu_cpp,
+        "\t\t\tannibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));",
+        """\t\t\tif (annibale_platform_is_dodge()) {
+\t\t\t\tannibale_gpu_to_memory(surface->kpixels, surface->backingLength);
+\t\t\t} else {
+\t\t\t\tannibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
+\t\t\t}""",
+    )
     replace_once(
         gpu_cpp,
         "\tcase kAnnibaleGPUWorked:\n\t\tif (annibale_platform_is_annibale()) {",

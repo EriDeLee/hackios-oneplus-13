@@ -10,8 +10,8 @@ Fast & lossless design:
      LZBITMAP bug and hours of needless recompression.
   3. Recompresses large uncompressed `dyld_shared_cache_arm64e*` files (and other large raw
      files if requested) with parallel zlib level 6 into standard APFS type-4 resource forks
-     (excluding `.symbols` just like K90 `userland/build.sh`), keeping `system26.apfs`
-     compact (~8–9 GiB, well inside `xnuloader`'s 10–14 GiB RAM window on OnePlus 13 24 GB).
+      (excluding `.symbols` just like K90 `userland/build.sh`). Use the actual output size
+      when checking whether the resident image fits the loader window.
   4. Never unpacks Apple files or creates symlinks on NTFS.
 
 Outputs:
@@ -89,6 +89,26 @@ class DataSource:
 
     def iter_chunks(self, chunk_size: int = 65536):
         raise NotImplementedError
+
+    def iter_pieces(self, piece: int):
+        """decmpfs indexes logical 64 KiB pieces, not the input disk's extents."""
+        pending = b""
+        total = 0
+        for chunk in self.iter_chunks(piece):
+            total += len(chunk)
+            if len(chunk) > piece or total > self.size:
+                raise ValueError("oversized compression input")
+            if pending:
+                chunk = pending + chunk
+            if len(chunk) >= piece:
+                yield chunk[:piece]
+                pending = chunk[piece:]
+            else:
+                pending = chunk
+        if total != self.size:
+            raise ValueError(f"short compression input: expected {self.size}, got {total}")
+        if pending:
+            yield pending
 
     def read_all(self) -> bytes:
         buf = bytearray()
@@ -567,7 +587,7 @@ def _build_zlib_rsrc_from_source(source: DataSource, bs: int, piece: int, xattr_
         return ("raw", None)
 
     pieces = []
-    for chunk in source.iter_chunks(piece):
+    for chunk in source.iter_pieces(piece):
         z = zlib.compress(chunk, level)
         pieces.append(z if len(z) < len(chunk) else b"\xff" + chunk)
     rsrc = _pack_rsrc_fork(pieces)
@@ -613,7 +633,7 @@ def _compress_large_file_parallel(
     source: DataSource, bs: int, piece: int, level: int, pool: concurrent.futures.ThreadPoolExecutor
 ) -> bytes | None:
     """Compress a large raw file (>1 MiB) using multi-threaded zlib (zlib releases GIL)."""
-    chunks = list(source.iter_chunks(piece))
+    chunks = list(source.iter_pieces(piece))
     pieces = list(pool.map(_compress_piece_worker, ((c, level) for c in chunks)))
     rsrc = _pack_rsrc_fork(pieces)
     if ((len(rsrc) + bs - 1) // bs) < ((source.size + bs - 1) // bs):
@@ -1277,6 +1297,9 @@ def build_system_vtree(
 # ---------------------------------------------------------------------------
 # 6. Synthesize root26.apfs virtual tree (auxiliary /annibale volume)
 # ---------------------------------------------------------------------------
+METAL_COMPAT_LIB = "libannibale-sbmetal-experiment.dylib"
+METAL_DISPLAY_JOBS = ("com.apple.backboardd", "com.apple.iconservices.iconservicesagent")
+
 DEFAULT_IOS_JOBS = [
     "com.apple.notifyd",
     "com.apple.cfprefsd.xpc.daemon",
@@ -1535,10 +1558,15 @@ def build_root_vtree(
     metal_bundle = userland_dist / "AnnibaleMetal.bundle"
     if not (metal_bundle / "AnnibaleMetal").is_file():
         raise FileNotFoundError(f"missing AnnibaleMetal.bundle in {userland_dist}")
+    if not (userland_dist / METAL_COMPAT_LIB).is_file():
+        raise FileNotFoundError(f"missing 23G90 display compatibility library: {METAL_COMPAT_LIB}")
     v_put_host_file(root, "lib/AnnibaleMetal.bundle/AnnibaleMetal", metal_bundle / "AnnibaleMetal", mode=0o755)
     v_put_host_file(root, "lib/AnnibaleMetal.bundle/Info.plist", metal_bundle / "Info.plist", mode=0o644)
 
+    # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
+    # QuartzCore caches its format. The driver cannot import compressed '&BGA'.
     inject_lines = [
+        f"/annibale/lib/{METAL_COMPAT_LIB} SpringBoard backboardd iconservicesagent MercuryPosterExtension",
         "/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid",
         "/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test",
     ]
@@ -1553,6 +1581,8 @@ def build_root_vtree(
 
     sysver = plistlib.loads(os_vol.get("/System/Library/CoreServices/SystemVersion.plist").open().read())
     build_ver = sysver["ProductBuildVersion"]
+    if build_ver != "23G90":
+        raise ValueError(f"the display compatibility library requires 23G90, got {build_ver}")
     var_seed = ul / "var"
     for p in sorted(var_seed.rglob("*")):
         if not p.is_file():
@@ -1659,6 +1689,10 @@ def build_root_vtree(
         job["StandardErrorPath"] = "/dev/console"
         job["StandardOutPath"] = "/dev/console"
         job.setdefault("EnvironmentVariables", {})["RWA_PACKED16"] = "1"
+        # Set these on the shared job before writing both the plist and launchd cache.
+        # MercuryPosterExtension has no job; the library handles it internally.
+        if label in METAL_DISPLAY_JOBS:
+            job["EnvironmentVariables"]["ANNIBALE_SB_METAL"] = "1"
         if "fontservices" in label or "WebContent" in label:
             job.setdefault("EnvironmentVariables", {})["FONT_SERVICES_UNBLOCKED"] = "1"
         job.pop("_LimitLoadToDeviceTree", None)

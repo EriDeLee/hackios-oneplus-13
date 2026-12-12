@@ -63,3 +63,30 @@ The packer keeps the original BootShim, device tree, Android ramdisk and
 Screen output requires no `arm`. For an approved boot, record the phone screen
 from before handoff; if `xnuloader` connects, query `oem memmap` for the
 post-USB map.
+
+## iOS 26 desktop experiments (PJZ110, 24 GiB)
+
+Build a payload offline using the helper APFS volume and XNU kernel. The
+resident system APFS volume is a separate input at transfer time.
+
+```text
+python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profile desktop --window 380000000 --out local/desktop.bin
+```
+
+| Profile | What it tests |
+| --- | --- |
+| Omitted | First desktop settings: 13 GiB by default, 160 MHz GPU, 2 GiB compressor pool. This configuration panicked while decompressing a WKdm page. |
+| `desktop` | LZ4-only memory compression, coherent GPU buffers, no register tracing or 20-second GPU observation loop. Keeps the 160 MHz GPU vote. |
+| `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
+
+For both experimental profiles, `340000000` selects the original 13 GiB
+window. `380000000` requests 14 GiB and halves the compressor backing pool
+to 1 GiB to leave room for kernel mappings. The input-page multiplier doubles
+to keep roughly the same page limit. Use the same window for the RAM upload
+and payload. The 14 GiB layout and both profiles still need hardware testing.
+
+For `adaptive`, look for `cpufreq: dodge idle tick ready` and check the
+`AnnibaleGPU: GPU at` speed-change counter during swipes. The driver falls
+back to the lowest GPU vote if the idle tick or temperature readings are
+unavailable. Compare the memory-pressure messages and frame intervals
+during the same gesture, since idle frames also enter the display averages.

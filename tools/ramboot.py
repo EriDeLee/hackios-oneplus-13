@@ -21,6 +21,7 @@ Usage:
        python tools/ramboot.py build-payload \\
            --kernel local/artifacts/kernel/xnu12377-dodge.bin \\
            --root-apfs local/images/root26.apfs \\
+           --profile desktop --window 380000000 \\
            --out local/images/payload-dodge.bin
 
   3. Full RAM-boot once phone is already in xnuloader:
@@ -28,7 +29,7 @@ Usage:
            --system-apfs local/images/system26.apfs \\
            --root-apfs local/images/root26.apfs \\
            --kernel local/artifacts/kernel/xnu12377-dodge.bin \\
-           --window 280000000
+           --profile desktop --window 380000000
 """
 from __future__ import annotations
 
@@ -50,15 +51,56 @@ DEFAULT_FASTBOOT_CANDIDATES = [
     "fastboot",
 ]
 
-DEFAULT_CMDLINE = (
+DEFAULT_WINDOW = "340000000"  # 13 GiB on the 24 GiB PJZ110
+MAX_WINDOW = 14 << 30           # xnuloader MAX_MEM_SIZE_LIMIT
+WINDOW_ALIGNMENT = 32 << 20
+RESIDENT_OFFSET = 128 << 20
+KERNEL_RESERVE = 768 << 20
+ADAPTIVE_MARKER = b"cpufreq: dodge idle tick ready"
+# Stage 14 needs the SM8750 mode that completes the GMU buffer request.
+# Metal also needs the framebuffer to publish the native accelerator plugin.
+BASE_CMDLINE = (
     "rootdev=md0 launchd_unsecure_cache=1 buttons=1 "
-    "adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_speed=1 synaptics=1"
+    "adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_speed={speed} synaptics=1 "
+    "bootcpu=5 cpus=4 adreno8_secure_preflight=4 metal=1"
 )
+# Preserve the first desktop's 13 GiB / 2 GiB setup for comparison.
+DEFAULT_CMDLINE = BASE_CMDLINE.format(speed=1) + " vm_compression_limit=131072"
 
 XNUP_MAGIC = 0x50554E58
 PAYLOAD_CONTAINER_MAX = 0x03700000  # 57,671,680 bytes
 MAX_DOWNLOAD = 0xFFFFFFFF
 DEFAULT_BLOCK_MB = 256
+
+
+def window_bytes(value: str, system_bytes: int = 0) -> int:
+    """Check the same geometry as xnuloader's ramdisk_begin before transfer."""
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", value):
+        raise ValueError("window must be hexadecimal")
+    size = int(value, 16)
+    if size > MAX_WINDOW or size % WINDOW_ALIGNMENT:
+        raise ValueError("window must be 32 MiB aligned and at most 14 GiB")
+    available = size - RESIDENT_OFFSET - KERNEL_RESERVE
+    if available <= 0 or system_bytes > available:
+        raise ValueError("window must fit the system disk plus 128 MiB offset and 768 MiB kernel reserve")
+    return size
+
+
+def desktop_cmdline(window: int, adaptive: bool) -> str:
+    # No register tracing on submissions or 20-second observation loop at boot.
+    # Use hardware cache coherence and LZ4 only; keep compressor validation on.
+    cmdline = BASE_CMDLINE.format(speed=7 if adaptive else 1)
+    cmdline += " adreno8_pause=0 adreno8_watch=0 gpu_coherent=1 vm_compressor_codec=1"
+    if window == MAX_WINDOW:
+        # The extra GiB of physical mapping also costs a GiB of kernel VA.
+        # Halve the backing reservation, not the limit on *input* pages.
+        cmdline += " vm_compression_limit=65536 kern.compressor_pool_multiplier=2"
+    else:
+        cmdline += " vm_compression_limit=131072"
+    if adaptive:
+        # Speed 7 caps GX at 607 MHz. Keep the existing thermal and idle policy.
+        cmdline += " cpufreq=1 cpufreq_mhz=2500"
+    return cmdline
 
 
 def resolve_fastboot(explicit: str | None) -> str:
@@ -145,7 +187,7 @@ def build_xnup_payload(
     out_path: Path,
     cmdline: str,
     identity: str = "v57",
-    memsize_hex: str = "280000000",
+    memsize_hex: str = DEFAULT_WINDOW,
     checkpoint: str = "",
     usb: bool = True,
 ) -> tuple[Path, int, str]:
@@ -164,12 +206,16 @@ def build_xnup_payload(
         if pad:
             body.extend(b"\x00" * pad)
 
-    add("kernel", kernel_path.read_bytes())
+    kernel = kernel_path.read_bytes()
+    if any(arg.startswith("cpufreq=") and arg != "cpufreq=0" for arg in cmdline.split()):
+        if ADAPTIVE_MARKER not in kernel:
+            raise ValueError("cpufreq requires a dodge kernel built with the SM8750 governor patch")
+    add("kernel", kernel)
     add("ramdisk", root_apfs_path.read_bytes())
     if cmdline:
         add("cmdline", cmdline.encode("utf-8") + b"\x00")
     if memsize_hex:
-        add("memsize", memsize_hex.lower().removeprefix("0x").encode("ascii") + b"\x00")
+        add("memsize", f"{window_bytes(memsize_hex):x}".encode("ascii") + b"\x00")
     if identity:
         add("identity", identity.encode("ascii") + b"\x00")
     if usb:
@@ -200,9 +246,7 @@ def upload_system_apfs(
     if not system_apfs.is_file() or system_apfs.stat().st_size == 0:
         raise FileNotFoundError(f"missing or empty system image: {system_apfs}")
     total = system_apfs.stat().st_size
-    window = int(window_hex.lower().removeprefix("0x"), 16)
-    if window <= total:
-        raise ValueError(f"window 0x{window:x} must exceed system image size 0x{total:x}")
+    window = window_bytes(window_hex, total)
 
     if total <= MAX_DOWNLOAD:
         print(f"[upload] single-shot ramdisk upload ({total / (1024*1024):.1f} MiB)...")
@@ -293,8 +337,6 @@ def main() -> int:
     p_pay.add_argument("--kernel", type=Path, required=True)
     p_pay.add_argument("--root-apfs", type=Path, required=True)
     p_pay.add_argument("--out", type=Path, required=True)
-    p_pay.add_argument("--cmdline", default=DEFAULT_CMDLINE)
-    p_pay.add_argument("--window", default="340000000", help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
     p_pay.add_argument("--identity", default="v57", choices=["v57", "d22"])
     p_pay.add_argument("--checkpoint", default="")
 
@@ -302,8 +344,6 @@ def main() -> int:
     p_run.add_argument("--system-apfs", type=Path, required=True)
     p_run.add_argument("--root-apfs", type=Path, required=True)
     p_run.add_argument("--kernel", type=Path, required=True)
-    p_run.add_argument("--window", default="340000000", help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
-    p_run.add_argument("--cmdline", default=DEFAULT_CMDLINE)
     p_run.add_argument("--identity", default="v57", choices=["v57", "d22"])
     p_run.add_argument("--block-mb", type=int, default=DEFAULT_BLOCK_MB)
     p_run.add_argument("--checkpoint", default="")
@@ -311,7 +351,19 @@ def main() -> int:
     p_run.add_argument("--no-run", action="store_true", help="Stage everything without sending oem run")
     p_run.add_argument("--payload-out", type=Path, default=None, help="Keep generated XNUP payload at this path")
 
+    for parser in (p_pay, p_run):
+        parser.add_argument("--window", default=DEFAULT_WINDOW,
+                            help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
+        opts = parser.add_mutually_exclusive_group()
+        opts.add_argument("--cmdline", default=DEFAULT_CMDLINE, help="Complete custom XNU boot arguments")
+        opts.add_argument("--profile", choices=("desktop", "adaptive"),
+                          help="Experimental desktop tuning; adaptive also needs the dodge governor kernel")
+
     args = ap.parse_args()
+    if args.cmd in ("build-payload", "run"):
+        window = window_bytes(args.window)
+        if args.profile:
+            args.cmdline = desktop_cmdline(window, args.profile == "adaptive")
 
     if args.cmd == "build-payload":
         build_xnup_payload(
@@ -341,18 +393,14 @@ def main() -> int:
         return 0
 
     if args.cmd == "run":
-        require_xnuloader(fb, serial=args.serial, allow_held=False)
-        if not args.skip_system_upload:
-            upload_system_apfs(
-                fb,
-                args.system_apfs,
-                window_hex=args.window,
-                block_mb=args.block_mb,
-                serial=args.serial,
-            )
-        else:
-            print("[upload] skipping system26.apfs upload; current ramdisk-state:", getvar(fb, "ramdisk-state", serial=args.serial))
-
+        total = args.system_apfs.stat().st_size
+        window_bytes(args.window, total)
+        if not total or not 0 < args.block_mb <= MAX_DOWNLOAD // (1 << 20):
+            ap.error("empty system disk or invalid transfer block size")
+        if args.payload_out and any(args.payload_out.resolve() == p.resolve()
+                                    for p in (args.kernel, args.root_apfs, args.system_apfs)):
+            ap.error("--payload-out must not overwrite an input file")
+        # Reject incompatible kernels and malformed payloads before uploading the disk.
         with tempfile.TemporaryDirectory(prefix="dodge-payload-") as td:
             pay_path = args.payload_out or (Path(td) / "payload-dodge.bin")
             build_xnup_payload(
@@ -365,6 +413,13 @@ def main() -> int:
                 checkpoint=args.checkpoint,
                 usb=True,
             )
+            require_xnuloader(fb, serial=args.serial, allow_held=False)
+            if not args.skip_system_upload:
+                upload_system_apfs(fb, args.system_apfs, args.window, args.block_mb, args.serial)
+            elif total > MAX_DOWNLOAD:
+                check_ramdisk_state(fb, "ready", total, total, window, args.serial)
+            else:
+                print("[upload] reusing single-shot system disk:", getvar(fb, "ramdisk-state", serial=args.serial))
             print("[payload] staging XNUP payload into xnuloader...", flush=True)
             run_fastboot(fb, ["stage", str(pay_path)], serial=args.serial, timeout=120)
 

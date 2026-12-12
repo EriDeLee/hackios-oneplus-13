@@ -18,7 +18,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only]
+        options: [all, boot-only, memprobe-only, screen-firmware-only, macos-only, kernel-only]
 
 permissions:
   contents: read
@@ -223,13 +223,13 @@ jobs:
           retention-days: 7
 
   build:
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only'
+    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only'
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: [kernel, userland-graphics]
+        part: ${{ fromJSON(inputs.targets == 'kernel-only' && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -393,6 +393,7 @@ jobs:
             test "$(xcrun lipo -archs "$kernel")" = arm64
             grep -aq "synaptics: S3910 dodge preserve-mode" "$kernel"
             grep -aq "dodge Phase 1: keeping GOP framebuffer" "$kernel"
+            grep -aq "cpufreq: dodge idle tick ready" "$kernel"
             cp "$kernel" "$dist/xnu12377-dodge.bin"
             {
               echo "ath12k=$WITH_WIFI"
