@@ -719,6 +719,27 @@ def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
     """Use the verified AA569 timing, with a fixed 60 Hz fallback for other handoffs."""
     source = repo_root / "kernel/files/iokit/Kernel/DodgeAdaptiveRefresh.inc"
     shutil.copy2(source, iokit / source.name)
+    # On PJZ110 launchd starts while GenericARMPE::start is still running.
+    # R11 saw it 320 ms into two 200 ms samples, before the mode change.
+    # Let the independent services start first. Keep the panel and backlight
+    # together and finish qualification before any client sees display modes.
+    replace_once(iokit / "MiniDrivers.h", "void MiniIOMobileFramebufferStart(IOService * provider);",
+                 "bool DodgeAdaptiveRefreshRequested(void);\nvoid MiniIOMobileFramebufferStart(IOService * provider);")
+    platform = iokit / "GenericARMPE.cpp"
+    replace_once(platform, "\tMiniIOMobileFramebufferStart(this);\n\tMiniAppleARMBacklightStart(this);",
+                 """\tconst bool panelLast = DodgeAdaptiveRefreshRequested();
+\tconst auto startPanel = [this] {
+\t\tMiniIOMobileFramebufferStart(this);
+\t\tMiniAppleARMBacklightStart(this);
+\t};
+\tif (!panelLast) startPanel();""")
+    replace_once(platform, "\tMiniIONetworkStackStart();\n\treturn true;",
+                 """\tMiniIONetworkStackStart();
+\tif (panelLast) {
+\t\tIOLog("dodge: starting AA569 display after platform services\\n");
+\t\tstartPanel();
+\t}
+\treturn true;""")
     dcs = iokit / "MiniFramebufferDCS.inc"
     flip = iokit / "MiniFramebufferFlip.inc"
     cpp = iokit / "MiniIOMobileFramebuffer.cpp"

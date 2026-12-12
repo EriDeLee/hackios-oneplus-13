@@ -51,7 +51,9 @@ DEFAULT_WINDOW = "340000000"  # 13 GiB on the 24 GiB PJZ110
 LEGACY_MAX_WINDOW = 14 << 30
 EXTENDED_WINDOW = 16 << 30      # opt-in: matching PJZ110 loader and XNU only
 DISPLAY_WINDOWS = (LEGACY_MAX_WINDOW, EXTENDED_WINDOW)
-GPU_LEVELS = {607: 7, 832: 10}
+# Sun v2, speed bin 232: 1100 MHz is the highest stock .402 level.
+# The kernel caps other bins at the shared levels and retains thermal limits.
+GPU_LEVELS = {607: 7, 832: 10, 1100: 14}
 WINDOW_ALIGNMENT = 32 << 20
 RESIDENT_OFFSET = 128 << 20
 KERNEL_RESERVE = 768 << 20
@@ -69,7 +71,8 @@ NATIVE_UI_ARG = "dodge_ui_scale=4"
 DISPLAY_BUFFERING = {"single": 0, "probe": 1, "double": 2}
 DOUBLE_BUFFER_MARKER = b"dodge: native double buffer active"
 ADAPTIVE_REFRESH_MARKERS = (b"dodge: AA569 120 Hz confirmed", b"dodge: LTPO demand transfers verified",
-                            b"dodge: refresh handoff sync", b"dodge: frame source changed")
+                            b"dodge: refresh handoff sync", b"dodge: frame source changed",
+                            b"dodge: starting AA569 display after platform services")
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
 BASE_CMDLINE = (
@@ -292,7 +295,7 @@ def build_xnup_payload(
                 any(s.startswith(("fb_hz=", "fb_ca_hz=", "fb_queue=", "fb_filter=")) for s in args)):
             raise ValueError("adaptive refresh requires 16 GiB and protected double buffering without timing overrides")
         if not all(marker in kernel for marker in ADAPTIVE_REFRESH_MARKERS):
-            raise ValueError("kernel lacks the AA569 adaptive refresh path")
+            raise ValueError("kernel lacks the AA569 adaptive refresh path with platform services started first")
     if "dodge_surface_hold=1" in args:
         if flips != ["fb_flip=2"] or "fb_filter=2" in args or FRAME_SOURCE_MARKER not in kernel:
             raise ValueError("--protect-frame-source needs a compatible kernel and native double buffering without deferred filtering")
@@ -460,7 +463,7 @@ def main() -> int:
         renamed_option(parser, "--display-buffering", "--scanout", choices=DISPLAY_BUFFERING,
                        help="adaptive-display: single, probe (inspect only), or double (default)")
         renamed_option(parser, "--gpu-max-mhz", "--gpu-mhz", type=int, choices=GPU_LEVELS,
-                       help="Maximum GPU clock for adaptive-display (default: 607 MHz)")
+                       help="Dynamic GPU ceiling for adaptive-display (default: 607 MHz; 1100 for Sun v2 bin 232)")
         renamed_option(parser, "--protect-frame-source", "--hold-surfaces", action="store_true",
                        help="Prevent reuse of a frame while it is being copied (double buffering only)")
         parser.add_argument("--adaptive-refresh", action="store_true",

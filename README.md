@@ -272,13 +272,25 @@ Older scripts can still pass the previous option names. `--help` shows the
 current names. The USB protocol and kernel arguments (`memsize`, `fb_flip`,
 `dodge_surface_hold`) use the same encoding as #23.
 
-### R11 display changes (pending device verification)
+### R11 display changes and startup fix (pending device verification)
 
-For the production AA569 P 3 A0019 panel on the tested Sun v2.0 board:
+Run 24 on PJZ110 identified the AA569 P 3 A0019 panel, measured 60 Hz twice
+and timed one image transfer at 6885 µs. iOS started while the framebuffer
+was still measuring refresh, before the remaining platform services had
+started. It requested a restart before the first 120 Hz measurement. The
+updated packer requires a kernel that starts those services before testing
+the panel. Look for `dodge: starting AA569 display after platform services`.
+
+For the tested Sun v2.0 board with GPU speed bin 232:
 
 ```text
-python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --gpu-max-mhz 832 --kernel KERNEL --helper-apfs HELPER --out local/r11.bin
+python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --gpu-max-mhz 1100 --kernel KERNEL --helper-apfs HELPER --out local/r11.bin
 ```
+
+`--gpu-max-mhz 1100` selects the highest of the 14 stock .402 levels for
+this bin. It keeps the 160 MHz floor, load and touch response, and thermal
+limits. Run 24 accepted the boot argument but exited before a desktop load
+could exercise the top level.
 
 `--adaptive-refresh` includes frame protection. It checks the inherited
 display route, DSI controller, power mode, panel ID and PWM selector before

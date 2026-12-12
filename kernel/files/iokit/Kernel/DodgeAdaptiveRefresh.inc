@@ -8,6 +8,14 @@
  */
 static TUNABLE(uint32_t, gDodgeAdaptiveRefresh, "dodge_adaptive_refresh", 0);
 
+/* The platform and the framebuffer must agree on which boots need the
+ * synchronous timing checks, including boots that fall back to 60 Hz. */
+bool
+DodgeAdaptiveRefreshRequested(void)
+{
+	return gDodgeAdaptiveRefresh == 1 && platform_is_dodge();
+}
+
 static struct {
 	uint32_t peak;                  /* rate measured with automatic transfers, before publishing modes */
 	uint32_t boot_vsync, boot_auto;
@@ -230,7 +238,7 @@ dodge_enable_self_refresh(void)
 static void
 dodge_refresh_start(void)
 {
-	if (gDodgeAdaptiveRefresh != 1 || !platform_is_dodge()) return;
+	if (!DodgeAdaptiveRefreshRequested()) return;
 	dodge_refresh.peak = 60;
 	uint32_t scale = 0;
 	if (!flip.ready || gFlip != 2 || gDcs || gDim || gDpuScale || gFBIdleProbe ||
@@ -274,6 +282,7 @@ dodge_refresh_start(void)
 		}
 		dodge_refresh.changed = true;
 		if (sync != 0x180032) dodge_set_vsync_count(0x180032);
+		IOLog("dodge: AA569 timing sent, awaiting transfer measurements\n");
 		IOSleep(50);
 	} else if (sync != 0x180032) {
 		return;

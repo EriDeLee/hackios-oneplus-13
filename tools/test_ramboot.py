@@ -195,6 +195,12 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(b"\0".join(markers))
         with self.assertRaisesRegex(ValueError, "AA569"):
             self.build("adaptive-display", 16, "--adaptive-refresh")
+        # Run 24 measured refresh before other boot services could register.
+        early = (b"dodge: AA569 120 Hz confirmed", b"dodge: LTPO demand transfers verified",
+                 b"dodge: refresh handoff sync", b"dodge: frame source changed")
+        self.kernel.write_bytes(b"\0".join((*markers, *early)))
+        with self.assertRaisesRegex(ValueError, "platform services"):
+            self.build("adaptive-display", 16, "--adaptive-refresh", "--gpu-max-mhz", "1100")
         self.kernel.write_bytes(b"\0".join((*markers, *ramboot.ADAPTIVE_REFRESH_MARKERS)))
         control = self.build("adaptive-display", 16, "--protect-frame-source", "--gpu-max-mhz", "832")
         adaptive = self.build("adaptive-display", 16, "--adaptive-refresh", "--gpu-max-mhz", "832")
@@ -203,6 +209,10 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertNotIn(b"fb_hz=", cmd)
         self.assertNotIn(b"fb_ca_hz=", cmd)
         self.assertEqual({**adaptive, b"cmdline": cmd.replace(b" dodge_adaptive_refresh=1", b"")}, control)
+        peak = self.build("adaptive-display", 16, "--adaptive-refresh", "--gpu-max-mhz", "1100")
+        self.assertEqual(peak, {**adaptive, b"cmdline": cmd.replace(b"adreno8_speed=10 ", b"adreno8_speed=14 ")})
+        self.assertIn(b"adreno8_speed=14 ", peak[b"cmdline"])
+        self.assertNotIn(b"adreno8_floor=", peak[b"cmdline"])
         for options in (("--ram-gib", "14"), ("--ram-gib", "16", "--display-buffering", "probe"),
                         ("--ram-gib", "16", "--display-buffering", "single")):
             with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
