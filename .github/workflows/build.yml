@@ -31,7 +31,7 @@ env:
 
 jobs:
   build-dodge-ramboot:
-    name: Build OnePlus 13 · ${{ inputs.targets == 'screen-firmware-only' && 'Screen firmware' || inputs.targets == 'memprobe-only' && 'Memory probe' || (inputs.targets == 'boot-only' || inputs.targets == 'all') && 'RAM boot image' || 'USB RAM loader' }}
+    name: Build OnePlus 13 · RAM boot
     if: inputs.targets == 'all' || inputs.targets == 'boot-only' || inputs.targets == 'memprobe-only' || inputs.targets == 'screen-firmware-only' || inputs.targets == 'loader-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -242,7 +242,7 @@ jobs:
           retention-days: 7
 
   build-dodge-ios:
-    name: Build OnePlus 13 · ${{ matrix.part == 'kernel' && 'XNU kernel' || 'Userland and graphics' }}
+    name: Build OnePlus 13 · iOS
     if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot'
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
