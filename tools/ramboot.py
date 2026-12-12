@@ -57,6 +57,7 @@ WINDOW_ALIGNMENT = 32 << 20
 RESIDENT_OFFSET = 128 << 20
 KERNEL_RESERVE = 768 << 20
 ADAPTIVE_MARKER = b"cpufreq: dodge idle tick ready"
+KMEM_MARKER = b"dodge: zone VA 12 GiB for resident md0"
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
 BASE_CMDLINE = (
@@ -86,7 +87,7 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
     return size
 
 
-def desktop_cmdline(window: int, adaptive: bool) -> str:
+def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False) -> str:
     # No register tracing on submissions or 20-second observation loop at boot.
     # Use hardware cache coherence and LZ4 only; keep compressor validation on.
     cmdline = BASE_CMDLINE.format(speed=7 if adaptive else 1)
@@ -100,6 +101,8 @@ def desktop_cmdline(window: int, adaptive: bool) -> str:
     if adaptive:
         # Speed 7 caps GX at 607 MHz. Keep the existing thermal and idle policy.
         cmdline += " cpufreq=1 cpufreq_mhz=2500"
+    if rebalance:
+        cmdline += " dodge_kmem=1"
     return cmdline
 
 
@@ -210,6 +213,11 @@ def build_xnup_payload(
     if any(arg.startswith("cpufreq=") and arg != "cpufreq=0" for arg in cmdline.split()):
         if ADAPTIVE_MARKER not in kernel:
             raise ValueError("cpufreq requires a dodge kernel built with the SM8750 governor patch")
+    if "dodge_kmem=1" in cmdline.split():
+        if not memsize_hex or window_bytes(memsize_hex) not in (13 << 30, 14 << 30):
+            raise ValueError("dodge_kmem requires a 13 or 14 GiB resident window")
+        if KMEM_MARKER not in kernel or b"dodge: no memory for signature blob" not in kernel:
+            raise ValueError("dodge_kmem requires a dodge kernel with the resident memory patch")
     add("kernel", kernel)
     add("ramdisk", root_apfs_path.read_bytes())
     if cmdline:
@@ -356,14 +364,15 @@ def main() -> int:
                             help="Hex memory window (default 340000000 = 13 GiB; max 380000000 = 14 GiB)")
         opts = parser.add_mutually_exclusive_group()
         opts.add_argument("--cmdline", default=DEFAULT_CMDLINE, help="Complete custom XNU boot arguments")
-        opts.add_argument("--profile", choices=("desktop", "adaptive"),
-                          help="Experimental desktop tuning; adaptive also needs the dodge governor kernel")
+        opts.add_argument("--profile", choices=("desktop", "adaptive", "adaptive-kmem"),
+                          help="Desktop tuning, adaptive clocks, or adaptive clocks with more kernel data VA")
 
     args = ap.parse_args()
     if args.cmd in ("build-payload", "run"):
         window = window_bytes(args.window)
         if args.profile:
-            args.cmdline = desktop_cmdline(window, args.profile == "adaptive")
+            args.cmdline = desktop_cmdline(window, args.profile != "desktop",
+                                           rebalance=args.profile == "adaptive-kmem")
 
     if args.cmd == "build-payload":
         build_xnup_payload(

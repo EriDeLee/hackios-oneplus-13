@@ -1,0 +1,80 @@
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -413,4 +413,5 @@
+ __startup_data static struct mach_vm_range  zone_map_range;
++__startup_data static vm_map_size_t         zone_va_size = ZONE_MAP_VA_SIZE;
+ __startup_data static vm_map_size_t         zone_meta_size;
+ __startup_data static vm_map_size_t         zone_bits_size;
+ __startup_data static vm_map_size_t         zone_xtra_size;
+@@ -10094,3 +10095,20 @@ zone_set_map_sizes(void)
+ 	zone_pages_wired_max = (uint32_t)atop(trunc_page(zsize));
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * With md0 resident, less than 4 GiB remains for the VM. Rebalance
++	 * address space, not the physical zone budget. Decide before the
++	 * restriction, metadata, KMEM claim and submaps are sized.
++	 */
++	extern bool annibale_platform_is_dodge(void);
++	uint32_t dodge_kmem = 0;
++	if (PE_parse_boot_argn("dodge_kmem", &dodge_kmem, sizeof(dodge_kmem)) &&
++	    dodge_kmem == 1 && annibale_platform_is_dodge() &&
++	    (max_mem == (13ULL << 30) || max_mem == (14ULL << 30)) &&
++	    sane_size > 0 && sane_size <= (4ULL << 30)) {
++		zone_va_size = 12ULL << 30;
++		printf("dodge: zone VA 12 GiB for resident md0\n");
++	}
++#endif
+ 
+ 
+@@ -10099,5 +10117,5 @@ zone_set_map_sizes(void)
+ 	 */
+ 	vm_offset_t vm_submap_size = round_page(
+-		(submap_ratios[Z_SUBMAP_IDX_VM] * ZONE_MAP_VA_SIZE) /
++		(submap_ratios[Z_SUBMAP_IDX_VM] * zone_va_size) /
+ 		zone_submap_ratios_denom()) +
+ 	    zone_submap_left_guard_size(Z_SUBMAP_IDX_VM) +
+@@ -10113,5 +10131,5 @@ zone_set_map_sizes(void)
+ #endif /* MACH_ASSERT */
+ 
+-	zone_meta_size = round_page(atop(ZONE_MAP_VA_SIZE) *
++	zone_meta_size = round_page(atop(zone_va_size) *
+ 	    sizeof(struct zone_page_metadata)) + ZONE_GUARD_SIZE * 2;
+ 
+@@ -10145,6 +10163,8 @@ STARTUP(KMEM, STARTUP_RANK_FIRST, zone_set_map_sizes);
+  * necessary VM zones.
+  */
+-KMEM_RANGE_REGISTER_STATIC(zones, &zone_map_range, ZONE_MAP_VA_SIZE);
++KMEM_RANGE_REGISTER_DYNAMIC(zones, &zone_map_range, ^{
++	return zone_va_size;
++});
+ KMEM_RANGE_REGISTER_DYNAMIC(zone_meta, &zone_info.zi_meta_range, ^{
+ 	return zone_meta_size + zone_bits_size + zone_xtra_size;
+ });
+@@ -10158,5 +10178,5 @@ static void
+ zone_init(void)
+ {
+-	vm_size_t           remaining_size = ZONE_MAP_VA_SIZE;
++	vm_size_t           remaining_size = zone_va_size;
+ 	mach_vm_offset_t    submap_min = 0;
+ 	uint64_t            denom = zone_submap_ratios_denom();
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -3157,6 +3157,15 @@ ubc_cs_blob_allocate(
+ 			Z_WAITOK | Z_ZERO,
+ 			VM_KERN_MEMORY_SECURITY);
+ 
++		/* Like the page-wise path, fail the load if allocation failed. */
++		extern bool annibale_platform_is_dodge(void);
++		if (*blob_addr_p == 0 && annibale_platform_is_dodge()) {
++			static bool reported;
++			if (!__atomic_exchange_n(&reported, true, __ATOMIC_RELAXED)) {
++				printf("dodge: no memory for signature blob (%llu bytes)\n", (uint64_t)allocation_size);
++			}
++			return KERN_RESOURCE_SHORTAGE;
++		}
+ 		assert(*blob_addr_p != 0);
+ 		kr = KERN_SUCCESS;
+ 	}

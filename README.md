@@ -78,15 +78,35 @@ python tools/ramboot.py build-payload --kernel KERNEL --root-apfs HELPER --profi
 | Omitted | First desktop settings: 13 GiB by default, 160 MHz GPU, 2 GiB compressor pool. This configuration panicked while decompressing a WKdm page. |
 | `desktop` | LZ4-only memory compression, coherent GPU buffers, no register tracing or 20-second GPU observation loop. Keeps the 160 MHz GPU vote. |
 | `adaptive` | Adds load- and touch-based clock changes with CPU and GPU ceilings of 2500 MHz and 607 MHz. Requires a new `kernel-only` Actions build. |
+| `adaptive-kmem` | Adds `dodge_kmem=1` to `adaptive`. Requires a kernel with the resident memory patch. |
 
-For both experimental profiles, `340000000` selects the original 13 GiB
+For the experimental profiles, `340000000` selects the original 13 GiB
 window. `380000000` requests 14 GiB and halves the compressor backing pool
 to 1 GiB to leave room for kernel mappings. The input-page multiplier doubles
 to keep roughly the same page limit. Use the same window for the RAM upload
-and payload. The 14 GiB layout and both profiles still need hardware testing.
+and payload. A 14 GiB `adaptive` run reached the desktop and 607 MHz on
+touch, then lost database writes and GPU page tables and panicked.
 
 For `adaptive`, look for `cpufreq: dodge idle tick ready` and check the
 `AnnibaleGPU: GPU at` speed-change counter during swipes. The driver falls
 back to the lowest GPU vote if the idle tick or temperature readings are
 unavailable. Compare the memory-pressure messages and frame intervals
 during the same gesture, since idle frames also enter the display averages.
+
+### Kernel data allocation experiment
+
+On that run the private kernel data range was only 842 MiB. RAM-backed
+file pages and GPU page tables both use it. On `dodge` with a 13 or 14 GiB
+window and at most 4 GiB left after the static mappings, `adaptive-kmem`
+reduces the zone **virtual address reservation** from 16 to 12 GiB. The
+physical zone budget still follows XNU's normal calculation. The expected
+gain is about 1.33 GiB for each of the three kernel allocation ranges;
+the exact addresses vary at boot. This layout needs device verification.
+
+Compare `adaptive` and `adaptive-kmem` on the same patched kernel and
+window. Look for `dodge: zone VA 12 GiB for resident md0`, the measured
+`kmem_data_private_range`, and any file-page or page-table errors
+(`kr=3`: no suitable address range; `kr=6`: resource shortage). On either
+profile a failed signature-buffer allocation on `dodge` now returns a
+load error to the caller. Check for `dodge: no memory for signature blob`
+even if the kernel keeps running.

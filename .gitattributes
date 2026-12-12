@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.patch -text
+# Unified diff context lines have a required space before tabs and empty lines.
+kernel/patches/*.patch whitespace=-space-before-tab,-blank-at-eol

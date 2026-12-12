@@ -365,6 +365,7 @@ jobs:
           {
             python3 "$GITHUB_WORKSPACE/repo/tools/apply_kernel_dodge.py" "$PWD"
             bash xnu26/apply.sh
+            git -C xnu-src/xnu-12377.121.6 diff --check -- osfmk/kern/zalloc.c bsd/kern/ubc_subr.c
             bash xnu26/deps-macos.sh --stage1
             for spec in \
               AvailabilityVersions:149b1777f3e8c2133042d8e188f72e3adf6a7110 \
@@ -394,6 +395,10 @@ jobs:
             grep -aq "synaptics: S3910 dodge preserve-mode" "$kernel"
             grep -aq "dodge Phase 1: keeping GOP framebuffer" "$kernel"
             grep -aq "cpufreq: dodge idle tick ready" "$kernel"
+            grep -aq "dodge: zone VA 12 GiB for resident md0" "$kernel"
+            grep -aq "dodge: no memory for signature blob" "$kernel"
+            grep -aq "ramfs: file page allocation failed, kr=" "$kernel"
+            grep -aq "page-table allocation failed, kr=" "$kernel"
             cp "$kernel" "$dist/xnu12377-dodge.bin"
             {
               echo "ath12k=$WITH_WIFI"

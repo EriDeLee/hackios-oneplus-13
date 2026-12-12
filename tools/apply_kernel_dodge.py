@@ -20,6 +20,7 @@ Changes made (all strictly preserving K90 behavior on `annibale` while isolating
    - Split observer reads to <= 4 bytes on `dodge`; require exact PPID and EE0 owner; map 4 MiB chnls window and configure missing GPIO6 input/pull-up/enable via opcode 0 if needed.
 6. Display (`MiniIOMobileFramebuffer.cpp`, `MiniFramebufferFlip.inc`, `MiniFramebufferUserClient.inc`):
    - On `dodge`: inherit GOP resolution (1440x3168) when `fbwidth`/`fbheight` are not explicitly overridden, disable K90 flip/dim/DCS (`fb_dcs=4`) path, and skip Goodix display power hook.
+7. Resident RAM boot: opt-in zone VA sizing, allocator failure codes and an out-of-memory return for signature storage.
 """
 from __future__ import annotations
 
@@ -36,6 +37,44 @@ def replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
+def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
+    # Apply after the K90 zalloc change. The file/GPU drivers are overlaid
+    # from xnu/files after the Apple patches, so edit those sources directly.
+    patches = kdir / "xnu26" / "patches"
+    name = "dodge-kmem.patch"
+    source = repo_root / "kernel" / "patches" / name
+    (patches / name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    last = "90-bsd%netinet%raw_ip.c.patch\n"
+    replace_once(patches / "series", last, last + name + "\n")
+
+    bsd = kdir / "xnu" / "files" / "bsd"
+    replace_once(
+        bsd / "miscfs" / "ramfs" / "ramfs.c",
+        """\treturn kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags, VM_KERN_MEMORY_FILE) == KERN_SUCCESS ?
+\t       (void *)addr : NULL;""",
+        """\tkern_return_t kr = kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags, VM_KERN_MEMORY_FILE);
+\tif (kr != KERN_SUCCESS) {
+\t\t/* Don't log from the non-blocking page-out path. */
+\t\tstatic bool reported;
+\t\tif (wait && !__atomic_exchange_n(&reported, true, __ATOMIC_RELAXED)) {
+\t\t\tprintf("ramfs: file page allocation failed, kr=%d\\n", kr);
+\t\t}
+\t\treturn NULL;
+\t}
+\treturn (void *)addr;""",
+    )
+    replace_once(
+        bsd / "dev" / "adreno8" / "adreno8_smmu.c",
+        """\tif (kmem_alloc(kernel_map, &t->table, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+\t    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+\t\tprintf("adreno8: %u: page-table allocation failed\\n", adreno8_step);""",
+        """\tkern_return_t kr = kmem_alloc(kernel_map, &t->table, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+\t    VM_KERN_MEMORY_IOKIT);
+\tif (kr != KERN_SUCCESS) {
+\t\tprintf("adreno8: %u: page-table allocation failed, kr=%d\\n", adreno8_step, kr);""",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: apply_kernel_dodge.py <hackios-xnu-kernel-dir>", file=sys.stderr)
@@ -46,6 +85,7 @@ def main() -> int:
     xfiles = kdir / "xnu" / "files"
     ann = xfiles / "bsd" / "dev" / "annibale"
     iokit = xfiles / "iokit" / "Kernel"
+    patch_ramboot_memory(kdir, repo_root)
 
     # 0. Copy Synaptics S3910 touch driver and add it to 04-bsd%conf%files.patch
     syn_src = repo_root / "kernel" / "files" / "bsd" / "dev" / "annibale" / "annibale_synaptics.c"
