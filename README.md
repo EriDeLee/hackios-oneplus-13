@@ -425,6 +425,8 @@ measures the producer's average wait when the queue was full. For a desktop
 test, swipe between home pages continuously for 30 s. Use consecutive
 `dodge: refresh target` **new frames / elapsed time** and frame intervals
 to evaluate sustained animation, separate from app launches and idle.
+`python tools/display_windows.py LOG --first 3 --last 8` shows the selected
+windows from one capture. Its total includes all pauses between presentations.
 
 ### R15 native display and radio trial (hardware results pending)
 
@@ -454,9 +456,10 @@ The large render-target pool can retain 232 MiB while at least 1536 MiB
 is free. Smaller budgets still apply under memory pressure. Metal coalesces
 duplicate resource marks per commit and waits for a retained output fence
 only on deferred compositor work. To reuse compiled pipeline inputs with
-RAM-backed `/private/var`, collect the final log first, then the loader's
-`oem recording` payload after an orderly return. Check for `ANNHARV1` and
-pass it as `--pipeline-cache FILE` in the next helper build. A cold reset
+RAM-backed `/private/var`, run `python tools/ramboot.py collect-pipelines
+--out-dir local/return-01` after an orderly return. This saves the final
+log before requesting and validating the `ANNHARV1` payload. Pass
+`--pipeline-cache local/return-01/backboardd.harvest` to the next helper build. A cold reset
 loses uncollected records. This uses the recording channel, not a data
 partition. The first boot starts cold.
 

@@ -5,11 +5,12 @@ import hashlib
 import io
 import json
 import re
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import dodge_usb
 import ramboot
@@ -104,6 +105,39 @@ class NativeUploadTests(unittest.TestCase):
                 patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("temp directory")), \
                 patch.object(Path, "write_bytes", side_effect=AssertionError("host file write")):
             return ramboot.main()
+
+    def test_pipeline_collection_preserves_return_log_before_replacing_staged_data(self):
+        log = b"previous boot\n== END OF LOG ==\n"
+        payload = struct.pack("<II", 0x48455243, 128) + bytes(116)
+        checksum = 2166136261
+        for x in payload:
+            checksum = ((checksum ^ x) * 16777619) & 0xffffffff
+        data = b"ANNHARV1" + struct.pack("<II", 64, 0) + payload + struct.pack("<I", checksum)
+
+        def stage(command):
+            self.assertEqual(command, "oem recording")
+            self.assertEqual((self.folder / "final.log").read_bytes(), log)
+
+        loader = Mock()
+        loader.command.side_effect = stage
+        loader.getvar.side_effect = ["xnuloader", "running 0", "xnuloader", "returned 1 0",
+                                     "xnuloader", "returned 1 0"]
+        loader.read_staged.side_effect = [b"not a return log", log, data]
+        with self.assertRaisesRegex(RuntimeError, "returned"):
+            ramboot.collect_pipelines(loader, self.folder)
+        with self.assertRaisesRegex(ValueError, "complete return log"):
+            ramboot.collect_pipelines(loader, self.folder)
+        loader.command.assert_not_called()
+        ramboot.collect_pipelines(loader, self.folder)
+        self.assertEqual((self.folder / "backboardd.harvest").read_bytes(), data)
+
+        other = self.folder / "incomplete"
+        loader.getvar.side_effect = ["xnuloader", "returned 1 0"]
+        loader.read_staged.side_effect = [log, data[:-1] + bytes([data[-1] ^ 1])]
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            ramboot.collect_pipelines(loader, other)
+        self.assertEqual((other / "final.log").read_bytes(), log)
+        self.assertFalse((other / "backboardd.harvest").exists())
 
     def test_complete_stream_and_payload_in_memory(self):
         self.assertEqual(self.run_upload(), 0)

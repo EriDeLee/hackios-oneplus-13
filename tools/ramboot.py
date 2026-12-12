@@ -517,6 +517,37 @@ def fetch_loader_log(loader: RamLoader, out_file: Path | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def collect_pipelines(loader: RamLoader, folder: Path) -> None:
+    """After an orderly return the staged log must be saved before replacing it."""
+    if __package__:
+        from .build_images import pipeline_count
+    else:
+        from build_images import pipeline_count
+    if loader.getvar("product") != "xnuloader" or not loader.getvar("result").startswith("returned "):
+        raise RuntimeError("pipeline export requires a returned RAM boot")
+    log = folder / "final.log"
+    target = folder / "backboardd.harvest"
+    if target.exists():
+        raise FileExistsError(target)
+    data = loader.read_staged(2 << 20)
+    if not data.rstrip().endswith(b"== END OF LOG =="):
+        raise ValueError("the staged data is not the complete return log")
+    folder.mkdir(parents=True, exist_ok=True)
+    with log.open("xb") as f:
+        f.write(data)
+    if log.read_bytes() != data:
+        raise OSError("return log readback failed")
+    print(f"[WinUSB] Saved return log: {log}", flush=True)
+    loader.command("oem recording")
+    data = loader.read_staged(16 << 20)
+    count = pipeline_count(data)
+    with target.open("xb") as f:
+        f.write(data)
+    if target.read_bytes() != data:
+        raise OSError("pipeline readback failed")
+    print(f"[WinUSB] Saved {count} pipelines: {target}, sha256={hashlib.sha256(data).hexdigest()}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fastboot", help=argparse.SUPPRESS)
@@ -525,6 +556,8 @@ def main() -> int:
 
     p_status = sub.add_parser("status", help="Query xnuloader variables and print loader log")
     p_status.add_argument("--save-log", type=Path, default=None, help="Save loader log to file")
+    p_collect = sub.add_parser("collect-pipelines", help="Save the staged final log, then the Metal prewarm data")
+    p_collect.add_argument("--out-dir", type=Path, required=True, help="New directory under local/ for this return")
 
     p_pay = sub.add_parser("build-payload", help="Assemble XNUP payload locally without touching USB")
     p_pay.add_argument("--kernel", type=Path, required=True)
@@ -610,6 +643,11 @@ def main() -> int:
             checkpoint=args.checkpoint,
             usb=True,
         )
+        return 0
+
+    if args.cmd == "collect-pipelines":
+        with open_loader(args.serial) as loader:
+            collect_pipelines(loader, args.out_dir)
         return 0
 
     if args.cmd == "status":
