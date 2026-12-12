@@ -162,6 +162,7 @@ def verify_screen_firmware(fd):
             "firmware lacks the early DEBUG screen banner")
     require(modules.get("SimpleFbDxe") and b"DODGE EFI BEFORE USB:" in modules["RamManagerDxe"],
             "firmware lacks the screen memory report")
+    require("OplusProject" not in modules, "screen firmware contains the UFS-dependent OplusProject driver")
 
 
 def verify_bundle(directory):

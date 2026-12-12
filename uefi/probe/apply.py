@@ -31,6 +31,13 @@ def after(anchor, code):
 def firmware(mu, screen=False):
     core = mu / "Mu_Basecore"
     pkg = mu / "Silicon/Silicium/SiliciumPkg"
+    if screen:
+        # Without UFS, OplusProject calls GetBootLU on a missing card interface.
+        # Dropping just the forced start still permits normal DXE dispatch.
+        include = mu / "Platforms/OnePlus/dodgePkg/Include"
+        entry = "  INF Binaries/dodge/QcomPkg/Drivers/OcdtDxe/OplusProject.inf\n"
+        for name in ("APRIORI.inc", "DXE.inc"):
+            edit(include / name, [(entry, "")])
     shutil.copyfile(HEADER, core / "MdePkg/Include/Library/DodgeProbe.h")
     memory = mu / "Platforms/OnePlus/dodgePkg/Library/MemoryMapLib/MemoryMapLib.c"
     edit(memory, [before("  // Other Memory Regions",

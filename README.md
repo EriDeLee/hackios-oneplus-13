@@ -46,6 +46,11 @@ reports the largest aligned single descriptor after RAM registration (`status=0`
 The DEBUG build also changes assertions and timing; a screen that stays on the
 previous logo does not locate a stall.
 
+The screen build omits `OplusProject` from the firmware volume and early
+driver list. It queries the UFS boot slot even when the diskless build has
+no UFS driver. Use USB for this comparison: firmware key input and charging
+information may be unavailable without the OnePlus project protocol.
+
 Extract `dodge-screen-firmware` separately. Use the **FD** SHA-256 printed by
 the CI verification step and the existing `dodge-memprobe-template` directory:
 
