@@ -227,8 +227,8 @@ keeps the boot framebuffer. Once active, the driver checks the flush, frame
 counter and source addresses before reusing the previous slot. The K90
 panel commands and scaling stay off.
 
-Large render targets (8 MiB or more) skip Mesa's second reuse cache. The
-kernel admits up to 96 MiB of idle buffers per GPU client, reducing that
+Large render targets (8 MiB or more) skip Mesa's second reuse cache. R9
+and R10 allowed up to 96 MiB of idle buffers per GPU client, reducing that
 budget under pressure. The 96 MiB recording buffer is allocated on demand.
 The returned log has separate slots for the first 16 `dodge: display exit`
 records with the signal, reason, footprint, peak, limit and available memory.
@@ -241,26 +241,26 @@ log showed `backboardd` at 1885 MiB with only 96 MiB available, killed for
 VM page shortage (`1:0x4`). SpringBoard then exited with reason `15:0`.
 The display service footprint includes more than its GPU buffers.
 
-### R10 experiments (offline checks only)
+### R10 on PJZ110 (24 GiB)
 
 The 24 GiB phone had a contiguous 21 GiB EFI range starting at `0x8c0000000`.
-The resident system disk and boot data occupied 10.26 GiB. A 16 GiB window
-would leave about 5.74 GiB instead of 3.74 GiB before runtime allocations.
+The resident system disk and boot data occupied 10.26 GiB. The loader
+claimed 16 GiB and XNU reported 5875 MiB for VM, up from about 3827 MiB.
 The loader requires the matching EFI base and size, a 10–11 GiB resident
 disk and the new kernel. XNU reserves additional bootstrap page tables
 and reduces zone VA from 12 to 10 GiB to accommodate the physical mapping.
 
 ```text
-python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --kernel KERNEL --helper-apfs HELPER --out local/native-16g.bin
+python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --protect-frame-source --gpu-max-mhz 832 --kernel KERNEL --helper-apfs HELPER --out local/native-16g.bin
 ```
 
 Check `dodge-ram16=1` on the loader and `dodge: resident 16 GiB, zone VA 10 GiB`
-in the kernel log. Keep the same kernel and helper for the `--ram-gib 14`
-control. Test the following options separately:
+in the kernel log. R10 used the helper built with `--camera-bridge` and
+both of the following options. Compare each new build with the previous run.
 
 * `--protect-frame-source`: prevent reuse of the source frame until the
   display thread finishes copying it. Requires `--display-buffering double`.
-* `--gpu-max-mhz 832`: separate GPU comparison for the Sun v2 power table.
+* `--gpu-max-mhz 832`: raise the ceiling on the tested Sun v2.0 board.
   Stock .402 uses a different 832 MHz power level on v1. Keep the 607 MHz
   default when the revision is unknown. Thermal limits still apply.
 
@@ -271,6 +271,41 @@ pages. Do not add them to the process footprint.
 Older scripts can still pass the previous option names. `--help` shows the
 current names. The USB protocol and kernel arguments (`memsize`, `fb_flip`,
 `dodge_surface_hold`) use the same encoding as #23.
+
+### R11 display changes (pending device verification)
+
+For the production AA569 P 3 A0019 panel on the tested Sun v2.0 board:
+
+```text
+python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --gpu-max-mhz 832 --kernel KERNEL --helper-apfs HELPER --out local/r11.bin
+```
+
+`--adaptive-refresh` includes frame protection. It checks the inherited
+display route, DSI controller, power mode, panel ID and PWM selector before
+requesting the [stock .402 120 Hz timing](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/display-devicetree/oplus/panel/dsi-panel-AA569-P-3-A0019-dsc-cmd.dtsi#L45-L73).
+Both native timings use a 1363.2 MHz link clock and a 6800 µs transfer budget.
+The kernel advertises 120 Hz only after two matching controller measurements.
+
+The LTPO test checks that transfers can stop, restart and sustain a 24-frame
+burst. It requests a 1 Hz panel self-refresh floor and publishes a 10–120 Hz
+range to Core Animation on success. A failed demand-mode test attempts to
+restore continuous transfers. `dodge: refresh target` counts confirmed new
+frames separately from link transfers. Neither counter measures the panel's
+internal scan rate while idle. Check motion and idle behavior on the phone.
+
+In the R10 app switcher, two 360×792 images repeatedly failed Metal's
+64-byte row alignment check. The screenshots also showed a dark rectangle
+behind the cards. R11 pads eligible new 4× UI images from 1440 to 1472
+bytes per row before allocation. The native panel stays at 1440×3168.
+`dodge: UI surface` reports the requested and actual row lengths, including
+cases where the image borrows memory and its layout must be preserved.
+
+With frame protection and native double buffering, a change to a source's
+GPU submission or CPU update counter during the copy cancels that flip.
+`dodge: frame source changed` identifies these cases. The next draw refreshes
+the entire off-screen buffer. To reduce repeated large allocations, the
+display service can retain up to 160 MiB of idle buffers when at least
+1 GiB is available. Other clients keep the previous limits.
 
 ### Camera bring-up
 

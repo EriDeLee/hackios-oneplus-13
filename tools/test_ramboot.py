@@ -188,6 +188,31 @@ class ResidentKernelTests(unittest.TestCase):
                 ramboot.desktop_cmdline(16 << 30, True, rebalance=True, recover=True,
                                         display_buffering=mode, protect_frame_source=True)
 
+    def test_adaptive_refresh_uses_measured_rate_and_rejects_old_or_conflicting_profiles(self):
+        markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
+                   b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER,
+                   ramboot.EXTENDED_MARKER, ramboot.FRAME_SOURCE_MARKER)
+        self.kernel.write_bytes(b"\0".join(markers))
+        with self.assertRaisesRegex(ValueError, "AA569"):
+            self.build("adaptive-display", 16, "--adaptive-refresh")
+        self.kernel.write_bytes(b"\0".join((*markers, *ramboot.ADAPTIVE_REFRESH_MARKERS)))
+        control = self.build("adaptive-display", 16, "--protect-frame-source", "--gpu-max-mhz", "832")
+        adaptive = self.build("adaptive-display", 16, "--adaptive-refresh", "--gpu-max-mhz", "832")
+        cmd = adaptive[b"cmdline"]
+        self.assertEqual(cmd.count(b" dodge_adaptive_refresh=1 "), 1)
+        self.assertNotIn(b"fb_hz=", cmd)
+        self.assertNotIn(b"fb_ca_hz=", cmd)
+        self.assertEqual({**adaptive, b"cmdline": cmd.replace(b" dodge_adaptive_refresh=1", b"")}, control)
+        for options in (("--ram-gib", "14"), ("--ram-gib", "16", "--display-buffering", "probe"),
+                        ("--ram-gib", "16", "--display-buffering", "single")):
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.invoke("run", "--system-apfs", "unused", "--profile", "adaptive-display",
+                            "--adaptive-refresh", *options)
+        for option in ("fb_hz=120", "fb_ca_hz=120", "fb_queue=2", "fb_filter=2"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "timing overrides"):
+                ramboot.build_xnup_payload(self.kernel, self.root, self.folder / "bad",
+                                           cmd[:-1].decode() + " " + option, memsize_hex="400000000")
+
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((
             ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

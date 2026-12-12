@@ -68,6 +68,8 @@ NATIVE_UI_ARG = "dodge_ui_scale=4"
 # The loader and shipped kernels consume the original numeric fb_flip values.
 DISPLAY_BUFFERING = {"single": 0, "probe": 1, "double": 2}
 DOUBLE_BUFFER_MARKER = b"dodge: native double buffer active"
+ADAPTIVE_REFRESH_MARKERS = (b"dodge: AA569 120 Hz confirmed", b"dodge: LTPO demand transfers verified",
+                            b"dodge: refresh handoff sync", b"dodge: frame source changed")
 # Stage 14 needs the SM8750 mode that completes the GMU buffer request.
 # Metal also needs the framebuffer to publish the native accelerator plugin.
 BASE_CMDLINE = (
@@ -103,7 +105,7 @@ def window_bytes(value: str, system_bytes: int = 0) -> int:
 def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     recover: bool = False, display: str = DEFAULT_DISPLAY,
                     display_buffering: str | None = None, gpu_mhz: int = 607,
-                    protect_frame_source: bool = False, scanout: str | None = None,
+                    protect_frame_source: bool = False, adaptive_refresh: bool = False, scanout: str | None = None,
                     hold_surfaces: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
@@ -111,6 +113,10 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             raise ValueError("conflicting display buffering modes")
         display_buffering = scanout
     protect_frame_source = protect_frame_source or hold_surfaces
+    if adaptive_refresh:
+        if display_buffering != "double" or window != EXTENDED_WINDOW:
+            raise ValueError("--adaptive-refresh requires --ram-gib 16 and --display-buffering double")
+        protect_frame_source = True
     # No register tracing on submissions or 20-second observation loop at boot.
     if gpu_mhz not in GPU_LEVELS or (display_buffering is None and (gpu_mhz != 607 or window == EXTENDED_WINDOW)):
         raise ValueError("16 GiB or a higher GPU ceiling requires adaptive-display")
@@ -126,6 +132,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         cmdline += f" gpu_coherent=1 gpu_recover=1 fb_dcs=0 fb_flip={DISPLAY_BUFFERING[display_buffering]}"
         if protect_frame_source:
             cmdline += " dodge_surface_hold=1"
+        if adaptive_refresh:
+            cmdline += " dodge_adaptive_refresh=1"
     else:
         cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
     cmdline += " vm_compressor_codec=1"
@@ -277,6 +285,14 @@ def build_xnup_payload(
     if "gpu_recover=1" in args and b"GPU recovery completed; submissions resumed" not in kernel:
         raise ValueError("kernel lacks the Adreno recovery path")
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
+    refresh = [arg for arg in args if arg.startswith("dodge_adaptive_refresh=")]
+    if refresh:
+        if (refresh != ["dodge_adaptive_refresh=1"] or window != EXTENDED_WINDOW or
+                "dodge_surface_hold=1" not in args or flips != ["fb_flip=2"] or
+                any(s.startswith(("fb_hz=", "fb_ca_hz=", "fb_queue=", "fb_filter=")) for s in args)):
+            raise ValueError("adaptive refresh requires 16 GiB and protected double buffering without timing overrides")
+        if not all(marker in kernel for marker in ADAPTIVE_REFRESH_MARKERS):
+            raise ValueError("kernel lacks the AA569 adaptive refresh path")
     if "dodge_surface_hold=1" in args:
         if flips != ["fb_flip=2"] or "fb_filter=2" in args or FRAME_SOURCE_MARKER not in kernel:
             raise ValueError("--protect-frame-source needs a compatible kernel and native double buffering without deferred filtering")
@@ -447,6 +463,8 @@ def main() -> int:
                        help="Maximum GPU clock for adaptive-display (default: 607 MHz)")
         renamed_option(parser, "--protect-frame-source", "--hold-surfaces", action="store_true",
                        help="Prevent reuse of a frame while it is being copied (double buffering only)")
+        parser.add_argument("--adaptive-refresh", action="store_true",
+                            help="Try verified AA569 120 Hz and LTPO self-refresh (16 GiB, double; protects frame sources)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -457,9 +475,12 @@ def main() -> int:
         window = window_bytes(args.window)
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
-        if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or window == EXTENDED_WINDOW)
+        if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or
+             window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
-            ap.error("--display-buffering, --gpu-max-mhz, --protect-frame-source and 16 GiB require --profile adaptive-display")
+            ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
+        if args.adaptive_refresh and (window != EXTENDED_WINDOW or args.display_buffering not in (None, "double")):
+            ap.error("--adaptive-refresh requires --ram-gib 16 and --display-buffering double")
         if args.protect_frame_source and args.display_buffering not in (None, "double"):
             ap.error("--protect-frame-source requires --display-buffering double")
         if args.profile:
@@ -470,6 +491,7 @@ def main() -> int:
                 recover=recover, display=args.display or DEFAULT_DISPLAY,
                 display_buffering=(args.display_buffering or "double") if native else None,
                 gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
+                adaptive_refresh=args.adaptive_refresh,
             )
 
     if args.cmd == "build-payload":

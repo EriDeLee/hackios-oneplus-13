@@ -260,27 +260,41 @@ def patch_display_memory(memory: Path) -> None:
 extern "C" uint32_t memorystatus_get_available_page_count(void);
 
 static uint64_t
-dodgeKeptBudget(void)
+dodgeKeptBudget(bool displayClient)
 {
 \tif (!platform_is_dodge()) return GPU_KEPT_BYTES;
 \tuint64_t available = (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE;
-\t/* Leave room for a burst of four 40 MiB targets above the 344 MiB
-\t * idle-trim threshold observed with the resident 14 GiB window. */
+\t/* R10 frequently alternates 35.7 and 27.6 MiB render targets.
+\t * Allow a second pair only in backboardd while at least 1 GiB
+\t * is available. No pages are allocated just to fill the pool. */
+\tif (displayClient && available >= (1024ull << 20)) return 160ull << 20;
 \tif (available < (384ull << 20)) return 0;
 \treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
 }""",
     )
     replace_once(memory, "\tif (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 ||",
-                 """\tuint64_t budget = dodgeKeptBudget();
+                 """\tuint64_t budget = dodgeKeptBudget(fDodgeDisplayClient);
 \tif (gGPUKeep == 0 || size > budget || size > GPU_KEPT_BYTES / 4 ||""")
     replace_once(memory, "\t\tif (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {",
                  "\t\tif (place != NULL && fKeptBytes + size <= budget) {")
     replace_once(
         memory,
         "\tstruct gpu_kept * found = NULL;\n\tuint64_t old;",
-        """\t/* Reuse a just-retired target before wiring another full frame. */
+        """\t/* A reap can evict the matching idle target we are about to use.
+\t * Keep the normal expiry, best-fit selection and flag checks below. */
 \tif (size >= DODGE_LARGE_TARGET && fLeftCount && platform_is_dodge()) {
-\t\treap(&garbage, GPU_REAP_SUBMIT_BUDGET);
+\t\tbool cached = false;
+\t\tuint64_t lifetime;
+\t\tnanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &lifetime);
+\t\tfor (uint32_t i = 0; i < GPU_KEPT; i++) {
+\t\t\tconst gpu_kept *k = &fKept[i];
+\t\t\tif (k->memory && k->flags == request->flags && k->size >= size && k->size - size <= size / 4 &&
+\t\t\t    (began <= k->since || began - k->since <= lifetime)) {
+\t\t\t\tcached = true;
+\t\t\t\tbreak;
+\t\t\t}
+\t\t}
+\t\tif (!cached) reap(&garbage, GPU_REAP_SUBMIT_BUDGET);
 \t\tif (gGPUReported || !annibale_gpu_ready()) {
 \t\t\tioUnlock(io, acq);
 \t\t\tgpuGarbageFlush(&garbage);
@@ -303,7 +317,7 @@ dodgeKeptBudget(void)
 \tgpuGarbageFlush(&garbage);
 \t/*
 \t * Memory of the buffer's own""",
-        """\tif (size >= DODGE_LARGE_TARGET && dodgeKeptBudget() < (96ull << 20)) {
+        """\tif (size >= DODGE_LARGE_TARGET && dodgeKeptBudget(false) < (96ull << 20)) {
 \t\tuint64_t trimmed = 0;
 \t\tfor (unsigned i = 0; i < GPU_CLIENTS && trimmed < size; i++) {
 \t\t\tAnnibaleGPUUserClient *c = gGPUClients[i];
@@ -329,10 +343,10 @@ dodgeKeptBudget(void)
     )
     submit = memory.with_name("AnnibaleGPUSubmit.inc")
     replace_once(submit, '\t\t    "%u buffers, %llu MB; %u completion interrupts\\n",',
-                 '\t\t    "%u buffers, %llu MB; %u completion interrupts; client %d, pending %u, kept %llu MiB\\n",')
+                  '\t\t    "%u buffers, %llu MB; %u completion interrupts; client %d, pending %u, kept %llu MiB, reuse budget %llu MiB\\n",')
     replace_once(submit, "\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen);",
                  """\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen,
-\t\t    fPid, fLeftCount, fKeptBytes >> 20);""")
+\t\t    fPid, fLeftCount, fKeptBytes >> 20, dodgeKeptBudget(fDodgeDisplayClient) >> 20);""")
 
 
 def patch_runtime_diagnostics(xfiles: Path, repo_root: Path) -> None:
@@ -345,10 +359,15 @@ def patch_runtime_diagnostics(xfiles: Path, repo_root: Path) -> None:
         iokit / "AnnibaleGPU.cpp", "\tuint64_t                fBufferBytes;",
         """\tuint64_t                fBufferBytes;
 \tuint32_t                fDodgePeakBand;
+\tbool                    fDodgeDisplayClient;
 \tvoid noteDodgePeak(void);""",
     )
     replace_once(iokit / "AnnibaleGPU.cpp", "\tfPid = proc_selfpid();",
-                 "\tfPid = proc_selfpid();\n\tfDodgePeakBand = 1;")
+                 """\tfPid = proc_selfpid();
+\tfDodgePeakBand = 1;
+\tchar clientName[32] = {};
+\tproc_selfname(clientName, sizeof(clientName));
+\tfDodgeDisplayClient = platform_is_dodge() && !strcmp(clientName, "backboardd");""")
     memory = iokit / "AnnibaleGPUMemory.inc"
     replace_once(
         memory, "\t\tenlist(false);\n\t\t/* what the client had the GPU do last",
@@ -464,6 +483,54 @@ AnnibaleGPUUserClient::noteDodgePeak(void)
     )
 
 
+def patch_ui_surface_layout(iokit: Path, repo_root: Path) -> None:
+    """Align newly allocated logical-size images before sizing their backing and plane."""
+    surface = iokit / "MiniIOSurface.cpp"
+    source = repo_root / "kernel/files/iokit/Kernel/DodgeSurfaceLayout.inc"
+    shutil.copy2(source, iokit / source.name)
+    anchor = "/*\n * Make a surface from the properties a client gave to IOSurfaceCreate()."
+    replace_once(surface, anchor, '#include "DodgeSurfaceLayout.inc"\n\n' + anchor)
+    replace_once(
+        surface, '\tbpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);',
+        """\tbpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
+\tconst uint32_t requestedRow = bpr;
+\tconst bool uiImage = dodge_ui_image(width, height, requestedRow);
+\tif (uiImage) {
+\t\tbpr = dodge_ui_pitch(bpr, height, format, bpe, ew, eh, offset, planeCount,
+\t\t    dictNumber(props, "IOSurfaceSliceCount", 0), dictNumber(props, "IOSurfaceAllocSize", 0),
+\t\t    parent == NULL && wrapped == NULL && planeInfo == NULL && !onePlane &&
+\t\t    props->getObject("IOSurfaceAddress") == NULL);
+\t}""",
+    )
+    replace_once(
+        surface, '\talloc = dictNumber(props, "IOSurfaceAllocSize", 0);',
+        """\talloc = dictNumber(props, "IOSurfaceAllocSize", 0);
+\t/* Include the padding in the allocation, not just the returned description. */
+\tif (uiImage && bpr != requestedRow && alloc < needed && needed <= MINISURF_MAX_ALLOC) {
+\t\talloc = (uint32_t)needed;
+\t}""",
+    )
+    # The pre-existing trace covers only the first 24 creations. The two
+    # rejected R10 images had IDs 1183 and 1202. Log layout, never pixels.
+    replace_once(
+        surface, '\tIOLockUnlock(gSurfaceLock);\n\n\t*error = kIOReturnSuccess;\n\treturn s;',
+        """\tIOLockUnlock(gSurfaceLock);
+\tif (uiImage) {
+\t\tstatic unsigned counts[2];
+\t\tif (__atomic_fetch_add(&counts[bpr != requestedRow ? 1 : 0], 1u, __ATOMIC_RELAXED) < 8) {
+\t\t\tchar creator[32] = "?";
+\t\t\tproc_selfname(creator, sizeof(creator));
+\t\t\tIOLog("dodge: UI surface %#x %s %ux%u fmt %#x row %u -> %u bytes %u planes %u parent %u client %u\\n",
+\t\t\t    sid, creator, width, height, format, requestedRow, bpr, info->allocSize,
+\t\t\t    planeCount, info->parentID, (unsigned)(wrapped != NULL));
+\t\t}
+\t}
+
+\t*error = kIOReturnSuccess;
+\treturn s;""",
+    )
+
+
 def patch_frame_source_protection(iokit: Path) -> None:
     """Opt-in source protection, independent of the panel's two destination slots."""
     surface = iokit / "MiniIOSurface.cpp"
@@ -555,8 +622,20 @@ static bool gDodgeProtectFrameSource;""",
 \t\t\t\tIOLockUnlock(fSwapLock);
 \t\t\t}""",
     )
-    # The producer assigns drawn under gGPULock. Sampling before acquiring
-    # that lock could see the previous submission while the new one is queued.
+    # GPU waits drop gGPULock to let other submissions proceed. Retain the
+    # actual fence waited for, not whatever is current after the wait.
+    replace_once(
+        header, "bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);",
+        """bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+struct DodgeFrameStamp {
+\tuint32_t fence, seed;
+};
+bool            MiniIOSurfaceWaitForFrame(MiniIOSurface *, uint64_t, DodgeFrameStamp *);""",
+    )
+    replace_once(iokit / "AnnibaleGPUSubmit.inc", "\t\t\t\tb->surface->drawn = request->fence;",
+                 "\t\t\t\t__atomic_store_n(&b->surface->drawn, request->fence, __ATOMIC_RELEASE);")
+    replace_once(iokit / "MiniIOSurfaceUserClient.inc", "\t\t\tsh->seed++;",
+                 "\t\t\t__atomic_fetch_add(&sh->seed, 1u, __ATOMIC_RELEASE);")
     replace_once(
         iokit / "AnnibaleGPU.cpp",
         """\tuint32_t fence = surface->drawn;
@@ -565,13 +644,130 @@ static bool gDodgeProtectFrameSource;""",
 
 \tif (gGPULock != NULL) {
 \t\tIOLockLock(gGPULock);""",
-        """\tbool done = true;
+        """\treturn MiniIOSurfaceWaitForFrame(surface, milliseconds, NULL);
+}
+
+bool
+MiniIOSurfaceWaitForFrame(MiniIOSurface *surface, uint64_t milliseconds, DodgeFrameStamp *stamp)
+{
+\tbool done = true;
 \tbool syncCache = false;
 
+\tif (stamp != NULL && gGPULock == NULL) {
+\t\tstamp->fence = 0;
+\t\tstamp->seed = __atomic_load_n(&surface->shared()->seed, __ATOMIC_ACQUIRE);
+\t}
 \tif (gGPULock != NULL) {
 \t\tIOLockLock(gGPULock);
-\t\tuint32_t fence = surface->drawn;""",
+\t\tuint32_t fence = surface->drawn;
+\t\tif (stamp != NULL) stamp->fence = fence;""",
     )
+    replace_once(
+        iokit / "AnnibaleGPU.cpp", "\t\tif (done && fence != 0 && surface->cpuSyncedFence != fence) {",
+        """\t\tif (done && stamp != NULL) stamp->seed = __atomic_load_n(&surface->shared()->seed, __ATOMIC_ACQUIRE);
+\t\tif (done && fence != 0 && surface->cpuSyncedFence != fence) {""",
+    )
+    replace_once(
+        cpp, "\tbool unfinished = false, gpu_up = true;",
+        """\tbool unfinished = false, gpu_up = true;
+\tconst bool protect = gDodgeProtectFrameSource && flip.ready && dodge_flip.intfs;
+\tDodgeFrameStamp stamps[SWAP_LAYERS] = {};""",
+    )
+    replace_once(
+        cpp, "!MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)",
+        "!MiniIOSurfaceWaitForFrame(surfaces[layer], SWAP_GPU_MS, protect ? &stamps[layer] : NULL)",
+    )
+    # Only discard a private off-screen copy. The presenter still owns the
+    # sources and finishes the queue slot exactly once after show() returns.
+    replace_once(
+        cpp, "\tflip_present(swap_id);",
+        """\tif (protect) {
+\t\tfor (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+\t\t\tMiniIOSurface *s = surfaces[layer];
+\t\t\tif (s == NULL) continue;
+\t\t\tuint32_t latest = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+\t\t\tuint32_t seed = __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE);
+\t\t\tif (latest == stamps[layer].fence && seed == stamps[layer].seed) continue;
+\t\t\t/* The row hashes and the off-screen slot may describe different
+\t\t\t * generations. Force a complete copy before that slot can flip. */
+\t\t\tflip.drew = false;
+\t\t\tflip.stale0 = 0;
+\t\t\tflip.stale1 = (int32_t)flip.rows;
+\t\t\tflip.band0 = INT32_MAX;
+\t\t\tflip.band1 = INT32_MIN;
+\t\t\tfRowHashRows = fWholeFrames = fUnhashed = 0;
+\t\t\tfBufferSeq[flip.shown ^ 1] = 0;
+\t\t\tfAllChangedSeq = ++fRowSeq;
+\t\t\tfIslandFresh = false;
+\t\t\tstatic unsigned dropped;
+\t\t\tif (++dropped <= 4 || (dropped & (dropped - 1)) == 0) {
+\t\t\t\tIOLog("dodge: frame source changed #%u swap %u sid %u fence %u/%u seed %u/%u\\n",
+\t\t\t\t    dropped, swap_id, s->sid, stamps[layer].fence, latest, stamps[layer].seed, seed);
+\t\t\t}
+\t\t\tIOLockUnlock(fLock);
+\t\t\tIOLockLock(fSwapLock);
+\t\t\tfStatLost++;
+\t\t\tIOLockUnlock(fSwapLock);
+\t\t\treturn;
+\t\t}
+\t}
+\tflip_present(swap_id);""",
+    )
+
+
+def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
+    """Use the verified AA569 timing, with a fixed 60 Hz fallback for other handoffs."""
+    source = repo_root / "kernel/files/iokit/Kernel/DodgeAdaptiveRefresh.inc"
+    shutil.copy2(source, iokit / source.name)
+    dcs = iokit / "MiniFramebufferDCS.inc"
+    flip = iokit / "MiniFramebufferFlip.inc"
+    cpp = iokit / "MiniIOMobileFramebuffer.cpp"
+    pacing = iokit / "MiniFramebufferPacing.inc"
+    # The original brightness path uses HS transfers and can sleep. The
+    # AA569 path also needs LP reads and a bounded, non-sleeping teardown.
+    replace_once(dcs, "dcs_send(const uint32_t * words, unsigned n, uint32_t length)",
+                 "dcs_send(const uint32_t * words, unsigned n, uint32_t length, bool lowPower = false, bool maySleep = true)")
+    replace_once(dcs, "(dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED);",
+                 "(dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED | (lowPower ? (1u << 26) : 0u));")
+    replace_once(dcs, "if (polls < DCS_DONE_SPINS) {", "if (!maySleep || polls < DCS_DONE_SPINS) {")
+    replace_once(flip, "/* Where the next frame is drawn:", '#include "DodgeAdaptiveRefresh.inc"\n\n/* Where the next frame is drawn:')
+    replace_once(flip, "\tif (flip.pending && !flip_taken(40000, true)) {",
+                 """\tif (flip.pending && !flip_taken(40000, true) &&
+\t    (!dodge_resume_continuous() || !flip_taken(40000, true))) {""")
+    replace_once(cpp, "\tif (flip.watch_began == 0) {",
+                 """\tif (dodge_refresh.triggered) (void)dodge_resume_continuous();
+\tif (flip.watch_began == 0) {""")
+    replace_once(flip, "MiniIOMobileFramebufferQuiesce(void)\n{",
+                 "MiniIOMobileFramebufferQuiesce(void)\n{\n\tif (!dodge_restore_automatic()) return false;")
+    replace_once(flip, "\tbool scaled = flip_dpu_scale_restore(false);",
+                 """\tif (!dodge_restore_timing()) {
+\t\tannibale_tl("dodge: display timing restore unconfirmed\\n");
+\t\treturn false;
+\t}
+\tbool scaled = flip_dpu_scale_restore(false);""")
+    replace_once(flip, "MiniIOMobileFramebufferPowerOff(void)\n{",
+                 "MiniIOMobileFramebufferPowerOff(void)\n{\n\t(void)dodge_restore_timing();")
+    # Measure before publishing the timing and before any CoreAnimation client opens.
+    replace_once(cpp, "\tflip_start(vinfo.v_physaddr, fBase, fRowBytes * fPanelHeight, fPanelHeight);",
+                 """\tflip_start(vinfo.v_physaddr, fBase, fRowBytes * fPanelHeight, fPanelHeight);
+\tdodge_refresh_start();""")
+    replace_once(cpp, "refreshHz(void)\n{", "refreshHz(void)\n{\n\tif (dodge_refresh.peak) return dodge_refresh.peak;")
+    replace_once(pacing, "uint32_t told = gCARefreshHz;",
+                 "uint32_t told = dodge_refresh.peak ? dodge_refresh.peak : gCARefreshHz;")
+    replace_once(pacing, '\tsetNumber(refresh, "displayMaxRefreshInterval", interval);',
+                 """\t/* CoreAnimation accepts 32.32 second intervals. DDIC self-refresh
+\t * below 10 Hz is independent of the application's render cadence. */
+\tsetNumber(refresh, "displayMaxRefreshInterval", dodge_refresh.triggered ? (1ULL << 32) / 10 : interval);""")
+    replace_once(cpp, "\t\treportFrameTimes();", "\t\treportFrameTimes();\n\t\tdodge_refresh_stats();")
+    replace_once(cpp, "\tpublishModes();", "\tdodge_refresh_stats();\n\tpublishModes();")
+    # At 120 Hz don't read the entire native image twice just to rediscover
+    # a full-screen swipe. Recheck periodically and after pauses. Keep the
+    # existing partial-update path for sparse frames, including a ticking clock.
+    rows = iokit / "MiniFramebufferRows.inc"
+    replace_once(rows, "\tif (fWholeFrames >= 2 && fUnhashed < ROWS_UNHASHED) {",
+                 """\tbool moving = dodge_refresh.peak == 120 && job->unscaled && gap < 12000000ull &&
+\t    job->sw == 1440 && job->sh == 3168 && fWholeFrames >= 1;
+\tif ((moving || fWholeFrames >= 2) && fUnhashed < ROWS_UNHASHED) {""")
 
 
 def patch_native_display(iokit: Path, repo_root: Path) -> None:
@@ -587,7 +783,11 @@ def patch_native_display(iokit: Path, repo_root: Path) -> None:
         prefix = "\n" + indent + "if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0"
         replace_once(flip, prefix + ") {", prefix + " && dodge_flip_latched()) {")
     replace_once(flip, "\t\tflip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);\n\t}",
-                 "\t\tflip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);\n\t}\n\tdodge_begin_flip(which);")
+                 """\t\tdodge_begin_flip(which);
+\t\tflip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
+\t} else {
+\t\tdodge_begin_flip(which);
+\t}""")
     replace_once(flip, "\tdpu_scale_report_scanout(flip.pa[which]);",
                  "\tif (!dodge_flip.intfs) dpu_scale_report_scanout(flip.pa[which]);")
     replace_once(
@@ -625,7 +825,9 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 \t}
 \tif (unfinished && !gpu_up) {""")
     replace_once(cpp, "after %u ms; shown as it is", "after %u ms")
+    patch_ui_surface_layout(iokit, repo_root)
     patch_frame_source_protection(iokit)
+    patch_adaptive_refresh(iokit, repo_root)
     # With no boot-time recording, the runtime arm path allocates on demand.
     replace_once(cpp, "\t} else if (ensureRecBuffer(96)) {",
                  "\t} else if (!platform_is_dodge() && ensureRecBuffer(96)) {")
