@@ -24,28 +24,31 @@ Usage:
 """
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
+import json
 import os
 import re
-import shutil
 import struct
 import subprocess
-import sys
-import tempfile
 import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import BinaryIO
 
 if __package__:
     from .cli_compat import renamed_option
+    from .dodge_usb import MAX_DOWNLOAD, USB_CHUNK, RamLoader, open_loader
 else:
     from cli_compat import renamed_option
+    from dodge_usb import MAX_DOWNLOAD, USB_CHUNK, RamLoader, open_loader
 
-
-DEFAULT_FASTBOOT_CANDIDATES = [
-    r"C:\Users\Lee\opencode\config\android-sdk\platform-tools\fastboot.exe",
-    "fastboot",
-]
 
 DEFAULT_WINDOW = "340000000"  # 13 GiB on the 24 GiB PJZ110
 LEGACY_MAX_WINDOW = 14 << 30
@@ -85,7 +88,6 @@ DEFAULT_CMDLINE = BASE_CMDLINE.format(speed=1) + " vm_compression_limit=131072 "
 
 XNUP_MAGIC = 0x50554E58
 PAYLOAD_CONTAINER_MAX = 0x03700000  # 57,671,680 bytes
-MAX_DOWNLOAD = 0xFFFFFFFF
 DEFAULT_BLOCK_MIB = 256
 
 
@@ -158,18 +160,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     return cmdline
 
 
-def resolve_fastboot(explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    for cand in DEFAULT_FASTBOOT_CANDIDATES:
-        if os.path.isfile(cand):
-            return cand
-        found = shutil.which(cand)
-        if found:
-            return found
-    raise RuntimeError("fastboot.exe not found; pass --fastboot PATH")
-
-
+# Retained for host scripts that control stock fastboot and older trial logs.
+# The RAM upload itself never spawns a process.
 def run_fastboot(
     fastboot_exe: str,
     args: list[str],
@@ -205,29 +197,32 @@ def getvar(fastboot_exe: str, name: str, serial: str = "xnuloader") -> str:
     return m.group(1).strip()
 
 
-def require_xnuloader(fastboot_exe: str, serial: str = "xnuloader", allow_held: bool = False) -> str:
-    devs = run_fastboot(fastboot_exe, ["devices"], serial=None, timeout=10, echo=False)
-    if not any(line.split()[:1] == [serial] for line in devs.splitlines()):
-        raise RuntimeError(f"xnuloader ({serial}) is not connected in fastboot devices:\n{devs.strip()}")
-    prod = getvar(fastboot_exe, "product", serial=serial)
-    if prod != "xnuloader":
-        raise RuntimeError(f"unexpected fastboot product: {prod!r} (expected 'xnuloader')")
-    state = getvar(fastboot_exe, "result", serial=serial)
-    if not allow_held and any(
-        w in state for w in ("running", "hung", "no-such-core", "-held", "firmware-fault")
-    ):
-        raise RuntimeError(f"loader state does not allow staging/booting: result={state!r}")
-    return state
+def require_idle(loader: RamLoader, window: int, native_4x: bool = True) -> None:
+    state = loader.getvar("result")
+    if state != "idle":
+        raise RuntimeError(f"Expected idle xnuloader before upload, got {state!r}")
+    if not re.fullmatch(r"dodge-(?:zw|ram)-[0-9]+", loader.getvar("version-bootloader")):
+        raise RuntimeError("Expected a OnePlus 13 USB RAM loader")
+    if loader.getvar("ramdisk-protocol") != "1":
+        raise RuntimeError("loader lacks RAM upload protocol 1")
+    if native_4x and loader.getvar("dodge-ui-scale") != "4":
+        raise RuntimeError("loader does not support native-4x on this panel")
+    if window == EXTENDED_WINDOW and loader.getvar("dodge-ram16") != "1":
+        raise RuntimeError("loader does not support the 16 GiB resident layout")
+    if loader.getvar("boot-menu") != "off" or loader.getvar("watchdog") != "armed":
+        raise RuntimeError("Unexpected boot menu or watchdog state")
 
 
 def check_ramdisk_state(
-    fastboot_exe: str, expected_state: str, received: int, total: int, window: int, serial: str = "xnuloader"
+    fastboot_exe: str | RamLoader, expected_state: str, received: int, total: int, window: int, serial: str = "xnuloader"
 ) -> None:
-    raw = getvar(fastboot_exe, "ramdisk-state", serial=serial)
+    raw = (getvar(fastboot_exe, "ramdisk-state", serial=serial) if isinstance(fastboot_exe, str)
+           else fastboot_exe.getvar("ramdisk-state"))
     fields = raw.split()
     if (
         len(fields) != 4
         or fields[0] != expected_state
+        or not all(re.fullmatch(r"[0-9A-Fa-f]{1,16}", value) for value in fields[1:])
         or [int(v, 16) for v in fields[1:]] != [received, total, window]
     ):
         raise RuntimeError(
@@ -236,16 +231,15 @@ def check_ramdisk_state(
         )
 
 
-def build_xnup_payload(
+def encode_xnup_payload(
     kernel_path: Path,
     root_apfs_path: Path,
-    out_path: Path,
     cmdline: str,
     identity: str = "v57",
     memsize_hex: str = DEFAULT_WINDOW,
     checkpoint: str = "",
     usb: bool = True,
-) -> tuple[Path, int, str]:
+) -> bytearray:
     """Assemble an XNUP payload compatible with xnuloader/mkpayload.py."""
     if "\0" in cmdline:
         raise ValueError("cmdline must not contain NUL bytes")
@@ -257,7 +251,7 @@ def build_xnup_payload(
         if any(arg.startswith(("fbwidth=", "fbheight=", "fbscale=", "fbpitch=")) for arg in args):
             raise ValueError("native-4x cannot be combined with framebuffer overrides")
 
-    body = bytearray()
+    body = bytearray(8)  # reserve the header; WinUSB will send this buffer directly
 
     def add(name: str, data: bytes) -> None:
         if not (1 <= len(name) <= 15) or not name.isascii():
@@ -323,11 +317,26 @@ def build_xnup_payload(
         add("checkpoint", checkpoint.encode("ascii") + b"\x00")
     body.extend(b"\x00" * 24)
 
-    payload = struct.pack("<II", XNUP_MAGIC, len(body)) + bytes(body)
-    if len(payload) > PAYLOAD_CONTAINER_MAX:
+    if len(body) > PAYLOAD_CONTAINER_MAX:
         raise RuntimeError(
-            f"XNUP payload size {len(payload)} exceeds loader limit {PAYLOAD_CONTAINER_MAX} bytes"
+            f"XNUP payload size {len(body)} exceeds loader limit {PAYLOAD_CONTAINER_MAX} bytes"
         )
+    struct.pack_into("<II", body, 0, XNUP_MAGIC, len(body) - 8)
+    return body
+
+
+def build_xnup_payload(
+    kernel_path: Path,
+    root_apfs_path: Path,
+    out_path: Path,
+    cmdline: str,
+    identity: str = "v57",
+    memsize_hex: str = DEFAULT_WINDOW,
+    checkpoint: str = "",
+    usb: bool = True,
+) -> tuple[Path, int, str]:
+    """Explicit offline export. The run path only uses the encoder."""
+    payload = encode_xnup_payload(kernel_path, root_apfs_path, cmdline, identity, memsize_hex, checkpoint, usb)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
@@ -335,97 +344,148 @@ def build_xnup_payload(
     return out_path, len(payload), digest
 
 
+def _read_exact(src: BinaryIO, view: memoryview) -> None:
+    pos = 0
+    while pos < len(view):
+        n = src.readinto(view[pos:])
+        if not n:
+            raise EOFError("Unexpected EOF on system image")
+        pos += n
+
+
+def _stream(src: BinaryIO, buffer: memoryview, length: int) -> Iterator[memoryview]:
+    while length:
+        view = buffer[:length]
+        _read_exact(src, view)
+        yield view
+        length -= len(view)
+
+
+def _validate_manifest(inputs: dict, total: int, window: int, block: int) -> None:
+    hashes = inputs.get("block_sha256")
+    if (inputs.get("system_bytes") != total or inputs.get("window_bytes") != window or
+            inputs.get("block_bytes") != block or block > DEFAULT_BLOCK_MIB << 20 or
+            not isinstance(hashes, list) or len(hashes) != (total + block - 1) // block or
+            not all(isinstance(s, str) and re.fullmatch("[a-f0-9]{64}", s)
+                    for s in [inputs.get("system_sha256"), *hashes])):
+        raise ValueError("RAM upload manifest does not match the image, window or block size")
+
+
+def _verified_blocks(src: BinaryIO, inputs: dict) -> Iterator[memoryview]:
+    """Read and verify N+1 while WinUSB consumes N. Never reuse an in-flight buffer."""
+    block, total = inputs["block_bytes"], inputs["system_bytes"]
+    hashes = inputs["block_sha256"]
+    buffers = [memoryview(bytearray(min(block, total))) for _ in range(min(2, len(hashes)))]
+    full = hashlib.sha256()
+
+    def read(index: int) -> memoryview:
+        view = buffers[index % 2][:total - index * block]
+        _read_exact(src, view)
+        if hashlib.sha256(view).hexdigest() != hashes[index]:
+            raise ValueError(f"Wrong SHA-256 for system block {index + 1}")
+        full.update(view)
+        if index + 1 == len(hashes) and full.hexdigest() != inputs["system_sha256"]:
+            raise ValueError("Wrong SHA-256 for system image")
+        return view
+
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        pending = reader.submit(read, 0)
+        for i in range(len(hashes)):
+            ready = pending.result()
+            if i + 1 < len(hashes):
+                pending = reader.submit(read, i + 1)
+            yield ready
+
+
 def upload_system_apfs(
-    fastboot_exe: str,
+    loader: RamLoader,
     system_apfs: Path,
     window_hex: str,
     block_mib: int = DEFAULT_BLOCK_MIB,
-    serial: str = "xnuloader",
+    *,
+    allocated: bool = False,
+    inputs: dict | None = None,
+    progress: Callable[[int, int, float], None] | None = None,
 ) -> None:
-    if not system_apfs.is_file() or system_apfs.stat().st_size == 0:
-        raise FileNotFoundError(f"missing or empty system image: {system_apfs}")
-    total = system_apfs.stat().st_size
-    window = window_bytes(window_hex, total)
-
-    if total <= MAX_DOWNLOAD:
-        print(f"[upload] single-shot ramdisk upload ({total / (1024*1024):.1f} MiB)...")
-        run_fastboot(fastboot_exe, ["oem", "ramdisk"], serial=serial, timeout=20)
-        run_fastboot(fastboot_exe, ["stage", str(system_apfs)], serial=serial, timeout=300)
-        return
-
-    proto = getvar(fastboot_exe, "ramdisk-protocol", serial=serial)
-    if proto != "1":
-        raise RuntimeError(f"loader lacks RAM upload protocol 1 (got {proto!r})")
-
-    print(
-        f"[upload] protocol 1 chunked upload: {total / (1024*1024):.1f} MiB "
-        f"into window 0x{window:x} ({window / (1024**3):.1f} GiB), block={block_mib} MiB",
-        flush=True,
-    )
-    run_fastboot(
-        fastboot_exe,
-        ["oem", "ramdisk", "begin", f"{total:x}", f"{window:x}"],
-        serial=serial,
-        timeout=30,
-    )
-    check_ramdisk_state(fastboot_exe, "receiving", 0, total, window, serial=serial)
-
-    block_bytes = block_mib * 1024 * 1024
-    t0 = time.monotonic()
-    with system_apfs.open("rb") as src, tempfile.TemporaryDirectory(prefix="dodge-ramdisk-") as td:
+    """Send a read-only image. `allocated` attaches to a checked, empty RAM window."""
+    block = block_mib << 20
+    if not 0 < block <= MAX_DOWNLOAD:
+        raise ValueError("Invalid RAM protocol block size")
+    with system_apfs.open("rb", buffering=0) as src:
         before = os.fstat(src.fileno())
-        if before.st_size != total:
-            raise RuntimeError("system image changed before upload")
-        blk_path = Path(td) / "chunk.bin"
+        total = before.st_size
+        window = window_bytes(window_hex, total)
+        if not total:
+            raise ValueError("Empty system image")
+        if inputs is not None:
+            _validate_manifest(inputs, total, window, block)
+        require_idle(loader, window, native_4x=False)
+        if not allocated:
+            check_ramdisk_state(loader, "idle", 0, 0, 0)
+            loader.command(f"oem ramdisk begin {total:x} {window:x}")
+        check_ramdisk_state(loader, "receiving", 0, total, window)
+        if loader.getvar("max-download-size") != "0xffffffff":
+            raise RuntimeError("Loader did not enter RAM transfer mode")
+
+        count = (total + block - 1) // block
+        start = time.monotonic()
+        verified = _verified_blocks(src, inputs) if inputs is not None else None
+        buffer = memoryview(bytearray(min(total, USB_CHUNK))) if verified is None else None
         received = 0
-        chunk_idx = 0
-        total_chunks = (total + block_bytes - 1) // block_bytes
-        while received < total:
-            chunk_idx += 1
-            length = min(block_bytes, total - received)
-            with blk_path.open("wb") as dst:
-                left = length
-                while left > 0:
-                    buf = src.read(min(left, 4 * 1024 * 1024))
-                    if not buf:
-                        raise RuntimeError("unexpected EOF on system image")
-                    dst.write(buf)
-                    left -= len(buf)
-            c0 = time.monotonic()
-            run_fastboot(fastboot_exe, ["stage", str(blk_path)], serial=serial, timeout=300, echo=False)
-            received += length
-            expected_state = "ready" if received == total else "receiving"
-            check_ramdisk_state(fastboot_exe, expected_state, received, total, window, serial=serial)
-            dt = max(0.001, time.monotonic() - c0)
-            elapsed = max(0.001, time.monotonic() - t0)
-            print(
-                f"[upload] chunk {chunk_idx}/{total_chunks}: "
-                f"{received / (1024*1024):.1f}/{total / (1024*1024):.1f} MiB "
-                f"({received * 100.0 / total:.1f}%, chunk={length / dt / (1024*1024):.1f} MiB/s, "
-                f"avg={received / elapsed / (1024*1024):.1f} MiB/s)",
-                flush=True,
-            )
+        try:
+            for i in range(1, count + 1):
+                length = min(block, total - received)
+                if verified is not None:
+                    loader.download(next(verified))
+                else:
+                    loader.download_stream(length, _stream(src, buffer, length))
+                received += length
+                state = "ready" if received == total else "receiving"
+                check_ramdisk_state(loader, state, received, total, window)
+                elapsed = max(0.001, time.monotonic() - start)
+                speed = received / (1 << 20) / elapsed
+                if progress:
+                    progress(i, received, speed)
+                else:
+                    print(f"[WinUSB] {i}/{count}: {received}/{total} bytes, {speed:.1f} MiB/s", flush=True)
+        finally:
+            if verified is not None:
+                verified.close()
         after = os.fstat(src.fileno())
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-            run_fastboot(fastboot_exe, ["oem", "ramdisk", "none"], serial=serial, timeout=20)
-            raise RuntimeError("system image modified during upload; cancelled resident image")
+            loader.command("oem ramdisk none")
+            raise RuntimeError("System image changed during upload; cancelled resident image")
 
 
-def fetch_loader_log(fastboot_exe: str, out_file: Path | None, serial: str = "xnuloader") -> str:
-    run_fastboot(fastboot_exe, ["oem", "log"], serial=serial, timeout=20, echo=False)
-    with tempfile.TemporaryDirectory(prefix="dodge-log-") as td:
-        tmp = Path(td) / "loader.log"
-        run_fastboot(fastboot_exe, ["get_staged", str(tmp)], serial=serial, timeout=30, echo=False)
-        text = tmp.read_text(encoding="utf-8", errors="replace")
-        if out_file is not None:
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            out_file.write_text(text, encoding="utf-8")
-        return text
+def stage_payload(loader: RamLoader, payload: bytearray, total: int, window: int) -> None:
+    if not 0 < len(payload) <= PAYLOAD_CONTAINER_MAX:
+        raise ValueError("Invalid XNUP length")
+    if loader.getvar("result") != "idle" or loader.getvar("max-download-size") != f"0x{PAYLOAD_CONTAINER_MAX:08x}":
+        raise RuntimeError("Loader not ready for XNUP")
+    check_ramdisk_state(loader, "ready", total, total, window)
+    loader.download(payload)
+    check_ramdisk_state(loader, "ready", total, total, window)
+    if loader.getvar("result") != "idle":
+        raise RuntimeError("Loader state changed while staging XNUP")
+
+
+def fetch_loader_log(loader: RamLoader, out_file: Path | None) -> str:
+    # A returned kernel already staged the final log. A live log would replace it.
+    state = loader.getvar("result")
+    if state == "idle" or state.startswith("running "):
+        loader.command("oem log")
+    elif not state.startswith(("returned ", "panic ", "exception ", "not-started ")):
+        raise RuntimeError(f"Unknown loader state: {state!r}")
+    data = loader.read_staged(2 << 20)
+    if out_file is not None:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(data)
+    return data.decode("utf-8", errors="replace")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--fastboot", default=None, help="Path to fastboot.exe")
+    ap.add_argument("--fastboot", help=argparse.SUPPRESS)
     ap.add_argument("--serial", default="xnuloader", help="Fastboot serial (default: xnuloader)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -438,7 +498,7 @@ def main() -> int:
     p_pay.add_argument("--identity", default="v57", choices=["v57", "d22"])
     p_pay.add_argument("--checkpoint", default="")
 
-    p_run = sub.add_parser("run", help="Upload system26.apfs + XNUP payload to xnuloader and oem run")
+    p_run = sub.add_parser("run", help="Stream system26.apfs and XNUP to RAM via WinUSB")
     p_run.add_argument("--system-apfs", type=Path, required=True)
     p_run.add_argument("--kernel", type=Path, required=True)
     p_run.add_argument("--identity", default="v57", choices=["v57", "d22"])
@@ -447,7 +507,8 @@ def main() -> int:
     p_run.add_argument("--checkpoint", default="")
     p_run.add_argument("--skip-system-upload", action="store_true", help="Reuse system26.apfs already in RAM")
     p_run.add_argument("--no-run", action="store_true", help="Stage everything without sending oem run")
-    p_run.add_argument("--payload-out", type=Path, default=None, help="Keep generated XNUP payload at this path")
+    p_run.add_argument("--manifest", type=Path, help="Check transfer_inputs from a components JSON before sending each block")
+    p_run.add_argument("--payload-out", type=Path, help=argparse.SUPPRESS)
 
     for parser in (p_pay, p_run):
         renamed_option(parser, "--helper-apfs", "--root-apfs", type=Path, required=True,
@@ -472,6 +533,8 @@ def main() -> int:
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
     args = ap.parse_args()
+    if args.fastboot and args.cmd != "build-payload":
+        ap.error("USB I/O now uses WinUSB directly; omit --fastboot")
     if args.cmd in ("build-payload", "run"):
         if args.ram_gib is not None:
             args.window = f"{args.ram_gib << 30:x}"
@@ -510,16 +573,11 @@ def main() -> int:
         )
         return 0
 
-    fb = resolve_fastboot(args.fastboot)
-
     if args.cmd == "status":
-        state = require_xnuloader(fb, serial=args.serial, allow_held=True)
-        for v in ("product", "result", "ramdisk-protocol", "ramdisk-state", "screen"):
-            try:
-                print(f"{v}: {getvar(fb, v, serial=args.serial)}")
-            except Exception as e:
-                print(f"{v}: <err: {e}>")
-        log = fetch_loader_log(fb, args.save_log, serial=args.serial)
+        with open_loader(args.serial) as loader:
+            for v in ("product", "result", "ramdisk-protocol", "ramdisk-state", "screen"):
+                print(f"{v}: {loader.getvar(v)}")
+            log = fetch_loader_log(loader, args.save_log)
         print("--- xnuloader log ---")
         print(log)
         return 0
@@ -529,43 +587,30 @@ def main() -> int:
         window_bytes(args.window, total)
         if not total or not 0 < args.block_mib <= MAX_DOWNLOAD // (1 << 20):
             ap.error("empty system disk or invalid transfer block size")
-        if args.payload_out and any(args.payload_out.resolve() == p.resolve()
-                                    for p in (args.kernel, args.helper_apfs, args.system_apfs)):
-            ap.error("--payload-out must not overwrite an input file")
-        # Reject incompatible kernels and malformed payloads before uploading the disk.
-        with tempfile.TemporaryDirectory(prefix="dodge-payload-") as td:
-            pay_path = args.payload_out or (Path(td) / "payload-dodge.bin")
-            build_xnup_payload(
-                kernel_path=args.kernel,
-                root_apfs_path=args.helper_apfs,
-                out_path=pay_path,
-                cmdline=args.cmdline,
-                identity=args.identity,
-                memsize_hex=args.window,
-                checkpoint=args.checkpoint,
-                usb=True,
-            )
-            require_xnuloader(fb, serial=args.serial, allow_held=False)
-            if NATIVE_UI_ARG in args.cmdline.split() and getvar(fb, "dodge-ui-scale", args.serial) != "4":
-                raise RuntimeError("loader does not support native-4x on this panel")
-            if window == EXTENDED_WINDOW and getvar(fb, "dodge-ram16", args.serial) != "1":
-                raise RuntimeError("loader does not support the 16 GiB resident layout")
+        if args.payload_out:
+            ap.error("run is read-only on the host; use build-payload --out for an offline export")
+        if args.checkpoint and not re.fullmatch(r"[0-9]{1,10}", args.checkpoint):
+            ap.error("--checkpoint must be a decimal checkpoint number")
+        payload = encode_xnup_payload(args.kernel, args.helper_apfs, args.cmdline, args.identity,
+                                      args.window, args.checkpoint)
+        digest = hashlib.sha256(payload).hexdigest()
+        inputs = None
+        if args.manifest:
+            inputs = json.loads(args.manifest.read_bytes())["transfer_inputs"]
+            _validate_manifest(inputs, total, window, args.block_mib << 20)
+            if inputs["payload_sha256"] != digest or inputs["cmdline"] != args.cmdline:
+                raise ValueError("Payload or boot arguments differ from the transfer manifest")
+        print(f"[WinUSB] XNUP in RAM: {len(payload)} bytes, sha256={digest}", flush=True)
+        with open_loader(args.serial) as loader:
+            require_idle(loader, window, NATIVE_UI_ARG in args.cmdline.split())
             if not args.skip_system_upload:
-                upload_system_apfs(fb, args.system_apfs, args.window, args.block_mib, args.serial)
-            elif total > MAX_DOWNLOAD:
-                check_ramdisk_state(fb, "ready", total, total, window, args.serial)
+                upload_system_apfs(loader, args.system_apfs, args.window, args.block_mib, inputs=inputs)
+            stage_payload(loader, payload, total, window)
+            if args.no_run:
+                print("[WinUSB] System and payload staged; --no-run selected.")
             else:
-                print("[upload] reusing single-shot system disk:", getvar(fb, "ramdisk-state", serial=args.serial))
-            print("[payload] staging XNUP payload into xnuloader...", flush=True)
-            run_fastboot(fb, ["stage", str(pay_path)], serial=args.serial, timeout=120)
-
-        if args.no_run:
-            print("[run] --no-run specified; ready for `fastboot -s xnuloader oem run`.")
-            return 0
-
-        print("[run] starting XNU via `oem run`...", flush=True)
-        run_cmd = ["oem", "run"] + ([args.checkpoint] if args.checkpoint else [])
-        run_fastboot(fb, run_cmd, serial=args.serial, timeout=60)
+                print("[WinUSB] Starting XNU...", flush=True)
+                loader.command("oem run" + (f" {args.checkpoint}" if args.checkpoint else ""))
         return 0
 
     return 2

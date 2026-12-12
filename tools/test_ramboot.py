@@ -20,9 +20,10 @@ class ResidentKernelTests(unittest.TestCase):
         self.root = self.folder / "root"
         self.root.write_bytes(b"helper")
         self.kernel.write_bytes(b"cpufreq: dodge idle tick ready\0")
+        self.enterContext(patch.object(ramboot, "open_loader", side_effect=AssertionError("unexpected USB access")))
 
     def invoke(self, *args, legacy=False):
-        argv = ["ramboot.py", "--fastboot", "offline", *args,
+        argv = ["ramboot.py", *args,
                 "--kernel", str(self.kernel), "--root-apfs" if legacy else "--helper-apfs", str(self.root)]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
                 patch.object(ramboot, "run_fastboot", side_effect=AssertionError("unexpected USB access")):
@@ -142,10 +143,13 @@ class ResidentKernelTests(unittest.TestCase):
             self.build("desktop", 14, "--display", "native-4x", "--identity", "d22")
         disk = self.folder / "system"
         disk.write_bytes(b"resident")
-        with patch.object(ramboot, "require_xnuloader", return_value="idle"), \
-                patch.object(ramboot, "getvar", return_value=""), \
-                self.assertRaisesRegex(RuntimeError, "loader does not support"):
-            self.invoke("run", "--system-apfs", str(disk), "--profile", "desktop")
+        with patch.object(ramboot, "open_loader") as opened:
+            loader = opened.return_value.__enter__.return_value
+            loader.getvar.side_effect = {"result": "idle", "version-bootloader": "dodge-zw-14",
+                                         "ramdisk-protocol": "1", "dodge-ui-scale": ""}.__getitem__
+            with self.assertRaisesRegex(RuntimeError, "loader does not support"):
+                self.invoke("run", "--system-apfs", str(disk), "--profile", "desktop")
+            loader.command.assert_not_called()
 
     def test_extended_window_needs_matching_layout_and_isolates_memory_change(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

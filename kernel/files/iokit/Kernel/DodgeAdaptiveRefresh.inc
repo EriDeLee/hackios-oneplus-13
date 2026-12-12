@@ -17,9 +17,9 @@ DodgeAdaptiveRefreshRequested(void)
 }
 
 static struct {
-	uint32_t peak;                  /* rate measured with automatic transfers, before publishing modes */
+	uint32_t peak, automatic_hz;    /* demand may support a faster cadence than automatic transfers */
 	uint32_t boot_vsync, boot_auto;
-	bool mode2, changed, triggered, floor_set, failed;
+	bool mode2, changed, triggered, floor_set, failed, republish;
 	uint64_t sample_start, sample_flips;
 	uint32_t sample_count;
 } dodge_refresh;
@@ -109,15 +109,41 @@ dodge_measure_rate(void)
 {
 	uint64_t begin = micros(mach_absolute_time());
 	uint32_t before = dcs_frames();
-	IOSleep(200);
+	/* DPU 12 exposes both panel and MDP frame counters. Log the latter
+	 * alongside sampled TE line resets and DSI busy edges. None of those
+	 * alone proves the display took a new address. */
+	uint32_t mdp = flip_rd(FLIP_INTF(1) + FLIP_INTF_MDP_FRAMES);
+	uint32_t line = flip_rd(FLIP_INTF(1) + FLIP_INTF_TEAR_COUNT) & 0xffffu;
+	uint32_t busy = dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY;
+	uint32_t resets = 0, starts = 0;
+	for (unsigned i = 0; i < 220 && micros(mach_absolute_time()) - begin < 200000; i++) {
+		IOSleep(1);
+		uint32_t next = flip_rd(FLIP_INTF(1) + FLIP_INTF_TEAR_COUNT) & 0xffffu;
+		uint32_t active = dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY;
+		resets += next < line;
+		starts += active && !busy;
+		line = next;
+		busy = active;
+	}
 	uint32_t frames = dcs_frames() - before;
 	uint64_t us = micros(mach_absolute_time()) - begin;
+	mdp = flip_rd(FLIP_INTF(1) + FLIP_INTF_MDP_FRAMES) - mdp;
+	IOLog("dodge: AA569 counters INTF %u MDP %u TE resets %u DSI starts %u in %llu us\n",
+	    frames, mdp, resets, starts, (unsigned long long)us);
 	if (us < 180000 || us > 350000 || frames > 48) return 0;
 	uint32_t hz = (uint32_t)((frames * 1000000ULL + us / 2) / us);
 	IOLog("dodge: INTF1 %u transfers in %llu us, %u Hz\n", frames, (unsigned long long)us, hz);
 	if (hz >= 114 && hz <= 126) return 120;
 	if (hz >= 54 && hz <= 66) return 60;
+	if (hz >= 27 && hz <= 33) return 30;
 	return 0;
+}
+
+static uint32_t
+dodge_stable_rate(void)
+{
+	uint32_t first = dodge_measure_rate();
+	return first && dodge_measure_rate() == first ? first : 0;
 }
 
 /* Find the start of a burst, then the idle part of the 60 Hz TE cycle.
@@ -168,7 +194,9 @@ static bool
 dodge_resume_continuous(void)
 {
 	if (!dodge_refresh.triggered || !dodge_restore_automatic()) return false;
-	IOLog("dodge: LTPO transfer timeout, restored automatic transfers\n");
+	__atomic_store_n(&dodge_refresh.peak, dodge_refresh.automatic_hz, __ATOMIC_RELEASE);
+	dodge_refresh.republish = true;
+	IOLog("dodge: LTPO transfer timeout, restored automatic transfers at %u Hz\n", dodge_refresh.automatic_hz);
 	return true;
 }
 
@@ -189,6 +217,28 @@ dodge_restore_timing(void)
 	}
 	dodge_refresh.floor_set = dodge_refresh.changed = false;
 	return true;
+}
+
+/* Re-present the boot slot only, before exposing the framebuffer. A write
+ * acknowledgement or a fast TE alone does not count as a successful burst. */
+static bool
+dodge_demand_burst(bool waking)
+{
+	uint32_t last = dcs_frames();
+	uint64_t began = micros(mach_absolute_time());
+	for (unsigned i = 0; i < 24; i++) {
+		flip_point(0);
+		if (!flip_taken(30000, true) || !dodge_dsi_idle(10000)) return false;
+		if (micros(mach_absolute_time()) - began > 211000) break;
+	}
+	uint64_t elapsed = micros(mach_absolute_time()) - began;
+	uint32_t frames = dcs_frames() - last;
+	if (waking) {
+		IOLog("dodge: AA569 wake test %u transfers in %llu us\n", frames, (unsigned long long)elapsed);
+	} else {
+		IOLog("dodge: AA569 demand test %u transfers in %llu us\n", frames, (unsigned long long)elapsed);
+	}
+	return frames == 24 && elapsed >= 190000 && elapsed <= 211000;
 }
 
 static bool
@@ -212,27 +262,31 @@ dodge_enable_self_refresh(void)
 		flip_point(0);
 		if (!flip_taken(30000, true) || !dodge_dsi_idle(10000)) return false;
 	}
-	if (dcs_frames() - stopped != 3 || !dodge_set_self_refresh(true)) return false;
+	if (dcs_frames() - stopped != 3 || !dodge_demand_burst(false) || !dodge_demand_burst(false)) return false;
+	if (!dodge_set_self_refresh(true)) return false;
 	dodge_refresh.floor_set = true;
-	IOSleep(150);
 	uint32_t last = dcs_frames();
-	if (last - stopped != 3) return false;
+	IOSleep(150);
+	if (dcs_frames() != last) return false;
 	flip_point(0);
 	if (!flip_taken(30000, true) || !dodge_dsi_idle(10000) || dcs_frames() - last != 1) return false;
-	/* A single wake proves neither a fast second frame nor sustained TE.
-	 * Re-present A for a short burst. Do not include these in the FPS log. */
-	last = dcs_frames();
-	uint64_t began = micros(mach_absolute_time());
-	for (unsigned i = 0; i < 24; i++) {
-		flip_point(0);
-		if (!flip_taken(30000, true) || !dodge_dsi_idle(10000)) return false;
-	}
-	uint64_t elapsed = micros(mach_absolute_time()) - began;
-	uint32_t frames = dcs_frames() - last;
-	IOLog("dodge: AA569 wake test %u transfers in %llu us\n", frames, (unsigned long long)elapsed);
-	if (frames != 24 || elapsed < 190000 || elapsed > 211000) return false;
+	if (!dodge_demand_burst(true)) return false;
 	IOLog("dodge: LTPO demand transfers verified, requested idle floor 1 Hz\n");
 	return true;
+}
+
+/* Startup only: a successful register write is not a measured fallback. */
+static void
+dodge_check_fallback(bool restored)
+{
+	uint32_t measured = 0;
+	if (restored && flip_rd(dodge_auto_reg) == dodge_refresh.boot_auto) {
+		IOSleep(50);
+		measured = dodge_stable_rate();
+	}
+	dodge_refresh.peak = measured ? measured : 60;
+	IOLog("dodge: AA569 automatic fallback measured %u Hz, registers restored %u\n",
+	    measured, (unsigned)restored);
 }
 
 static void
@@ -263,8 +317,12 @@ dodge_refresh_start(void)
 		IOLog("dodge: adaptive refresh skipped, incompatible DSI0\n");
 		return;
 	}
-	uint32_t initial = dodge_measure_rate();
-	if (!initial || dodge_measure_rate() != initial) return;
+	uint32_t initial = dodge_stable_rate();
+	if (!initial) return;
+	if (initial == 30) {
+		dodge_refresh.peak = initial;
+		return;
+	}
 	int power = dodge_panel_byte(0x0a);
 	if (power != 0x9c || dodge_panel_byte(0xda) != 0x5e || dodge_panel_byte(0xdb) != 0x76 ||
 	    dodge_panel_byte(0xdc) != 0x01) {
@@ -280,26 +338,46 @@ dodge_refresh_start(void)
 			IOLog("dodge: no confirmed AA569 timing switch\n");
 			return;
 		}
-		dodge_refresh.changed = true;
+		/* #25 inherited the 120 Hz line clock (50 ticks) but delivered
+		 * 60 automatic frames/s both before and after the 120 Hz packet.
+		 * Sending the nominal 60 Hz divisor then halved it again to 30.
+		 * Only undo a mode change we can establish, including on exit. */
+		dodge_refresh.changed = sync != 0x180032;
 		if (sync != 0x180032) dodge_set_vsync_count(0x180032);
 		IOLog("dodge: AA569 timing sent, awaiting transfer measurements\n");
 		IOSleep(50);
 	} else if (sync != 0x180032) {
 		return;
 	}
-	if (flip_rd(dodge_vsync_reg) != 0x180032 || dodge_measure_rate() != 120 || dodge_measure_rate() != 120) {
-		bool restored = dodge_restore_timing();
-		IOLog("dodge: 120 Hz not confirmed, restore %u\n", (unsigned)restored);
+	uint32_t automatic = flip_rd(dodge_vsync_reg) == 0x180032 ? dodge_stable_rate() : 0;
+	bool half_rate = initial == 60 && sync == 0x180032 && automatic == 60;
+	if (initial == 60 && automatic == 60 && !half_rate) {
+		/* A 100-tick handoff needs its clock back, not another divisor. */
+		dodge_refresh.changed = false;
+		dodge_set_vsync_count(sync);
+		dodge_check_fallback(flip_rd(dodge_vsync_reg) == sync);
 		return;
 	}
-	dodge_refresh.peak = 120;
-	IOLog("dodge: AA569 120 Hz confirmed\n");
-	if (!dodge_enable_self_refresh()) {
+	if (automatic != 120 && !half_rate) {
+		dodge_check_fallback(dodge_restore_timing());
+		return;
+	}
+	dodge_refresh.automatic_hz = automatic;
+	if (half_rate) {
+		IOLog("dodge: AA569 automatic 60 Hz on 50-tick handoff, testing demand without another divisor\n");
+	} else if (initial == 60) {
+		dodge_refresh.changed = true;
+	}
+	if (dodge_enable_self_refresh()) {
+		dodge_refresh.peak = 120;
+	} else {
 		bool restored = dodge_restore_automatic();
 		if (restored && dodge_refresh.floor_set && !dodge_refresh.failed && dodge_dsi_idle(10000) &&
 		    dodge_set_self_refresh(false)) dodge_refresh.floor_set = false;
-		IOLog("dodge: LTPO test failed, automatic transfers restored %u\n", (unsigned)restored);
+		IOLog("dodge: LTPO test failed, checking automatic transfers\n");
+		dodge_check_fallback(restored);
 	}
+	if (dodge_refresh.peak == 120) IOLog("dodge: AA569 120 Hz confirmed\n");
 }
 
 /* Count confirmed address changes separately from rendered swaps and

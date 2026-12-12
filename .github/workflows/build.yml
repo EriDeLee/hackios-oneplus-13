@@ -423,6 +423,8 @@ jobs:
             grep -aq "reuse budget" "$kernel"
             grep -aq "dodge: refresh handoff sync" "$kernel"
             grep -aq "dodge: starting AA569 display after platform services" "$kernel"
+            grep -aq "dodge: AA569 demand test" "$kernel"
+            grep -aq "dodge: AA569 automatic fallback measured" "$kernel"
             grep -aq "dodge: AA569 120 Hz confirmed" "$kernel"
             grep -aq "dodge: LTPO demand transfers verified" "$kernel"
             grep -aq "dodge: GPU peak" "$kernel"

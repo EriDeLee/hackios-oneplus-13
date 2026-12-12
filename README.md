@@ -112,6 +112,31 @@ python tools/build_images.py --target helper --ipsw-dir IPSW_DIR --userland-dist
 python tools/ramboot.py build-payload --kernel KERNEL --helper-apfs local/images/root26.apfs --profile desktop --ram-gib 14 --out local/desktop.bin
 ```
 
+### USB streaming on Windows
+
+Once the phone is in the OnePlus USB RAM loader, `run` opens its WinUSB
+interface directly. It reads the images once, builds the XNUP payload in
+memory, and sends both through the same connection. It creates no temporary
+files. Use `build-payload --out` separately to save a payload.
+
+```text
+python -B tools/ramboot.py run --system-apfs SYSTEM --kernel KERNEL --helper-apfs HELPER --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --gpu-max-mhz 1100 --manifest COMPONENTS.json --no-run
+```
+
+`--no-run` stops after staging. The loader acknowledges each protocol block
+(default 256 MiB) and reports its cumulative byte count. WinUSB sends data
+in 1 MiB writes to match the loader's receive buffer.
+
+With `--manifest`, the `transfer_inputs` object must match the boot arguments,
+payload SHA-256, RAM window, system size, block size, and block and system
+SHA-256 hashes. Two reusable buffers let the host verify the next block while
+sending the current one (up to 512 MiB total). The last block is held until the
+full image hash matches. Without a manifest the uploader reuses a single 1 MiB
+buffer and checks lengths and acknowledgments only. `--skip-system-upload`
+checks the size and window of a ready disk; the loader cannot hash its contents.
+
+### Desktop profiles
+
 | Profile | What it tests |
 | --- | --- |
 | Omitted | Original clock and memory settings with the 4× UI: 13 GiB by default, 160 MHz GPU, 2 GiB compressor pool. The original desktop run panicked while decompressing a WKdm page. |
@@ -272,7 +297,7 @@ Older scripts can still pass the previous option names. `--help` shows the
 current names. The USB protocol and kernel arguments (`memsize`, `fb_flip`,
 `dodge_surface_hold`) use the same encoding as #23.
 
-### R11 display changes and startup fix (pending device verification)
+### R11 display changes and startup fix
 
 Run 24 on PJZ110 identified the AA569 P 3 A0019 panel, measured 60 Hz twice
 and timed one image transfer at 6885 µs. iOS started while the framebuffer
@@ -289,21 +314,13 @@ python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --
 
 `--gpu-max-mhz 1100` selects the highest of the 14 stock .402 levels for
 this bin. It keeps the 160 MHz floor, load and touch response, and thermal
-limits. Run 24 accepted the boot argument but exited before a desktop load
-could exercise the top level.
+limits. Run 25 reached the Chinese desktop. The GPU driver reported 1100 MHz
+during interaction and 160 MHz after it stopped.
 
 `--adaptive-refresh` includes frame protection. It checks the inherited
 display route, DSI controller, power mode, panel ID and PWM selector before
 requesting the [stock .402 120 Hz timing](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/display-devicetree/oplus/panel/dsi-panel-AA569-P-3-A0019-dsc-cmd.dtsi#L45-L73).
 Both native timings use a 1363.2 MHz link clock and a 6800 µs transfer budget.
-The kernel advertises 120 Hz only after two matching controller measurements.
-
-The LTPO test checks that transfers can stop, restart and sustain a 24-frame
-burst. It requests a 1 Hz panel self-refresh floor and publishes a 10–120 Hz
-range to Core Animation on success. A failed demand-mode test attempts to
-restore continuous transfers. `dodge: refresh target` counts confirmed new
-frames separately from link transfers. Neither counter measures the panel's
-internal scan rate while idle. Check motion and idle behavior on the phone.
 
 In the R10 app switcher, two 360×792 images repeatedly failed Metal's
 64-byte row alignment check. The screenshots also showed a dark rectangle
@@ -318,6 +335,22 @@ GPU submission or CPU update counter during the copy cancels that flip.
 the entire off-screen buffer. To reduce repeated large allocations, the
 display service can retain up to 160 MiB of idle buffers when at least
 1 GiB is available. Other clients keep the previous limits.
+
+### R12 refresh qualification (pending device verification)
+
+Run 25 measured 60 transfers/s on the inherited 50-tick line clock, both
+before and after the 120 Hz command. After the nominal 60 Hz fallback the
+controller delivered only 30.2 transfers/s. In 45.4 s of interaction it
+reported 1372 transfers and 1223 confirmed buffer changes (26.9 FPS).
+
+On that handoff the driver now tests frame-by-frame triggering before
+applying another divider. Two 24-frame bursts must each take 190–211 ms
+before the driver requests a 1 Hz idle floor. It checks a third burst after
+idle before publishing a 10–120 Hz range to Core Animation. Failed startup
+tests restore continuous transfers and measure the rate again. Look for
+`dodge: AA569 counters`, `dodge: AA569 demand test` and
+`dodge: AA569 automatic fallback measured`. The controller cannot measure
+the panel's internal scan rate during self-refresh.
 
 ### Camera bring-up
 

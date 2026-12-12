@@ -755,8 +755,19 @@ def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
     replace_once(flip, "\tif (flip.pending && !flip_taken(40000, true)) {",
                  """\tif (flip.pending && !flip_taken(40000, true) &&
 \t    (!dodge_resume_continuous() || !flip_taken(40000, true))) {""")
+    # Both timeout paths run on the presenter with fLock held. If demand
+    # mode was faster than automatic refresh, update the iOS timing too.
+    replace_once(cpp, "\tfBase = target;",
+                 """\tfBase = target;
+\tif (dodge_refresh.republish) {
+\t\tdodge_refresh.republish = false;
+\t\tpublishModes();
+\t}""")
     replace_once(cpp, "\tif (flip.watch_began == 0) {",
-                 """\tif (dodge_refresh.triggered) (void)dodge_resume_continuous();
+                 """\tif (dodge_refresh.triggered && dodge_resume_continuous()) {
+\t\tdodge_refresh.republish = false;
+\t\tpublishModes();
+\t}
 \tif (flip.watch_began == 0) {""")
     replace_once(flip, "MiniIOMobileFramebufferQuiesce(void)\n{",
                  "MiniIOMobileFramebufferQuiesce(void)\n{\n\tif (!dodge_restore_automatic()) return false;")
@@ -772,7 +783,10 @@ def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
     replace_once(cpp, "\tflip_start(vinfo.v_physaddr, fBase, fRowBytes * fPanelHeight, fPanelHeight);",
                  """\tflip_start(vinfo.v_physaddr, fBase, fRowBytes * fPanelHeight, fPanelHeight);
 \tdodge_refresh_start();""")
-    replace_once(cpp, "refreshHz(void)\n{", "refreshHz(void)\n{\n\tif (dodge_refresh.peak) return dodge_refresh.peak;")
+    replace_once(cpp, "refreshHz(void)\n{", """refreshHz(void)
+{
+\tuint32_t measured = __atomic_load_n(&dodge_refresh.peak, __ATOMIC_ACQUIRE);
+\tif (measured) return measured;""")
     replace_once(pacing, "uint32_t told = gCARefreshHz;",
                  "uint32_t told = dodge_refresh.peak ? dodge_refresh.peak : gCARefreshHz;")
     replace_once(pacing, '\tsetNumber(refresh, "displayMaxRefreshInterval", interval);',
@@ -780,7 +794,8 @@ def patch_adaptive_refresh(iokit: Path, repo_root: Path) -> None:
 \t * below 10 Hz is independent of the application's render cadence. */
 \tsetNumber(refresh, "displayMaxRefreshInterval", dodge_refresh.triggered ? (1ULL << 32) / 10 : interval);""")
     replace_once(cpp, "\t\treportFrameTimes();", "\t\treportFrameTimes();\n\t\tdodge_refresh_stats();")
-    replace_once(cpp, "\tpublishModes();", "\tdodge_refresh_stats();\n\tpublishModes();")
+    replace_once(cpp, '\tpublishModes();\n\tsetName("disp0");',
+                 '\tdodge_refresh_stats();\n\tpublishModes();\n\tsetName("disp0");')
     # At 120 Hz don't read the entire native image twice just to rediscover
     # a full-screen swipe. Recheck periodically and after pauses. Keep the
     # existing partial-update path for sparse frames, including a ticking clock.
