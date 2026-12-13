@@ -2,6 +2,7 @@
  * Two reads of 0016 over SDA1/SCL1. Use GPIO open drain for this
  * transaction: no shared Titan reset, queue writes or capture DMA. */
 #include "dodge_camera_probe.inc"
+#include "dodge_camera_mode.inc"
 
 /* The four AO clock enables at the end of cam_cc_sun_probe in the
  * original .402 vendor_boot. No resets or PLL programming are needed. */
@@ -13,6 +14,8 @@ struct dodge_cam_board {
 	uint32_t ao[4], ao_changes;
 	uint32_t ahb, xo, cam_ahb, vote, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
 	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only, titan_owned;
+	const uint8_t *program;
+	bool mode_ok;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
 static const uint32_t dc_pins[] = {90, 115, 116};
@@ -410,12 +413,18 @@ dc_delay(void *ctx __unused, uint32_t us)
 }
 
 static enum dodge_cam_status
-dc_id(void *ctx __unused, struct dodge_cam_result *r)
+dc_id(void *ctx, struct dodge_cam_result *r)
 {
+	struct dodge_cam_board *b = ctx;
 	uint16_t repeat;
 	if (!od_i2c_read16_reg16(115, 116, 0x1a, 0x0016, &r->chip) ||
 	    !od_i2c_read16_reg16(115, 116, 0x1a, 0x0016, &repeat) || repeat != r->chip) return DCAM_IO;
-	return r->chip == 0x9186 ? DCAM_MATCH : DCAM_DIFFERENT;
+	if (r->chip != 0x9186) return DCAM_DIFFERENT;
+	if (b->program && b->titan_owned) {
+		dc_receiver_state();
+		b->mode_ok = dc_standby(b->program);
+	}
+	return DCAM_MATCH;
 }
 
 static void
@@ -423,8 +432,18 @@ dodge_camera_identify(void)
 {
 	struct dodge_cam_board board = {0};
 	struct dodge_cam_result r;
+	uint32_t mode = 0;
+	if (PE_parse_boot_argn("dodge_camera_mode", &mode, sizeof(mode))) {
+		if (mode != 7 || !(board.program = dc_program())) {
+			printf("dodge: camera mode rejected before power\n");
+			return;
+		}
+		dc_receiver_route();
+	}
 	const struct dodge_cam_ops ops = {&board, dc_claim, dc_release, dc_delay, NULL, NULL, dc_id};
 	bool ok = dodge_camera_probe_main(&ops, &r);
 	printf("dodge: main camera GPIO115/116 id %#x status %u step %u pending %#x verified %u\n",
 	    r.chip, (unsigned)r.status, (unsigned)r.failed_at, r.pending, ok ? 1u : 0u);
+	if (mode) printf("dodge: camera standby verified %u pending %#x\n",
+	    (unsigned)(ok && board.mode_ok), r.pending);
 }

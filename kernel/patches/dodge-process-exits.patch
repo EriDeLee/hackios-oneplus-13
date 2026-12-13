@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1756,6 +1756,34 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+@@ -1756,6 +1756,36 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
  	proc_transend(p, 1);
  	proc_unlock(p);
  
@@ -11,14 +11,16 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 +	bool dodge_camera_exit = !strcmp(p->p_comm, "cameracaptured");
 +	bool dodge_radio_exit = !strcmp(p->p_comm, "bluetoothd") || !strcmp(p->p_comm, "wifid") ||
 +	    !strcmp(p->p_comm, "dodge-blue") || !strcmp(p->p_comm, "bluetoothaudiod");
-+	if (dodge_camera_exit || dodge_radio_exit || !strcmp(p->p_comm, "backboardd") || !strcmp(p->p_comm, "SpringBoard")) {
++	bool dodge_test_exit = !strcmp(p->p_comm, "dodge-gestures");
++	if (dodge_camera_exit || dodge_radio_exit || dodge_test_exit || !strcmp(p->p_comm, "backboardd") || !strcmp(p->p_comm, "SpringBoard")) {
 +		extern bool platform_is_dodge(void);
 +		extern uint32_t memorystatus_get_available_page_count(void);
 +		extern int adreno8_say(const char *, ...);
 +		if (platform_is_dodge()) {
 +#define DODGE_EXIT_FORMAT "%s pid %d status %#x signal %d reason %u:%#llx " \
 +			    "jetsam %#x footprint %llu peak %llu limit %llu MiB available %llu MiB at %llu ticks\n"
-+			adreno8_say(dodge_radio_exit ? "dodge: radio exit " DODGE_EXIT_FORMAT :
++			adreno8_say(dodge_test_exit ? "dodge: test exit " DODGE_EXIT_FORMAT :
++			    dodge_radio_exit ? "dodge: radio exit " DODGE_EXIT_FORMAT :
 +			    dodge_camera_exit ? "dodge: camera exit " DODGE_EXIT_FORMAT : "dodge: display exit " DODGE_EXIT_FORMAT,
 +			    p->p_comm, proc_getpid(p), (unsigned)rv, (int)WTERMSIG(rv),
 +			    exit_reason ? exit_reason->osr_namespace : 0u,

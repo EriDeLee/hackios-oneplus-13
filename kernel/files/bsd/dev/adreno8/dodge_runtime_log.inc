@@ -32,7 +32,7 @@ dodge_record_runtime_event(const char *line)
 #define DODGE_MATCH(s) (strnstr(line, s, sizeof(dodge_runtime_log[0].text)) != NULL)
 	if (DODGE_MATCH("dodge: GPU terminal")) {
 		dodge_save_record(DODGE_TERMINAL, DODGE_EXITS, line);
-	} else if (DODGE_MATCH("dodge: display exit ")) {
+	} else if (DODGE_MATCH("dodge: display exit ") || DODGE_MATCH("dodge: test exit ")) {
 		dodge_save_record(DODGE_EXITS, DODGE_CAMERA, line);
 	} else if (DODGE_MATCH("dodge: camera exit ")) {
 		dodge_save_record(DODGE_CAMERA, DODGE_RADIO, line);

@@ -2054,7 +2054,7 @@ annibale_buttons_init(void)
 \t\t}""",
     )
 
-    for name in ("dodge_camera_probe.inc", "dodge_camera_board.inc"):
+    for name in ("dodge_camera_probe.inc", "dodge_camera_board.inc", "dodge_camera_mode.inc"):
         shutil.copy2(repo_root / "kernel/files/bsd/dev/dodge" / name, upstream_drivers / name)
     replace_once(upstream_drivers / "annibale_camera.c",
                  "void\nannibale_camera_init(void)\n{\n\tstatic bool initialized = false;",

@@ -159,3 +159,30 @@ class SensorModule:
                     f"{self.name} mode {mode['mode']}: inconsistent RAW10 timing")
             result.append({**mode, "stride": stride, "dma_bytes": dma})
         return result
+
+
+def main_standby_program(data: bytes) -> bytes:
+    """Encode only .402 initialization and mode 7, never the stream/stop tables."""
+    require(hashlib.sha256(data).hexdigest() == "cda7aa5979dc7ed06a22f32d0a2e1ef5cf5dcb53acd5ad7baabcc949fb95f507",
+            "expected the .402 dodgemain module")
+    sensor = SensorModule(data)
+    require(sensor.slot == 0 and sensor.name == "dodgemain" and sensor.lanes == 0x210 and
+            sensor.identity["expected_id"] == 0x9186 and sensor.identity["bus_address_7bit"] == 0x1a,
+            "wrong main sensor")
+    mode, = [m for m in sensor.previews() if m["mode"] == 7]
+    stream, = mode["streams"]
+    require((stream["width"], stream["height"], mode["phy"], mode["lanes"], mode["fps"],
+             mode["line_length"], mode["frame_length"]) == (1984, 1488, "C-PHY", 3, 24, 14976, 2380),
+            "unexpected .402 preview timing")
+    # Preserve sequential bursts, including the 388-byte block. Every
+    # transaction carries its own 16-bit big-endian start and byte count.
+    out = bytearray()
+    for group in sensor.init + mode["settings"]:
+        reg, values = group["address"], group["values"]
+        require((group["address_bytes"], group["data_bytes"], group["delay_us"]) == (2, 1, 0)
+                and 0x100 < reg <= 65536 - len(values) and 1 <= len(values) <= 388,
+                "unsupported main camera transaction")
+        out += struct.pack(">HH", reg, len(values)) + bytes(values)
+    require(len(out) == 1695 and hashlib.sha256(out).hexdigest() ==
+            "33fa4db6ffc35951d322b061bbf9313c95667636853b024eac9825760dd32ab7", "mode 7 digest mismatch")
+    return bytes(out)
