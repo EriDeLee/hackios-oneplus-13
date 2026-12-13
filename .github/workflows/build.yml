@@ -445,6 +445,8 @@ jobs:
             grep -aq "dodge: camera supply" "$kernel"
             grep -aq "dodge: isolated inherited MX/CX on TCS0" "$kernel"
             grep -aq "dodge: Peach physical" "$kernel"
+            grep -aq "dodge: RAM boot UTC" "$kernel"
+            grep -aq "dodge: Ganges peripheral rate sent before HCI" "$kernel"
             grep -aq "AA569 frame retirement" "$kernel"
             grep -aq "dodge: direct stopped" "$kernel"
             grep -aq "dodge: direct %u confirmed" "$kernel"

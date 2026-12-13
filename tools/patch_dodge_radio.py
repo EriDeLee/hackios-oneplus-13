@@ -96,6 +96,25 @@ def power(file: Path):
 
 
 def bluetooth(file: Path):
+    # Ganges has a second UART consumer. Wake it and update its line
+    # speed before changing the HCI or host rate. UART writes drain TX.
+    change(file, "\tuint32_t soc = chip.soc;", """\tstatic const uint8_t wake[] = {0xfd};
+\tstatic const uint8_t peripheral[] = {0x31, 0, 0xf1, 0xff, 2, 2, QCA_BAUDRATE_3000000};
+\tif (annibale_bt_uart_get_baud() != BT_BAUD || !annibale_bt_uart_write(wake, sizeof(wake))) return false;
+\tms(10);
+\tif (!annibale_bt_uart_write(peripheral, sizeof(peripheral))) return false;
+\tms(100);
+\t(void)annibale_bt_uart_poll();
+\tdiscard_startup_rx();
+\tbt_say("dodge: Ganges peripheral rate sent before HCI\\n");
+\tuint32_t soc = chip.soc;""")
+    change(file, "\tif (!switched || !rom_version(\"at download rate\") || soc != chip.soc || rom != chip.rom) {",
+           """\tif (switched) {
+\t\tms(100);
+\t\t(void)annibale_bt_uart_poll();
+\t\tdiscard_startup_rx();
+\t}
+\tif (!switched || !rom_version("at download rate") || chip.product != 0x21 || soc != chip.soc || rom != chip.rom) {""")
     change(file, "static void\nboard_id(void)", "static bool\nboard_id(void)")
     change(file, '\t\tbt_say("bt: board: id %#x\\n", chip.board);',
            '\t\tbt_say("bt: board: id %#x\\n", chip.board);\n\t\treturn true;')
@@ -141,6 +160,8 @@ def patch_radio(kdir: Path, repo: Path):
     mhi = dev / "mhi"
     ann = dev / "annibale"
     preserve_boot_votes(ann / "annibale_rpmh.c")
+    change(ann / "annibale_apps_smmu_private.h", "#define ANNIBALE_APPS_SMMU_MAX_SMRS 128u",
+           "#define ANNIBALE_APPS_SMMU_MAX_SMRS 256u")
     power(mhi / "mhi_pcie_power.c")
     bluetooth(ann / "annibale_bt_hci.c")
     pci = mhi / "mhi_pcie.c"
@@ -228,6 +249,15 @@ bt_default_address(uint8_t out[6])
            "io_map((vm_map_offset_t)dodge_radio_physical, (vm_size_t)dma.size, VM_WIMG_WCOMB,")
     change(fw, "\tif (image == NULL || disk_size == 0 || disk_size > MAX_SEGMENTS * SEGMENT) {",
            "\tif (which != 2 || image == NULL || disk_size != 6840384 || memcmp(image, \"\\177ELF\", 4)) {")
+    change(fw, "#define WINDOW_REG                0x310c", "#define WINDOW_REG                0x3278")
+    change(fw, "\tsoc_version = card_rd(TCSR_SOC_HW_VERSION);",
+           """\t/* HMT's version window is not available on a cold Peach.
+\t * Bind the live MHI identity to the already sized v2 BARs. */
+\tif (rd(conf) != 0x110e17cbu || rd(bar) != 0x100 ||
+\t    rd(bar + 0x28) != 0x100 || rd(bar + 0x2c) != 0x224) return false;
+\tsoc_version = rd(bar);""")
+    change(fw, 'printf("pcie: step 7: SoC version %#llx (major %llu minor %llu): %s, %llu bytes from md%d\\n", soc_version,\n\t    (soc_version >> 8) & 0xf, (soc_version >> 4) & 0xf, names[which], disk_size, disk);',
+           'printf("dodge: Peach MHI length %#llx firmware %s, %llu bytes from md%d\\n", soc_version, names[which], disk_size, disk);')
     change(fw, "\tsid_table(card->parf);", "\tif ((rd(card->dm_core + 4) & 7) != 2 || (rd(conf + 4) & 7) != 2) return false;")
     change(fw, "\t\tstreams_ready = smmu_pass(0x1400) && smmu_pass(0x1401);",
            "\t\tstreams_ready = dodge_radio_map(card->parf);")
@@ -263,6 +293,19 @@ bt_default_address(uint8_t out[6])
 
 def patch_wifi(kdir: Path):
     bus = kdir / "wifi/lx/ath12k/lx_pci.c"
+    change(bus, "#define WCN7850_WINDOW_REG\t0x310c", "#define WCN7850_WINDOW_REG\t0x3278")
+    change(bus, "iowrite32(WINDOW_ENABLE_BIT | window, bus.mem + WCN7850_WINDOW_REG);",
+           """u32 previous = ioread32(bus.mem + WCN7850_WINDOW_REG);
+\t\tiowrite32((previous & ~0x3fu) | WINDOW_ENABLE_BIT | window, bus.mem + WCN7850_WINDOW_REG);""")
+    text = bus.read_text(encoding="utf-8")
+    start = text.index("\tversion = bus_read32(ab, TCSR_SOC_HW_VERSION);")
+    end = text.index("\tunsigned msi_probe =", start)
+    bus.write_text(text[:start] + """\tversion = bus_read32(ab, 0x28);
+\tif (physical != 0x40400000 || size != 0x200000 || version != 0x100 ||
+\t    bus_read32(ab, 0x2c) != 0x224 || bus_read32(ab, 0x128) != 0) return (ENODEV);
+\tlx_tell("dodge: Peach v2 cold MHI, QCC2072 window 0x3278\\n");
+\tab->hw_rev = ATH12K_HW_QCC2072_HW10;
+""" + text[end:], encoding="utf-8")
     change(bus, "#define WCN7850_DEVICE\t\t0x1107", "#define WCN7850_DEVICE\t\t0x110e")
     change(bus, "if ((ret = ath12k_wifi7_hw_init(ab)) != 0 || (ret = ath12k_core_pre_init(ab)) != 0 ||",
            """if ((ret = ath12k_wifi7_hw_init(ab)) != 0) return (-ret);

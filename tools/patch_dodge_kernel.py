@@ -2070,6 +2070,17 @@ annibale_camera_init(void)
 \t\treturn;
 \t}""")
     patch_radio(kdir, repo_root)
+    platform = iokit / "GenericARMPE.cpp"
+    replace_once(platform, "static long gBootEpoch;", 'extern "C" bool platform_is_dodge(void);\nstatic long gBootEpoch;')
+    replace_once(platform, "\tif (epoch != 0) {", """\t/* USB tests have no mounted persist partition. Firmware RTC reports
+\t * 2018 on this board. Accept an explicit, bounded host UTC at boot. */
+\tuint64_t utc = 0;
+\tif (platform_is_dodge() && PE_parse_boot_argn("dodge_utc", &utc, sizeof(utc)) &&
+\t    utc >= 1700000000ull && utc < 4102444800ull) {
+\t\tepoch = utc;
+\t\tIOLog("dodge: RAM boot UTC %llu\\n", (unsigned long long)utc);
+\t}
+\tif (epoch != 0) {""")
     print("patch_dodge_kernel.py: OnePlus 13 kernel patches applied cleanly")
     return 0
 

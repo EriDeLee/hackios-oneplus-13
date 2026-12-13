@@ -8,7 +8,7 @@ struct dodge_cam_board {
 	uint32_t apid[DCAM_COUNT], gpio[3], io[3];
 	uint8_t saved[2][6];
 	uint32_t ahb, cfg, cmd, clock;
-	bool pins, mclk, branch;
+	bool pins, mclk, branch, b14_vote_only;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
 static const uint32_t dc_pins[] = {90, 115, 116};
@@ -91,6 +91,13 @@ dc_prepare(struct dodge_cam_board *b)
 		printf("dodge: camera supply %u ppid %#x mapped %u apid %u read %u type %#x vrm %#x\n",
 		    i, (unsigned)ids[i], mapped ? 1u : 0u, b->apid[i], readable ? 1u : 0u,
 		    (unsigned)type, address);
+		/* R20: PM8550 L14 has no APPS observer. This 2.8 V rail
+		 * belongs to the main module and its EEPROM. The ST FTS bus
+		 * is disabled on 5D0D. The stock interface is RPMh only. */
+		if (i == DCAM_CUSTOM2 && !mapped && address == 0x41800 && dodge_cam_requests[i].uv == 2800000) {
+			b->b14_vote_only = true;
+			continue;
+		}
 		if (!readable || type != (i < 2 ? 0x10 : 4)) {
 			complete = false;
 			continue;
@@ -143,6 +150,13 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		return dc_gpio(b, key == DCAM_VANA, 0x44, 128) ? DCAM_HELD : DCAM_PARTIAL;
 	if (req->rpmh) {
 		uint8_t status;
+		if (key == DCAM_CUSTOM2 && b->b14_vote_only) {
+			if (annibale_cmd_db_lookup(req->rpmh, NULL, NULL) != 0x41800) return DCAM_DENIED;
+			if (!annibale_rpmh_regulator(req->rpmh, 2800, true, ANNIBALE_RPMH_MODE_HPM))
+				return DCAM_PARTIAL;
+			delay_for_interval(500, NSEC_PER_USEC);
+			return DCAM_HELD;
+		}
 		if (!dc_read(b, key, 8, &status) || (status & 128)) return DCAM_DENIED;
 		if (!annibale_rpmh_regulator(req->rpmh, req->uv / 1000, true, ANNIBALE_RPMH_MODE_HPM))
 			return DCAM_PARTIAL;
@@ -198,6 +212,11 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 	struct dodge_cam_board *b = ctx;
 	const struct dodge_cam_request *req = &dodge_cam_requests[key];
 	if (req->rpmh) {
+		if (key == DCAM_CUSTOM2 && b->b14_vote_only) {
+			/* Withdraw the AP vote; leave voltage, mode and other voters alone. */
+			return annibale_cmd_db_lookup(req->rpmh, NULL, NULL) == 0x41800 &&
+			    annibale_rpmh_regulator(req->rpmh, 0, false, ANNIBALE_RPMH_MODE_NONE);
+		}
 		uint32_t mv = key == DCAM_VAF ? 2800 : req->uv / 1000;
 		bool ok = annibale_rpmh_regulator(req->rpmh, mv, false, ANNIBALE_RPMH_MODE_LPM);
 		uint8_t en = 0;

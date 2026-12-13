@@ -28,7 +28,7 @@ dodge_radio_map(vm_offset_t parf)
 	if (dma.size < (127ull << 20) || dma.size > (128ull << 20) || dma.pa != 0x18000000ull ||
 	    dodge_radio_physical < 0xb90c0000ull || dodge_radio_physical > 0xcc0b0000ull ||
 	    dodge_radio_physical + dma.size > 0xd40af000ull || ((dodge_radio_physical | dma.size) & 16383u) ||
-	    (id0 & 0x48000000u) != 0x48000000u || (id0 & 255u) > 128 ||
+	    (id0 & 0x48000000u) != 0x48000000u || smmu_streams != (id0 & 255u) ||
 	    !(id2 & (1u << 12)) || banks < 3 || banks > 128 || first >= banks - 1 ||
 	    (rd(smmu) & 9u) || (rd(conf + 4) & 7u) != 2 || rd(conf) != 0x110e17cbu) return false;
 	for (uint32_t i = 0; i < smmu_streams; i++) {

@@ -1214,6 +1214,40 @@ def write_apfs_from_vtree(
 # ---------------------------------------------------------------------------
 # 5. Synthesize system26.apfs virtual tree (upstream userland/build.sh:556-635)
 # ---------------------------------------------------------------------------
+def add_dodge_dsp(root: VNode, directory: Path) -> None:
+    """Private .402 ADSP metadata and loadable segments, in place on md0."""
+    files = {}
+    for base, capacity in (("adsp", 0x5080000), ("adsp_dtb", 0x80000)):
+        name = f"{base}.mdt"
+        header = files[name] = (directory / name).read_bytes()
+        if (not 52 <= len(header) <= 65536 or header[:6] != b"\x7fELF\x01\x01" or
+                struct.unpack_from("<I", header, 28)[0] != 52):
+            raise ValueError(f"unexpected SM8750 ADSP image: {name}")
+        size, count = struct.unpack_from("<HH", header, 42)
+        if size != 32 or not 3 <= count <= 64 or len(header) < 52 + count * size:
+            raise ValueError(f"invalid MDT layout: {name}")
+        segments = [struct.unpack_from("<8I", header, 52 + size * i) for i in range(count)]
+        loads = [(i, seg) for i, seg in enumerate(segments)
+                 if seg[0] == 1 and seg[5] and ((seg[6] >> 24) & 7) != 2]
+        if not loads or max(s[3] + s[5] for _, s in loads) - min(s[3] for _, s in loads) > capacity:
+            raise ValueError(f"ADSP image exceeds its .402 reserved region: {name}")
+        for i, seg in loads:
+            if not seg[4]:
+                continue
+            file = f"{base}.b{i:02d}"
+            data = files[file] = (directory / file).read_bytes()
+            if len(data) != seg[4] or len(data) > seg[5]:
+                raise ValueError(f"incorrect ADSP segment length: {file}")
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(files[name]).digest())
+    if digest.hexdigest() != "0ebf79aaf95335aaefa028611c71d2ff383fd8535272afbabd8aaf98e765e445":
+        raise ValueError("expected the CPH2653 .402 modem image's ADSP firmware")
+    for name, data in files.items():
+        v_put_bytes(root, "fw/" + name, data, mode=0o600)
+    print(f"[system] verified {len(files)} .402 ADSP files", flush=True)
+
+
 def build_system_vtree(
     ipsw_dir: Path,
     volumes: dict[str, object],
@@ -1980,6 +2014,7 @@ def main() -> int:
                    help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
     ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
+    ap.add_argument("--dsp-firmware", type=Path, help="Private OxygenOS .402 ADSP files for the resident system disk")
     ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest from a preceding RAM boot")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--display-audio-dir", type=Path,
@@ -1988,6 +2023,8 @@ def main() -> int:
                    help="Keep unused Apple /usr/standalone/update blobs")
     ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
+    if args.dsp_firmware and args.target == "helper":
+        ap.error("--dsp-firmware belongs to the resident system disk")
     if (args.radio_firmware or args.pipeline_cache or args.gesture_test) and (args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
     if args.camera_bridge and (args.core_jobs_only or args.target == "system"):
@@ -2045,6 +2082,8 @@ def main() -> int:
                 fh_map=fh_map,
                 trim_update_fw=not args.keep_update_firmware,
             )
+            if args.dsp_firmware:
+                add_dodge_dsp(sys_tree, args.dsp_firmware)
             # All Apple-compressed files pass through verbatim; compress uncompressed raw files >= 16 KiB
             # (primarily dyld_shared_cache_arm64e.* + large raw assets) with multi-threaded zlib level 6.
             write_apfs_from_vtree(
@@ -2053,7 +2092,7 @@ def main() -> int:
                 "System",
                 sys_tree,
                 compress=True,
-                plain_dirs=[],
+                plain_dirs=["fw"] if args.dsp_firmware else [],
                 compress_raw_min_bytes=16384,
                 zlib_level=args.zlib_level,
             )

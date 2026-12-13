@@ -81,7 +81,9 @@ dd_identify(void)
 	uint32_t nr = id0 & 255, banks = id1 & 255, pages = 2u << ((id1 >> 28) & 7);
 	IOLog("dodge: display SMMU id %#x/%#x/%#x control %#x streams %u banks %u pages %u\n",
 	    id0, id1, id2, dd_read(0), nr, banks, pages);
-	if (!nr || nr > 128 || !banks || banks > 128 || (id1 >> 31) || pages + banks > 256 ||
+	/* R20: Apps SMMU 4c017e84/60000053 has 132 stream slots and 83
+	 * banks. Each 1 KiB global register array has room for 256 slots. */
+	if (!nr || nr > 0x400u / sizeof(uint32_t) || !banks || banks > 128 || (id1 >> 31) || pages + banks > 256 ||
 	    (id0 & 0x48000000u) != 0x48000000u || !(id2 & 0x1000) || (dd_read(0) & 9)) return false;
 	uint32_t bank = banks;
 	for (unsigned i = 0; i < nr; i++) {
