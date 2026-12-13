@@ -79,6 +79,8 @@ RADIO_MARKERS = (b"dodge: Ganges 2.0 verified on SE14", b"dodge: Peach v2 RC0 SI
                  b"dodge: Peach v2 17cb:110e", b"OnePlus 13 Peach v2")
 RADIO_ARGS = ("dodge_radio=1 pcie=10 pcie_power=1 pcie_aop_pdc=1 pcie_sleep_clock=board pcie_fw=2 "
               "wifi_station=1 wifi_quiet=1 pcie_bt_en=1 bt=4 bt_baud=3000000")
+BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
+BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 ADAPTIVE_REFRESH_MARKERS = (b"dodge: AA569 120 Hz confirmed", b"dodge: LTPO demand transfers verified",
                             b"dodge: refresh handoff sync", b"dodge: frame source changed",
                             b"dodge: starting AA569 display after platform services")
@@ -118,7 +120,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     display_buffering: str | None = None, gpu_mhz: int = 607,
                     protect_frame_source: bool = False, adaptive_refresh: bool = False, scanout: str | None = None,
                     hold_surfaces: bool = False, direct_display: bool = False,
-                    radio_mac: str | None = None, camera_id: bool = False) -> str:
+                    radio_mac: str | None = None, camera_id: bool = False,
+                    battery_dsp: bool = False, boot_utc: int | None = None) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -127,7 +130,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     protect_frame_source = protect_frame_source or hold_surfaces
     if direct_display and not adaptive_refresh:
         raise ValueError("--direct-display requires --adaptive-refresh")
-    if (radio_mac is not None or camera_id) and (window != EXTENDED_WINDOW or not display_buffering):
+    if (radio_mac is not None or camera_id or battery_dsp or boot_utc is not None) and (
+            window != EXTENDED_WINDOW or not display_buffering):
         raise ValueError("board peripherals require the 16 GiB native display profile")
     if adaptive_refresh:
         if display_buffering != "double" or window != EXTENDED_WINDOW:
@@ -158,6 +162,12 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             if not re.fullmatch(r"(?i)[0-9a-f][26ae](?::[0-9a-f]{2}){5}", radio_mac):
                 raise ValueError("Wi-Fi requires a locally administered unicast address")
             cmdline += f" {RADIO_ARGS} wifi_mac={radio_mac.lower()}"
+        if battery_dsp:
+            cmdline += " " + BATTERY_ARGS
+        if boot_utc is not None:
+            if not 1700000000 <= boot_utc < 4102444800:
+                raise ValueError("--boot-utc requires Unix seconds in the supported RTC range")
+            cmdline += f" dodge_utc={boot_utc}"
     else:
         cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
     cmdline += " vm_compressor_codec=1"
@@ -303,6 +313,18 @@ def encode_xnup_payload(
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
     refresh = [arg for arg in args if arg.startswith("dodge_adaptive_refresh=")]
     direct = [arg for arg in args if arg.startswith("dodge_direct=")]
+    if any(a.startswith(("batt_dsp=", "batt_dsp_wait=")) for a in args):
+        if (window != EXTENDED_WINDOW or BATTERY_MARKER not in kernel or
+                not {*BATTERY_ARGS.split(), "rootdev=md0", "bootcpu=5", "cpus=4", "adreno8=23",
+                     "adreno8_keep=1", "adreno8_return=0", "metal=1"}.issubset(args) or
+                any(a.startswith(("ufs=", "adsp=", "battery=", "root_apfs=")) for a in args)):
+            raise ValueError("battery DSP requires the .402 PMIC kernel and the 16 GiB RAM profile")
+    for arg in args:
+        if arg.startswith("dodge_utc=") and (
+                window != EXTENDED_WINDOW or b"dodge: RAM boot UTC" not in kernel or
+                not re.fullmatch(r"dodge_utc=[1-9][0-9]{9}", arg) or
+                not 1700000000 <= int(arg.split("=")[1]) < 4102444800):
+            raise ValueError("invalid RTC value or kernel without RAM boot UTC support")
     if any(a.startswith(("pcie=", "dodge_radio=", "bt=")) for a in args):
         mac = [a for a in args if a.startswith("wifi_mac=")]
         if (window != EXTENDED_WINDOW or not set(RADIO_ARGS.split()).issubset(args) or
@@ -508,7 +530,8 @@ def fetch_loader_log(loader: RamLoader, out_file: Path | None) -> str:
     state = loader.getvar("result")
     if state == "idle" or state.startswith("running "):
         loader.command("oem log")
-    elif not state.startswith(("returned ", "panic ", "exception ", "not-started ")):
+    elif not state.startswith(("returned ", "returned-held ", "panic ", "exception ", "not-started ",
+                               "early-exception ", "early-exception-held ")):
         raise RuntimeError(f"Unknown loader state: {state!r}")
     data = loader.read_staged(2 << 20)
     if out_file is not None:
@@ -600,6 +623,9 @@ def main() -> int:
                             help="Try three zero-copy windows after AA569 qualification, with protected copy fallback")
         parser.add_argument("--radio-mac", help="Enable the .402 Peach v2/Ganges helper with a local unicast Wi-Fi MAC")
         parser.add_argument("--camera-id", action="store_true", help="Read the main camera ID and release the sensor")
+        parser.add_argument("--battery-dsp", action="store_true",
+                            help="Read battery state with the .402 ADSP on md0; cold reboot after return")
+        parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -613,7 +639,8 @@ def main() -> int:
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
-             args.radio_mac is not None or args.camera_id or window == EXTENDED_WINDOW)
+             args.radio_mac is not None or args.camera_id or args.battery_dsp or args.boot_utc is not None or
+             window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
             ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
         if args.adaptive_refresh and (window != EXTENDED_WINDOW or args.display_buffering not in (None, "double")):
@@ -630,6 +657,7 @@ def main() -> int:
                 gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
                 adaptive_refresh=args.adaptive_refresh, direct_display=args.direct_display,
                 radio_mac=args.radio_mac, camera_id=args.camera_id,
+                battery_dsp=args.battery_dsp, boot_utc=args.boot_utc,
             )
 
     if args.cmd == "build-payload":

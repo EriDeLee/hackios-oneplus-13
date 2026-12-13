@@ -171,6 +171,24 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires adaptive-display"):
             ramboot.desktop_cmdline(16 << 30, True, rebalance=True, recover=True)
 
+    def test_battery_transport_cannot_use_the_wrong_kernel_or_loader_power_path(self):
+        markers = [ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
+                   b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER,
+                   ramboot.EXTENDED_MARKER, b"dodge: RAM boot UTC"]
+        self.kernel.write_bytes(b"\0".join(markers))
+        with self.assertRaisesRegex(ValueError, "battery DSP"):
+            self.build("adaptive-display", 16, "--battery-dsp")
+        self.kernel.write_bytes(b"\0".join([*markers, ramboot.BATTERY_MARKER]))
+        with self.assertRaisesRegex(ValueError, "RTC"):
+            self.build("adaptive-display", 16, "--battery-dsp", "--boot-utc", "1546214400")
+        payload = self.build("adaptive-display", 16, "--battery-dsp", "--boot-utc", "1797125713")
+        cmd = payload[b"cmdline"][:-1].decode()
+        self.assertIn("dodge_utc=1797125713", cmd)
+        self.assertIn("batt_dsp=4", cmd)
+        for conflict in ("battery=1", "adsp=1", "ufs=2"):
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "battery DSP"):
+                ramboot.encode_xnup_payload(self.kernel, self.root, cmd + " " + conflict, memsize_hex="400000000")
+
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
                    b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER, ramboot.EXTENDED_MARKER)
