@@ -400,12 +400,27 @@ texture_can_purge(""")
     change(clear, "      texture_written(into);", "      dodge_materialize(into);\n      texture_written(into);")
     change(clear, 'texture_require_backing(t, "clear attachment"', 'texture_check_backing(t, "clear attachment"')
     change(draw, "texture_require_backing(t, what, why, why_size)", "texture_check_backing(t, what, why, why_size)")
+    # Cache the validated Gallium write state and both descriptions of
+    # Metal color inputs on the pipeline. Do not infer these from an
+    # attachment count or an absent clear request.
+    change(air / "air_metal_reflect_vertex.inc", "   unsigned filter_count, filter_slot;",
+           "   unsigned filter_count, filter_slot;\n   bool dodge_unused_second;")
+    change(air / "air_metal_render_create.inc", "   out.vertex_attribute_count = render->vstate.count;",
+           """   unsigned reads = render->finfo.fbfetch_targets;
+   render->dodge_unused_second =
+      fragment_bitcode && shape->color_count == 2 && shape->color_format[1] == 115 &&
+      shape->color_blend_count >= 2 && !shape->color_blend[1].write_mask &&
+      blend.independent_blend_enable && blend.rt[0].colormask && !blend.rt[1].colormask &&
+      !(out.color_write_masks & 0xf0u) && reads <= 1 &&
+      fs->info.fs.uses_fbfetch_output == (reads != 0) &&
+      fs->info.outputs_read == (reads ? BITFIELD64_BIT(FRAG_RESULT_DATA0) : 0);
+   out.vertex_attribute_count = render->vstate.count;""")
     # fd6_clear_texture emits an independent batch, cache flush and WAIT_FOR_IDLE.
     # A matching full, one-level render pass can instead use fd6_clear, which
     # clears the tiles before rasterization, including outside the draw scissor.
     change(clear, "clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)",
            """clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw,
-                        const struct pipe_framebuffer_state *fb)""")
+                        const struct pipe_framebuffer_state *fb, bool unused_second)""")
     change(clear, "   for (unsigned n = 0; n < color_clear_count; n++) {", r"""   unsigned zeros = 0, channels = 0, folded = 0;
    for (unsigned i = 0; i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color[i];
@@ -426,6 +441,19 @@ texture_can_purge(""")
       for (unsigned n = 0; n < color_clear_count; n++)
          if (color_clears[n].attachment == i && color_clears[n].write_mask == mask)
             replaced = true;
+      /* A stand-alone pass clear touches only its listed attachments.
+       * A masked draw can also leave a fresh secondary target pending.
+       * Sampling through an argument buffer already materialized it
+       * during bind_stage. Re-evaluate on every draw in the batch. */
+      if (!replaced && unused_second && i == 1 && fb->nr_cbufs == 2 &&
+          fb->cbufs[0].texture && !draw->depth && (!draw->resolve || !draw->resolve[i]) &&
+          r->format == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+         static unsigned deferred;
+         if ((++deferred & 16383u) == 1)
+            printf("dodge: AIR untouched FP16 still pending %u at %ux%u\n",
+                   deferred, fb->width, fb->height);
+         continue;
+      }
       if (!replaced) {
          zeros |= PIPE_CLEAR_COLOR0 << i;
          channels |= mask;
@@ -446,8 +474,9 @@ texture_can_purge(""")
                 count, fb->width, fb->height, folded, zeros >> 2);
    }
    unsigned depth_stencil_mask = 0;""")
-    for source in (draw, clear):
-        change(source, "   clear_bound_attachments(pipe, draw);", "   clear_bound_attachments(pipe, draw, &fb);")
+    change(clear, "   clear_bound_attachments(pipe, draw);", "   clear_bound_attachments(pipe, draw, &fb, true);")
+    change(draw, "   clear_bound_attachments(pipe, draw);",
+           "   clear_bound_attachments(pipe, draw, &fb, render->dodge_unused_second && fragment_cso == render->fs_cso);")
 
 
 def patch_air(air: Path):
