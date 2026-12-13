@@ -3,9 +3,11 @@
 `dodge` is the OnePlus 13 (`PJZ110`, Qualcomm SM8750). This port runs
 iOS 26.6.2 (`23G90`) from RAM at 1440×3168 with a 4× interface.
 
-The board code covers the display, Adreno 830, Synaptics S3910 touch and
-buttons. Camera bring-up uses stock OxygenOS `.402` data. Bluetooth audio,
-Wi-Fi, haptics and charging still need device verification.
+On PJZ110 we have tested the display, Adreno 830, Synaptics S3910 touch,
+buttons, live battery readings and Bluetooth discovery in Settings. Camera
+bring-up uses stock OxygenOS `.402` data. Hearing audio on Bluetooth
+headphones, getting online over Wi-Fi and capturing a photo each need a
+separate device check.
 
 ## Build names and outputs
 
@@ -434,19 +436,36 @@ On the PJZ110, R19 restored the Chinese home screen and moved the status
 bar below the camera hole. R21 showed the volume HUD after a simulated
 button press. The Ganges 2.0 controller switched from 115200 to 3000000
 baud, accepted the 942 firmware segments and 55 NVM segments, and answered
-HCI Reset. In that run `bluetoothd` exited before opening the UART.
+HCI Reset. R23 used the device tree address, `BT_HCI_TRANSPORT=H4:POSIX`
+and `BT_CHIP=ACI BT`. BlueTool handled boot and init, `bluetoothd` opened
+the channel, and the Bluetooth pane in Settings found a nearby device.
 
 For the display comparison, start on the first home page and alternate
-40 left and right swipes. Count complete five-second windows inside the
-gesture sequence, excluding the initial partial window.
+40 left and right swipes. Compare the first six whole five-second windows
+inside the gesture sequence. For example, for the first command in R23:
+
+```text
+python tools/display_windows.py LOG --gesture-sequence 1 --last 6
+```
+
+Use one capture containing both markers. The reader discards the first
+partial interval and rejects repeated starts. In R22 iOS reclaimed the
+gesture process after reaching the compressor input limit, then started
+it again. R23 doubled the input-page allowance within the same compressed
+pool and skipped commands that predated the helper process.
 
 | Trial | Confirmed frames | Seconds | Mean FPS |
 | --- | ---: | ---: | ---: |
 | R19 | 2,516 | 30.192455 | 83.33 |
 | R20 | 2,565 | 30.130633 | 85.13 |
+| R23 | 2,285 | 30.084560 | 75.95 |
 
-Both used protected copies at 1440×3168. The 120 Hz panel test measures
-the link. Use the confirmed frames above to judge animation speed.
+R19 and R20 used protected copies at 1440×3168. R23 passed the splash
+transfer and restore test on the empty CB3 bank and presented every frame
+in this sample by direct scanout. Across all seven interior windows R23
+confirmed 2,581 direct frames and reported zero failed transfers. The
+120 Hz panel test measures the link. The lower frame rate and extra pauses
+in R23 leave more work on pacing.
 
 Build `macos-only` with Wi-Fi enabled. Use the matching kernel and graphics
 artifacts together. Keep board files, cache records and the generated helper
@@ -500,8 +519,8 @@ for Ganges ELF and TME-Lite protocol references.
 
 The kernel derives a Bluetooth address from `--radio-mac` by flipping its
 last bit and publishes it in the device tree. For the clock, `--boot-utc`
-accepts Unix seconds at the expected
-XNU start time. Include the USB transfer time when preparing the payload.
+accepts Unix seconds at the expected XNU start time. Include the USB
+transfer time when preparing the payload.
 
 ### Battery on the RAM profile
 
@@ -512,10 +531,26 @@ profile. The kernel uses the [OnePlus PMIC GLINK driver](https://github.com/wuxi
 to request readings after 20 seconds. It leaves charger settings to the
 firmware. Look for `op13-battery: live sample` and `AnnibaleBattery:`.
 
+R22 read 91 samples during the trial. The charge indicator in the status
+bar reflects cable presence. Look at `status` and current for battery
+flow: the phone reported discharge (`status=2`) on the test PC's USB port.
+
 After `oem stop`, expect `returned-held` if the DSP transport started.
 Save the staged final log before issuing a normal `reboot`. This state
 reserves the DSP's memory until cold reset. Use a preceding clean
 `backboardd.harvest` for the next boot.
+
+### Stereo playback trial
+
+Add `--speaker-profile PATH_TO_ACF` to the helper build and `--speakers`
+to the `--battery-dsp` profile. Use `firmware/aw882xx_acf.bin` from the same
+stock ODM as the camera modules. The Awinic driver comes from the
+[common tree](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b4633bac3af8e57dadab9f5a8d4cb940438/drivers/audio/hakios.speaker.c)
+with the [OnePlus changes](https://github.com/wuxianlin/hakios_devices_dodge/blob/a13be6fe2fc40fbb902229fea040fef010f9b9d7/patches/kernel-common.patch).
+The driver shares the battery's GLINK session and maps a separate read-only
+PCM buffer for LPASS. It requires an acknowledged silent period before
+configuring the two amplifiers. Check the iOS volume events, the DMA
+completion count and the amplifier state before testing audible output.
 
 ### Camera bring-up
 

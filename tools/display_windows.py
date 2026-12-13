@@ -13,6 +13,7 @@ DRIVER = re.compile(r"MiniIOMobileFramebuffer: (\d+) frames in \d+ ms .*?, (\d+)
                     r"(\d+) us waiting for the GPU .*?; (\d+) swaps waited for the frame before, (\d+) gave up")
 PIPE = re.compile(r"dodge: native pipeline (\d+) frames, (\d+) overlapped, (\d+) fused, (\d+) unconfirmed")
 DIRECT = re.compile(r"dodge: direct (\d+) confirmed (\d+) reused (\d+) mapped (\d+) repeats (\d+) copy (\d+) failed")
+GESTURE = re.compile(r"\bdodge-test: (begin|complete|failed) (\d+)\s*$")
 
 
 def windows(lines):
@@ -40,14 +41,38 @@ def windows(lines):
         yield current
 
 
+def gesture_windows(lines, sequence: int):
+    """A restarted helper can replay a gesture. Reject both fragments."""
+    markers = []
+    captured = []
+    for line in lines:
+        match = GESTURE.search(line)
+        if match and int(match[2]) == sequence:
+            markers.append(match[1])
+        elif markers == ["begin"]:
+            captured.append(line)
+    if markers != ["begin", "complete"]:
+        raise ValueError(f"gesture {sequence}: expected one uninterrupted run, found {markers}")
+    # The first report includes time before the first swipe. All subsequent
+    # reports up to the completion marker represent whole windows.
+    reports = list(windows(captured))[1:]
+    if not reports or any(not 4_900_000 <= report["us"] <= 5_600_000 for report in reports):
+        raise ValueError(f"gesture {sequence}: missing or irregular presentation intervals")
+    return reports
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, help="One capture, not concatenated rolling snapshots")
     parser.add_argument("--first", type=int, default=1, help="First complete interval (1-based)")
     parser.add_argument("--last", type=int, help="Last interval, inclusive")
+    parser.add_argument("--gesture-sequence", type=int, help="Select the interior intervals of one completed pages command")
     args = parser.parse_args()
     with args.log.open(encoding="utf-8", errors="replace") as f:
-        rows = list(windows(f))
+        try:
+            rows = list(windows(f)) if args.gesture_sequence is None else gesture_windows(f, args.gesture_sequence)
+        except ValueError as error:
+            parser.error(str(error))
     last = len(rows) if args.last is None else args.last
     if not 1 <= args.first <= last <= len(rows):
         parser.error(f"choose consecutive windows within 1..{len(rows)}")
