@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R76 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R79 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -594,6 +594,8 @@ jobs:
             grep -aq 'dodge: modules ' "dist-out/$display"
             grep -aq 'Today batched existing widget scene' "dist-out/$display"
             grep -aq 'Home batched existing widget scene' "dist-out/$display"
+            grep -aq 'Today scene prewarm' "dist-out/$display"
+            grep -aq 'Today scene reused after prewarm' "dist-out/$display"
             grep -aq 'Wi-Fi sheet adapters ready' "dist-out/$display"
             grep -aq 'Wi-Fi header margins active' "dist-out/$display"
             grep -aq 'Wi-Fi rows above keyboard' "dist-out/$display"

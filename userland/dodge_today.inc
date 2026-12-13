@@ -185,12 +185,21 @@ stack_list(id<DodgeWidgetStack> stack)
 
 @protocol DodgeWidgetHost <NSObject>
 - (BOOL)_hasScene;
+- (id)_scene;
+- (NSUInteger)visibility;
+- (void)prewarmContent;
 - (void)performBatchUpdate:(void (^)(void))action;
 @end
 
 @protocol DodgeWidgetContainer <NSObject>
 - (id<DodgeWidgetHost>)_widgetHostViewController;
+- (BOOL)isViewLoaded;
+- (BOOL)isBlockedForScreenTimeExpiration;
+- (NSUInteger)userVisibilityStatus;
 @end
+
+static NSMapTable *launch_scenes;
+static bool can_prime_scenes;
 
 /* 23G90 SBIconListView's visibility block has encoding
  * v32@?0@"SBIconView"8Q16^B24. It synchronously updates content (pause
@@ -200,8 +209,8 @@ stack_list(id<DodgeWidgetStack> stack)
 typedef void (^GridVisitor)(id<DodgeControlIcon>, NSUInteger, BOOL *);
 typedef void (*GridEnumerationAction)(id, SEL, GridVisitor);
 
-static id<DodgeWidgetHost>
-attached_host(id<DodgeTodayList> list, id<DodgeControlIcon> icon)
+static id<DodgeWidgetContainer>
+attached_widget(id<DodgeTodayList> list, id<DodgeControlIcon> icon)
 {
 	if (![icon isKindOfClass:objc_lookUpClass("SBIconView")]) return nil;
 	id<DodgeWidgetStack> stack = [icon customIconImageViewController];
@@ -210,9 +219,7 @@ attached_host(id<DodgeTodayList> list, id<DodgeControlIcon> icon)
 	NSArray *children = [stack childViewControllers];
 	if (children.count != 1) return nil;
 	id<DodgeWidgetContainer> child = children.firstObject;
-	if (![child isKindOfClass:objc_lookUpClass("SBHWidgetContainerViewController")]) return nil;
-	id<DodgeWidgetHost> host = [child _widgetHostViewController];
-	return [host isKindOfClass:objc_lookUpClass("SBHWidgetViewController")] && [host _hasScene] ? host : nil;
+	return [child isKindOfClass:objc_lookUpClass("SBHWidgetContainerViewController")] ? child : nil;
 }
 
 static void
@@ -226,11 +233,14 @@ grid_enumeration(id<DodgeTodayList> list, SEL cmd, GridVisitor visit)
 	/* Only the first enumeration inside this setter owns the scope. */
 	batching_list = nil;
 	enumerate(list, cmd, ^(id<DodgeControlIcon> icon, NSUInteger index, BOOL *stop) {
-		id<DodgeWidgetHost> host = attached_host(list, icon);
-		if (!host) {
+		id<DodgeWidgetHost> host = [attached_widget(list, icon) _widgetHostViewController];
+		if (![host isKindOfClass:objc_lookUpClass("SBHWidgetViewController")] || ![host _hasScene]) {
 			visit(icon, index, stop);
 			return;
 		}
+		id scene = [launch_scenes objectForKey:host];
+		if (scene && [host _scene] == scene) note_once(SceneReuse, "Today scene reused after prewarm");
+		if (scene) [launch_scenes removeObjectForKey:host];
 		WidgetTimes *times = widget_times;
 		double start = times ? CACurrentMediaTime() : 0;
 		[host performBatchUpdate:^{ visit(icon, index, stop); }];
@@ -820,6 +830,57 @@ static bool launch_attempted;
 static NSHashTable *home_managers;
 static unsigned visibility_generation;
 
+/* R76's first reveal spent 28 ms setting presentation modes, with no batches.
+ * Chrono's prewarmContent creates a background scene only when absent.
+ * Recheck the original hidden list after the startup stacks have settled.
+ * This one-shot task retains no manager, view, widget or scene. */
+static void
+prime_widget_scenes(unsigned generation)
+{
+	if (!can_prime_scenes || generation != home_generation || !ready) return;
+	id<DodgeHomeManager> manager = [home_managers anyObject];
+	id<DodgeTodayList> list = [launch_list anyObject];
+	if (!manager || !list || ![manager isRootFolderContentVisible] || [manager isEditing] ||
+	    [manager isRootFolderScrolling] || [manager isShowingOrTransitioningToLeadingCustomView] ||
+	    [manager isShowingModalInteraction]) return;
+	id<DodgeToday> owner = [today_owners objectForKey:list];
+	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+	if (!home_sidebar(owner) || [manager leadingTodayViewController] != owner || [owner rootIconListView] != list ||
+	    [owner listModel] != [list model] || [list isEditing] || ticket.count != 2 ||
+	    [list cellVisibility] != 1 || [list visibleGridCellIndexes].count ||
+	    [list prefetchedGridCellIndexes] != ticket.firstObject || [list numberOfDisplayedIconViews] > 8) return;
+	GridEnumerationAction enumerate = (GridEnumerationAction)original[GridEnumeration];
+	__block unsigned seen = 0, eligible = 0, existing = 0, created = 0;
+	enumerate(list, sel_registerName("enumerateIconViewsUsingBlock:"),
+	    ^(id<DodgeControlIcon> icon, NSUInteger index, BOOL *stop) {
+		(void)index;
+		if (seen >= 8 || generation != home_generation || [launch_list anyObject] != list ||
+		    objc_getAssociatedObject(list, &today_key) != ticket) {
+			*stop = YES;
+			return;
+		}
+		seen++;
+		id<DodgeWidgetContainer> child = attached_widget(list, icon);
+		if (![child isViewLoaded] || [child userVisibilityStatus] != 1 ||
+		    [child isBlockedForScreenTimeExpiration]) return;
+		id<DodgeWidgetHost> host = [child _widgetHostViewController];
+		if (![host isKindOfClass:objc_lookUpClass("SBHWidgetViewController")] || [host visibility] != 0) return;
+		eligible++;
+		if ([host _hasScene]) { existing++; return; }
+		[host prewarmContent];
+		id scene = [host _scene];
+		if (scene && [host visibility] == 0) {
+			if (!launch_scenes) launch_scenes = [[NSMapTable weakToWeakObjectsMapTable] retain];
+			[launch_scenes setObject:scene forKey:host];
+			created++;
+		}
+	});
+	char line[108];
+	snprintf(line, sizeof(line), "Today scene prewarm %u icons %u hidden %u existing %u created",
+	    seen, eligible, existing, created);
+	note_once(ScenePrime, line);
+}
+
 /* R73: covering Home with Notification Center retired the adjacent
  * grid. Wait for a settled foreground Home, coalescing short reveals.
  * Only restore the hidden second grid, never replay the Today boot. */
@@ -917,6 +978,12 @@ prime_home(id<DodgeHomeManager> manager, id root)
 	char line[96];
 	snprintf(line, sizeof(line), "Today launch prefetched %lu cells", (unsigned long)count);
 	note_once(HomePrefetch, line);
+	if (can_prime_scenes) {
+		unsigned generation = home_generation;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 14LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			prime_widget_scenes(generation);
+		});
+	}
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		release_launch_rows();
 	});
@@ -952,6 +1019,7 @@ home_leaving(id<DodgeHomeManager> manager, SEL cmd, id root)
 	if ([NSThread isMainThread] && [manager rootFolderController] == root) {
 		home_generation++;
 		[home_managers removeAllObjects];
+		[launch_scenes removeAllObjects];
 		release_launch_rows();
 		release_home_grids();
 	}
@@ -1016,13 +1084,72 @@ profile_pages(id pages, SEL cmd)
 	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
+static unsigned panel_depth;
+
 static id
 profile_panel(id panel, SEL cmd, BOOL animated, BOOL interactive)
 {
-	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
-	id result = ((id (*)(id, SEL, BOOL, BOOL))original[ProfilePanel])(panel, cmd, animated, interactive);
-	if (start) grid_sample("begin", "control", start, interactive, 0, 0);
+	typedef id (*Begin)(id, SEL, BOOL, BOOL);
+	Begin begin = (Begin)original[ProfilePanel];
+	if (![NSThread isMainThread]) return begin(panel, cmd, animated, interactive);
+	double start = CACurrentMediaTime();
+	id result;
+	panel_depth++;
+	@try {
+		result = begin(panel, cmd, animated, interactive);
+	} @finally {
+		panel_depth--;
+	}
+	grid_sample("begin", "control", start, interactive, 0, 0);
 	return result;
+}
+
+static void
+profile_animation(id runner, SEL cmd, id batch, id done)
+{
+	double start = [NSThread isMainThread] && panel_depth ? CACurrentMediaTime() : 0;
+	((void (*)(id, SEL, id, id))original[ProfileAnimation])(runner, cmd, batch, done);
+	if (start) grid_sample("animation", "control", start, 0, 0, 0);
+}
+
+static void
+profile_panel_state(id panel, SEL cmd, NSUInteger state)
+{
+	double start = [NSThread isMainThread] && panel_depth ? CACurrentMediaTime() : 0;
+	((void (*)(id, SEL, NSUInteger))original[ProfilePanelState])(panel, cmd, state);
+	if (start) grid_sample("state", "control", start, state, 0, 0);
+}
+
+static void
+profile_active(id panel, SEL cmd)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	((TodayAction)original[ProfileActive])(panel, cmd);
+	if (start) grid_sample("active", "control", start, 0, 0, 0);
+}
+
+static void
+profile_cover_setup(id manager, SEL cmd)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	((TodayAction)original[ProfileCoverSetup])(manager, cmd);
+	if (start) grid_sample("setup", "cover", start, 0, 0, 0);
+}
+
+static void
+profile_appearance(id controller, SEL cmd, BOOL animated)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	((StackAppearance)original[ProfileAppearance])(controller, cmd, animated);
+	if (start) grid_sample("appearance", "cover", start, animated, 0, 0);
+}
+
+static void
+profile_gesture(id controller, SEL cmd)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	((TodayAction)original[ProfileGesture])(controller, cmd);
+	if (start) grid_sample("gesture", "cover", start, 0, 0, 0);
 }
 
 static id
@@ -1069,6 +1196,17 @@ install_today(void)
 	if (profile_grids) {
 		install(ProfilePanel, "CCUIMainViewController", false, "_beginPresentationAnimated:interactive:",
 		    "@24@0:8B16B20", (IMP)profile_panel);
+		install(ProfileActive, "CCUIMainViewController", false, "_becomeActive", "v16@0:8", (IMP)profile_active);
+		install(ProfilePanelState, "CCUIMainViewController", false, "setPresentationState:",
+		    "v24@0:8Q16", (IMP)profile_panel_state);
+		install(ProfileAnimation, "CCUIAnimationRunner", false, "runAnimationBatch:withCompletionBlock:",
+		    "v32@0:8@16@?24", (IMP)profile_animation);
+		install(ProfileCoverSetup, "SBCoverSheetPresentationManager", false, "_prepareForATransition",
+		    "v16@0:8", (IMP)profile_cover_setup);
+		install(ProfileAppearance, "CSCoverSheetViewController", false, "viewWillAppear:",
+		    "v20@0:8B16", (IMP)profile_appearance);
+		install(ProfileGesture, "CSCoverSheetViewController", false, "noteWillPresentForUserGesture",
+		    "v16@0:8", (IMP)profile_gesture);
 		install(ProfileOverlay, "CCUIOverlayStatusBarPresentationProvider", false, "prepareForPresentation",
 		    "@16@0:8", (IMP)profile_overlay);
 		install(ProfilePages, "CCUIPagingViewController", false, "willBecomeActive", "v16@0:8", (IMP)profile_pages);
@@ -1188,4 +1326,11 @@ install_today(void)
 	if (original[HomeGridUpdate] && original[HomeEntering] && can_bridge && can_prime_pair)
 		install(HomeVisibility, "SBRootFolderView", false, "setContentVisibility:",
 		    "v24@0:8Q16", (IMP)home_visibility);
+	can_prime_scenes = original[HomeVisibility] && original[GridEnumeration] && original[GridContent] &&
+	    today_method(child, @selector(isViewLoaded), "B16@0:8") &&
+	    today_method(child, @selector(userVisibilityStatus), "Q16@0:8") &&
+	    today_method(child, @selector(isBlockedForScreenTimeExpiration), "B16@0:8") &&
+	    today_method(host, @selector(visibility), "Q16@0:8") &&
+	    today_method(host, @selector(_scene), "@16@0:8") &&
+	    today_method(host, @selector(prewarmContent), "v16@0:8");
 }
