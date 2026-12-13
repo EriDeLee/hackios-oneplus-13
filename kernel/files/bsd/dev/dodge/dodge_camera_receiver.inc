@@ -28,6 +28,7 @@ dc_rx_release(struct dc_rx *r)
 		uint32_t state = reg_rd(camcc_base, off);
 		if (state == UINT32_MAX) return false;
 		reg_wr(camcc_base, off, state & ~1u);
+		if (off == CAMCC_CORE_AHB_CBCR) delay_for_interval(10, NSEC_PER_USEC);
 		if (reg_rd(camcc_base, off) & 1u) return false;
 		r->enabled &= ~bit;
 	}
@@ -51,6 +52,11 @@ dc_rx_identify(struct dc_rx *r)
 	    (reg_rd(camcc_base, CAMCC_TITAN_TOP_CFG_GDSCR) & 0x18000u) != 0x10000u) return;
 	for (unsigned i = 0; i < DC_RX_GATES; i++) {
 		uint32_t v = reg_rd(camcc_base, dc_rx_gates[i]);
+		/* .402 camcc-sun.ko: CORE_AHB alone has halt_check=2.
+		 * clk_branch_toggle waits 10 us after either transition and
+		 * checks no HALT bit. R31 saw 0x08000000 with enable clear.
+		 * Still reject a pre-existing software vote on this branch. */
+		if (dc_rx_gates[i] == CAMCC_CORE_AHB_CBCR && v == 0x08000000u) continue;
 		if (v == UINT32_MAX || (v & 0x80000001u) != 0x80000000u) {
 			printf("dodge: camera RX occupied gate %#x value %#x\n", dc_rx_gates[i], v);
 			return;
@@ -79,9 +85,10 @@ dc_rx_identify(struct dc_rx *r)
 	}
 	for (unsigned i = 0; i < DC_RX_GATES; i++) {
 		uint32_t off = dc_rx_gates[i];
+		bool halt = off != CAMCC_CORE_AHB_CBCR;
 		r->enabled |= 1u << i;
-		if (!cbcr_enable(camcc_base, off, true) ||
-		    (reg_rd(camcc_base, off) & 0x80000001u) != 1u) {
+		if (!cbcr_enable(camcc_base, off, halt) ||
+		    (reg_rd(camcc_base, off) & (halt ? 0x80000001u : 1u)) != 1u) {
 			printf("dodge: camera RX halted gate %#x value %#x\n", off, reg_rd(camcc_base, off));
 			return;
 		}
