@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <AudioToolbox/AudioQueue.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +15,7 @@
 #include "annibale_input.h"
 
 static int fd;
+static bool speaker_test;
 static mach_timebase_info_data_t tb;
 
 static void
@@ -59,6 +62,65 @@ swipe(int x0, int y0, int x1, int y1, unsigned samples)
 	return send_one(ANNIBALE_TOUCH_UP, 0, x, y) && ok;
 }
 
+static unsigned completed_buffers;
+
+static void
+playback_done(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer)
+{
+	(void)context;
+	(void)queue;
+	(void)buffer;
+	__atomic_add_fetch(&completed_buffers, 1, __ATOMIC_RELEASE);
+}
+
+static bool
+playback(void)
+{
+	if (!speaker_test) return false;
+	speaker_test = false;
+	/* Two seconds, left then right, at -32 dBFS. Send through the normal
+	 * iOS mixer so that the volume buttons have an active media route. */
+	AudioStreamBasicDescription fmt = {
+		.mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
+		.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+		.mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4,
+		.mChannelsPerFrame = 2, .mBitsPerChannel = 16
+	};
+	AudioQueueRef queue = NULL;
+	OSStatus status = AudioQueueNewOutput(&fmt, playback_done, NULL, NULL, NULL, 0, &queue);
+	if (status) { note("audio-create", (unsigned)status); return false; }
+	for (unsigned block = 0; block < 8 && !status; block++) {
+		AudioQueueBufferRef buffer;
+		status = AudioQueueAllocateBuffer(queue, 12000 * 4, &buffer);
+		if (status) break;
+		int16_t *samples = buffer->mAudioData;
+		for (unsigned i = 0; i < 12000; i++) {
+			unsigned t = (block % 4) * 12000 + i;
+			double fade = t < 960 ? t / 960.0 : t > 47040 ? (48000 - t) / 960.0 : 1.0;
+			int16_t v = (int16_t)(800 * fade * sin(t * (2 * M_PI / 48000) * (block < 4 ? 432 : 576)));
+			samples[2 * i] = block < 4 ? v : 0;
+			samples[2 * i + 1] = block < 4 ? 0 : v;
+		}
+		buffer->mAudioDataByteSize = 12000 * 4;
+		status = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+	}
+	if (!status) status = AudioQueueStart(queue, NULL);
+	note("audio-start", (unsigned)status);
+	bool ok = false;
+	if (!status) {
+		usleep(650000);
+		ok = button(ANNIBALE_BUTTON_VOLUME_DOWN);
+		usleep(640000);
+		if (ok) ok = button(ANNIBALE_BUTTON_VOLUME_UP);
+		usleep(750000);
+		status = AudioQueueStop(queue, true);
+	}
+	OSStatus disposed = AudioQueueDispose(queue, true);
+	unsigned completed = __atomic_load_n(&completed_buffers, __ATOMIC_ACQUIRE);
+	note("audio-buffers", completed);
+	return ok && !status && !disposed && completed == 8;
+}
+
 static bool
 tap(unsigned x, unsigned y)
 {
@@ -76,6 +138,7 @@ run(const char *name)
 	if (!strcmp(name, "settings")) return tap(136, 582);
 	if (!strcmp(name, "wifi-pane")) return tap(120, 348);
 	if (!strcmp(name, "bluetooth-pane")) return tap(120, 400);
+	if (!strcmp(name, "playback")) return playback();
 	if (!strcmp(name, "back")) return swipe(12, 31000, 49000, 31000, 65);
 	if (!strcmp(name, "volume-down")) return button(ANNIBALE_BUTTON_VOLUME_DOWN);
 	if (!strcmp(name, "volume-up")) return button(ANNIBALE_BUTTON_VOLUME_UP);
@@ -100,6 +163,7 @@ main(void)
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || size >= sizeof(args) ||
 	    !strstr(args, "dodge_gestures=1") || !strstr(args, "dodge_ui_scale=4") ||
 	    !strstr(args, "rootdev=md0") || strstr(args, "root_apfs=") || strstr(args, "ufs=")) return 0;
+	speaker_test = strstr(args, "dodge_sound=1") && strstr(args, "batt_dsp=4");
 	if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom) return 1;
 	fd = open(ANNIBALE_TOUCH_DEVICE, O_WRONLY);
 	if (fd < 0) return 1;
