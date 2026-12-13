@@ -104,6 +104,18 @@ main(void)
 	fd = open(ANNIBALE_TOUCH_DEVICE, O_WRONLY);
 	if (fd < 0) return 1;
 	unsigned long long last = 0;
+	/* The command mailbox survives a process restart. Never replay a
+	 * request that predates this instance, including a partial swipe run. */
+	char existing[160] = {0};
+	size = sizeof(existing);
+	if (!sysctlbyname("kern.annibale.cmd", existing, &size, NULL, 0) && size < sizeof(existing)) {
+		char *end = NULL;
+		last = strtoull(existing, &end, 10);
+		if (last && !strcmp(end, " dodge-test done")) {
+			close(fd);
+			return 0;
+		}
+	}
 	note("ready", 1);
 	for (unsigned tick = 0; tick < 12000; tick++) {
 		char line[160] = {0}, *end = NULL;
