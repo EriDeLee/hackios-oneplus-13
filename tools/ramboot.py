@@ -121,7 +121,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     protect_frame_source: bool = False, adaptive_refresh: bool = False, scanout: str | None = None,
                     hold_surfaces: bool = False, direct_display: bool = False,
                     radio_mac: str | None = None, camera_id: bool = False,
-                    battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False) -> str:
+                    battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False,
+                    gesture_test: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -132,6 +133,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         raise ValueError("--direct-display requires --adaptive-refresh")
     if speakers and not battery_dsp:
         raise ValueError("--speakers requires the shared --battery-dsp transport")
+    if gesture_test and not direct_display:
+        raise ValueError("--gesture-test requires the native direct display test profile")
     if (radio_mac is not None or camera_id or battery_dsp or boot_utc is not None) and (
             window != EXTENDED_WINDOW or not display_buffering):
         raise ValueError("board peripherals require the 16 GiB native display profile")
@@ -157,7 +160,11 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         if adaptive_refresh:
             cmdline += " dodge_adaptive_refresh=1 dl_max=1"
         if direct_display:
-            cmdline += " dodge_direct=1 fb_threads=2 outbox_mb=16"
+            # The AA569 reaper must run as soon as the last line retires.
+            # R25 measured two 25 s windows at 113 FPS at this priority.
+            cmdline += " dodge_direct=1 fb_threads=2 outbox_mb=16 fb_pri=92"
+        if gesture_test:
+            cmdline += " dodge_gestures=1"
         if camera_id:
             cmdline += " dodge_camera_id=1"
         if radio_mac is not None:
@@ -369,8 +376,14 @@ def encode_xnup_payload(
                 raise ValueError("display buffering needs native-4x, fb_dcs=0 and no other display overrides")
             if DOUBLE_BUFFER_MARKER not in kernel:
                 raise ValueError("kernel lacks OnePlus 13 display buffering support")
+    helper = root_apfs_path.read_bytes()
+    if any(arg.startswith("dodge_gestures=") for arg in args) and (
+            "dodge_gestures=1" not in args or not direct or "rootdev=md0" not in args or
+            any(arg.startswith(("ufs=", "root_apfs=")) for arg in args) or
+            b"org.hakios.dodge.gestures.plist" not in helper):
+        raise ValueError("gesture test needs the RAM-only helper built with --gesture-test")
     add("kernel", kernel)
-    add("ramdisk", root_apfs_path.read_bytes())
+    add("ramdisk", helper)
     if cmdline:
         add("cmdline", cmdline.encode("utf-8") + b"\x00")
     if memsize_hex:
@@ -637,6 +650,7 @@ def main() -> int:
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
         parser.add_argument("--speakers", action="store_true", help="Use the shared .402 DSP and AW88230 pair")
+        parser.add_argument("--gesture-test", action="store_true", help="Enable the finite test job in a RAM-only helper")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -650,7 +664,7 @@ def main() -> int:
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
-             args.radio_mac is not None or args.camera_id or args.battery_dsp or args.speakers or args.boot_utc is not None or
+             args.radio_mac is not None or args.camera_id or args.battery_dsp or args.speakers or args.gesture_test or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
             ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
@@ -668,7 +682,7 @@ def main() -> int:
                 gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
                 adaptive_refresh=args.adaptive_refresh, direct_display=args.direct_display,
                 radio_mac=args.radio_mac, camera_id=args.camera_id,
-                battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers,
+                battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
             )
 
     if args.cmd == "build-payload":

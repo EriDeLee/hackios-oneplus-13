@@ -180,8 +180,30 @@ tap(unsigned x, unsigned y)
 }
 
 static bool
+glide(void)
+{
+	/* Continuous motion, separate from the 40-page comparison. One
+	 * contact oscillates across the first two home pages for 40 s. */
+	const unsigned y = 38000, count = 10000;
+	int x = 54500;
+	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
+	uint64_t start = mach_absolute_time();
+	bool ok = true;
+	for (unsigned i = 1; i <= count; i++) {
+		uint64_t due = start + (uint64_t)i * 4000000 * tb.denom / tb.numer;
+		if (mach_wait_until(due) != KERN_SUCCESS) { ok = false; break; }
+		int phase = i % 250;
+		int delta = phase <= 125 ? phase : 250 - phase;
+		x = 54500 - delta * 43500 / 125;
+		if (!send_one(ANNIBALE_TOUCH_MOVE, 0, x, y)) { ok = false; break; }
+	}
+	return send_one(ANNIBALE_TOUCH_UP, 0, x, y) && ok;
+}
+
+static bool
 run(const char *name)
 {
+	if (!strcmp(name, "glide")) return glide();
 	if (!strcmp(name, "settings")) return tap(136, 582);
 	if (!strcmp(name, "wifi-pane")) return tap(120, 348);
 	if (!strcmp(name, "bluetooth-pane")) return tap(120, 400);
