@@ -21,6 +21,37 @@ dd_eligible(const uint8_t *swap, MiniIOSurface *s, const DodgeFrameStamp &stamp)
 	    !memcmp(swap + SWAP_DEST(0), bounds, sizeof(bounds));
 }
 
+/* Opt-in, bounded direct-frame trace. The demand-mode hardware counter
+ * stops between transfers, so timing must come from the completion clock.
+ * Collect under fLock but format only after releasing the scanout hold. */
+static TUNABLE(uint32_t, gDodgeTimeline, "dodge_timing", 0);
+extern "C" uint64_t annibale_cpufreq_touched(void);
+
+static void
+dd_timeline(uint64_t at, uint32_t swap, bool flush)
+{
+	static uint64_t sample[16];
+	static uint32_t count, first, last, batch;
+	if (gDodgeTimeline != 1 || batch >= 4096) return;
+	if (at) {
+		if (!count) first = swap;
+		last = swap;
+		sample[count++] = micros(at);
+	}
+	if (!count || (!flush && count < 16)) return;
+	char line[224];
+	int used = snprintf(line, sizeof(line), "dodge: shown %u %u %u %u %llu", ++batch,
+	    first, last, count, (unsigned long long)sample[0]);
+	for (unsigned i = 1; i < count && used > 0 && (size_t)used < sizeof(line); i++) {
+		int n = snprintf(line + used, sizeof(line) - (size_t)used, " %llu",
+		    (unsigned long long)(sample[i] - sample[i - 1]));
+		if (n <= 0) { used = -1; break; }
+		used += n;
+	}
+	count = 0;
+	if (used > 0 && (size_t)used < sizeof(line)) IOLog("%s\n", line);
+}
+
 /* The reaper sleeps on a separate event from the presenter. It never
  * touches fSwapLock or takes a surface reference while holding fLock. */
 void
@@ -60,19 +91,31 @@ IOMobileFramebuffer::dodgeReaper(void *arg, wait_result_t result __unused)
 			}
 		}
 		MiniIOSurfaceEndScan(s);
+		uint64_t completed = taken && stable ? flip.taken : 0;
+		uint32_t swap = dodge_scan.swap;
 		dodge_scan.source = NULL;
 		dodge_scan.pending = false;
 		IOLockWakeup(fb->fLock, &dodge_scan.pending, false);
 		IOLockUnlock(fb->fLock);
 		MiniIOSurfaceReleaseDisplay(s);
+		if (completed) dd_timeline(completed, swap, false);
 		IOLockLock(fb->fLock);
 		if (!dodge_scan.pending && dodge_scan.onscreen && !dodge_scan.failed) {
 			/* Loader #23 can see splash only. Update it after motion stops,
 			 * never per frame. Descriptors remain wired even after release. */
 			AbsoluteTime when;
-			clock_interval_to_deadline(65, kMillisecondScale, &when);
+			/* One 18 MiB write into splash on a short gesture pause can
+			 * delay the first returning frame. Coalesce until touch settles. */
+			uint64_t touch = annibale_cpufreq_touched(), now = mach_absolute_time();
+			bool recent = touch && touch <= now && micros(now - touch) < 350000;
+			clock_interval_to_deadline(recent ? 240 : 65, kMillisecondScale, &when);
 			if (IOLockSleepDeadline(fb->fLock, &dodge_scan.pending, when, THREAD_UNINT) == THREAD_TIMED_OUT &&
-			    !dodge_scan.pending && dodge_scan.onscreen && dd_quiet()) dd_mirror();
+			    !dodge_scan.pending && dodge_scan.onscreen && dd_quiet()) {
+				dd_mirror();
+				IOLockUnlock(fb->fLock);
+				dd_timeline(0, 0, true);
+				IOLockLock(fb->fLock);
+			}
 		}
 	}
 }

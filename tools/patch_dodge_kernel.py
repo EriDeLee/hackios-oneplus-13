@@ -1017,6 +1017,27 @@ def patch_direct_display(iokit: Path, repo_root: Path) -> None:
 \tbool dodgePresent(const uint8_t *, MiniIOSurface **, const DodgeFrameStamp &);""")
     replace_once(cpp, '#include "MiniFramebufferPacing.inc"',
                  '#include "MiniFramebufferPacing.inc"\n#include "DodgeRetirement.inc"')
+    # Keep CoreAnimation notifications phase-locked across a late callback.
+    # The panel still has to confirm each individual scan independently.
+    client = iokit / "MiniFramebufferUserClient.inc"
+    replace_once(client, """\tfVSyncTime += period;
+\tif (fVSyncTime <= now || fVSyncTime > now + 2 * period) {""",
+                 """\tif (gDodgeProtectFrameSource && refreshHz() == 120 && period) {
+\t\t/* Round the 24 MHz counter to the nearest tick. */
+\t\tnanoseconds_to_absolutetime((NSEC_PER_SEC + 119) / 120, &period);
+\t\tif (!fVSyncTime || fVSyncTime > now + period) fVSyncTime = now;
+\t\tfVSyncTime += period;
+\t\tif (fVSyncTime <= now)
+\t\t\tfVSyncTime += ((now - fVSyncTime) / period + 1) * period;
+\t\tthread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
+\t\treturn;
+\t}
+\tfVSyncTime += period;
+\tif (fVSyncTime <= now || fVSyncTime > now + 2 * period) {""")
+    replace_once(iokit / "MiniFramebufferPacing.inc",
+                 "nanoseconds_to_absolutetime(NSEC_PER_SEC / told, &ticks);",
+                 """nanoseconds_to_absolutetime(told == 120 && platform_is_dodge() ?
+\t    (NSEC_PER_SEC + 119) / 120 : NSEC_PER_SEC / told, &ticks);""")
     replace_once(cpp, "\tdodge_refresh_start();", """\tdodge_refresh_start();
 \tif (gDodgeProtectFrameSource && gDodgeDirect == 1 && !gDiff && !gTouchLat && !gRecSeconds) {
 \t\tdodge_scan_start();

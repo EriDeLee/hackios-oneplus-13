@@ -375,8 +375,11 @@ dd_complete(uint32_t addr, uint32_t stride, bool sleep)
 		uint64_t elapsed = sleep ? micros(mach_absolute_time() - dodge_scan.began) : 0;
 		if (sleep && slept < 18 && (elapsed < 6200 || elapsed > 9600) &&
 		    (!line || line < 2350 || line == flip.rows)) {
-			IOSleep(1);
-			slept++;
+			/* No qualified AA569 transfer can finish in the first
+			 * 4 ms. Avoid repeated wakeups and MMIO reads during it. */
+			unsigned ms = elapsed < 1000 && !slept ? 4u : 1u;
+			IOSleep(ms);
+			slept += ms;
 		} else IODelay(25);
 	}
 	return false;

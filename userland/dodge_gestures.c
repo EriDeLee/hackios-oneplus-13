@@ -5,12 +5,14 @@
 #include <mach/mach_time.h>
 #include <AudioToolbox/AudioQueue.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <sys/qos.h>
 #include <unistd.h>
 #include "annibale_input.h"
 
@@ -190,6 +192,59 @@ tap(unsigned x, unsigned y)
 	return send_one(ANNIBALE_TOUCH_UP, 0, x, y);
 }
 
+/* Independent of the 4 ms continuous stress test. These normalized paths,
+ * timings and 8 ms sample spacing match the K90 23G90 UI comparison.
+ * Store actual input times, not the requested duration, on the same
+ * absolute clock as the kernel's direct transfer completions. */
+static bool
+timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
+{
+	int x = (int)x0, y = (int)y0;
+	uint64_t start = mach_absolute_time();
+	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
+	bool ok = true;
+	for (unsigned t = 8; ; t += 8) {
+		if (t > ms) t = ms;
+		uint64_t due = start + (uint64_t)t * 1000000ull * tb.denom / tb.numer;
+		if (mach_wait_until(due) != KERN_SUCCESS) { ok = false; break; }
+		x = (int)x0 + ((int)x1 - (int)x0) * (int)t / (int)ms;
+		y = (int)y0 + ((int)y1 - (int)y0) * (int)t / (int)ms;
+		if (!send_one(ANNIBALE_TOUCH_MOVE, 0, x, y)) { ok = false; break; }
+		if (t == ms) break;
+	}
+	bool released = send_one(ANNIBALE_TOUCH_UP, 0, x, y);
+	uint64_t end = mach_absolute_time();
+	note("down-us", (unsigned)(start * tb.numer / tb.denom / 1000));
+	note("up-us", (unsigned)(end * tb.numer / tb.denom / 1000));
+	return ok && released;
+}
+
+static bool
+scene(const char *name)
+{
+	bool desktop = !strcmp(name, "desk-six"), library = !strcmp(name, "library-six");
+	bool cc = !strcmp(name, "control-eight");
+	for (unsigned i = 0; i < (desktop || library ? 6u : 8u); i++) {
+		bool back = i & 1;
+		bool ok;
+		if (desktop) {
+			ok = timed_swipe(back ? 9830 : 55705, 36044, back ? 55705 : 9830, 36044, 400);
+		} else if (library) {
+			ok = timed_swipe(32768, back ? 22937 : 51117, 32768, back ? 49151 : 16384, 450);
+		} else if (back) {
+			ok = timed_swipe(32768, 65207, 32768, 29491, 250);
+		} else {
+			unsigned x = cc ? 58982 : 19661;
+			ok = timed_swipe(x, 328, x, cc ? 45875 : 49151, 450);
+		}
+		if (!ok) return false;
+		unsigned idle = desktop || library ? 1200 : 800;
+		if (mach_wait_until(mach_absolute_time() + (uint64_t)idle * 1000000ull * tb.denom / tb.numer)
+		    != KERN_SUCCESS) return false;
+	}
+	return true;
+}
+
 static bool
 glide(void)
 {
@@ -214,6 +269,11 @@ glide(void)
 static bool
 run(const char *name)
 {
+	if (!strcmp(name, "desk-six") || !strcmp(name, "library-six") ||
+	    !strcmp(name, "control-eight") || !strcmp(name, "notices-eight")) return scene(name);
+	if (!strcmp(name, "library-next")) return timed_swipe(55705, 36044, 9830, 36044, 250);
+	if (!strcmp(name, "wifi-row-one")) return tap(117, 427);
+	if (!strcmp(name, "wifi-row-two")) return tap(117, 480);
 	if (!strcmp(name, "glide")) return glide();
 	if (!strcmp(name, "settings")) return tap(136, 582);
 	if (!strcmp(name, "wifi-pane")) return tap(120, 348);
@@ -285,7 +345,10 @@ main(void)
 		const char *name = end + 12;
 		if (!strcmp(name, "done")) break;
 		note("begin", (unsigned)seq);
-		note(run(name) ? "complete" : "failed", (unsigned)seq);
+		(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+		bool ok = run(name);
+		(void)pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+		note(ok ? "complete" : "failed", (unsigned)seq);
 	}
 	close(fd);
 	note("closed", 0);
