@@ -4,6 +4,7 @@
 @protocol DodgeControlIcon <NSObject>
 - (NSUInteger)userVisibilityStatus;
 - (void)setUserVisibilityStatus:(NSUInteger)status;
+- (id)customIconImageViewController;
 @end
 
 @protocol DodgeTodayList <NSObject>
@@ -43,6 +44,7 @@ static SEL today_grid;
 static NSHashTable *launch_stacks;
 static NSMapTable *home_grids, *home_roots, *home_children;
 static bool home_list_active(id<DodgeTodayList> list);
+static bool home_sidebar(id<DodgeToday> controller);
 
 /* The run-loop sampler starts at 25 ms. On motion-profile boots only,
  * time shorter synchronous updates on the same clock as the contacts.
@@ -71,8 +73,9 @@ grid_area(id list)
 
 /* Measure the native work synchronously nested in one visibility
  * change. Do not infer it from the next display completion. */
-typedef struct { double mode, status, pause; } WidgetTimes;
+typedef struct { double mode, status, pause, batch; unsigned calls; } WidgetTimes;
 static WidgetTimes *widget_times;
+static id<DodgeTodayList> batching_list;
 
 static void
 profile_widget(unsigned slot, id obj, SEL cmd, NSUInteger value)
@@ -94,31 +97,44 @@ static void profile_status(id obj, SEL cmd, NSUInteger status) { profile_widget(
 static void profile_pause(id obj, SEL cmd, NSUInteger reasons) { profile_widget(ProfilePause, obj, cmd, reasons); }
 
 static void
-profile_content(id<DodgeTodayList> list, SEL cmd, NSUInteger state)
+grid_content(id<DodgeTodayList> list, SEL cmd, NSUInteger state)
 {
-	const char *area = [NSThread isMainThread] ? grid_area(list) : NULL;
 	typedef void (*Content)(id, SEL, NSUInteger);
-	Content update = (Content)original[ProfileContent];
-	if (!area) {
+	Content update = (Content)original[GridContent];
+	if (!ready || ![NSThread isMainThread]) {
 		update(list, cmd, state);
 		return;
 	}
-	long count = [list numberOfDisplayedIconViews];
+	id<DodgeToday> owner = [today_owners objectForKey:list];
+	bool scoped = (owner || [home_roots objectForKey:list]) && original[GridEnumeration] &&
+	    state <= 3 && [list contentVisibility] != state && ![list isEditing] &&
+	    (owner ? home_sidebar(owner) && [owner rootIconListView] == list : home_list_active(list));
+	const char *area = profile_grids ? grid_area(list) : NULL;
+	if (!area && !scoped) {
+		update(list, cmd, state);
+		return;
+	}
+	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
 	WidgetTimes local = {0}, *previous = widget_times;
-	double start = CACurrentMediaTime();
-	widget_times = &local;
+	id<DodgeTodayList> outer = batching_list;
+	double start = area ? CACurrentMediaTime() : 0;
+	widget_times = area ? &local : NULL;
+	batching_list = scoped ? list : nil;
 	@try {
 		update(list, cmd, state);
 	} @finally {
+		batching_list = outer;
 		widget_times = previous;
 	}
+	if (!area) return;
 	grid_sample("content", area, start, state, count, [list numberOfDisplayedIconViews]);
 	static unsigned reports;
 	if (reports < 128 && (local.mode || local.status || local.pause)) {
 		reports++;
-		char line[132];
-		snprintf(line, sizeof(line), "dodge: widgets %s at %.0f state %lu mode %.0f status %.0f pause %.0f",
-		    area, start * 1e6, (unsigned long)state, local.mode * 1e6, local.status * 1e6, local.pause * 1e6);
+		char line[148];
+		snprintf(line, sizeof(line), "dodge: widgets %s at %.0f state %lu mode %.0f status %.0f pause %.0f batches %u us %.0f",
+		    area, start * 1e6, (unsigned long)state, local.mode * 1e6, local.status * 1e6, local.pause * 1e6,
+		    local.calls, local.batch * 1e6);
 		sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 	}
 }
@@ -165,6 +181,66 @@ stack_list(id<DodgeWidgetStack> stack)
 		if ([home_roots objectForKey:v] && home_list_active((id)v)) return (id)v;
 	}
 	return nil;
+}
+
+@protocol DodgeWidgetHost <NSObject>
+- (BOOL)_hasScene;
+- (void)performBatchUpdate:(void (^)(void))action;
+@end
+
+@protocol DodgeWidgetContainer <NSObject>
+- (id<DodgeWidgetHost>)_widgetHostViewController;
+@end
+
+/* 23G90 SBIconListView's visibility block has encoding
+ * v32@?0@"SBIconView"8Q16^B24. It synchronously updates content (pause
+ * and presentation mode) and then user visibility for this same icon.
+ * Chrono's batch applies all settings in order before the block returns
+ * to the enumerator. No deferred callbacks, synthetic state or view loads. */
+typedef void (^GridVisitor)(id<DodgeControlIcon>, NSUInteger, BOOL *);
+typedef void (*GridEnumerationAction)(id, SEL, GridVisitor);
+
+static id<DodgeWidgetHost>
+attached_host(id<DodgeTodayList> list, id<DodgeControlIcon> icon)
+{
+	if (![icon isKindOfClass:objc_lookUpClass("SBIconView")]) return nil;
+	id<DodgeWidgetStack> stack = [icon customIconImageViewController];
+	if (![stack isKindOfClass:objc_lookUpClass("SBHWidgetStackViewController")] ||
+	    [stack isEditing] || ![stack host] || stack_list(stack) != list) return nil;
+	NSArray *children = [stack childViewControllers];
+	if (children.count != 1) return nil;
+	id<DodgeWidgetContainer> child = children.firstObject;
+	if (![child isKindOfClass:objc_lookUpClass("SBHWidgetContainerViewController")]) return nil;
+	id<DodgeWidgetHost> host = [child _widgetHostViewController];
+	return [host isKindOfClass:objc_lookUpClass("SBHWidgetViewController")] && [host _hasScene] ? host : nil;
+}
+
+static void
+grid_enumeration(id<DodgeTodayList> list, SEL cmd, GridVisitor visit)
+{
+	GridEnumerationAction enumerate = (GridEnumerationAction)original[GridEnumeration];
+	if (![NSThread isMainThread] || batching_list != list || !visit) {
+		enumerate(list, cmd, visit);
+		return;
+	}
+	/* Only the first enumeration inside this setter owns the scope. */
+	batching_list = nil;
+	enumerate(list, cmd, ^(id<DodgeControlIcon> icon, NSUInteger index, BOOL *stop) {
+		id<DodgeWidgetHost> host = attached_host(list, icon);
+		if (!host) {
+			visit(icon, index, stop);
+			return;
+		}
+		WidgetTimes *times = widget_times;
+		double start = times ? CACurrentMediaTime() : 0;
+		[host performBatchUpdate:^{ visit(icon, index, stop); }];
+		if (times) {
+			times->calls++;
+			times->batch += CACurrentMediaTime() - start;
+		}
+		if ([today_owners objectForKey:list]) note_once(TodayBatch, "Today batched existing widget scene");
+		else note_once(HomeBatch, "Home batched existing widget scene");
+	});
 }
 
 static void
@@ -751,7 +827,7 @@ static void
 schedule_home_return(void)
 {
 	unsigned visibility = ++visibility_generation, generation = home_generation;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 		if (visibility != visibility_generation || generation != home_generation || !ready) return;
 		id<DodgeHomeManager> manager = [home_managers anyObject];
 		if (![manager isRootFolderContentVisible] || [manager isEditing] || [manager isRootFolderScrolling] ||
@@ -1083,8 +1159,18 @@ install_today(void)
 	can_prime_pair = view_count && controller && today_method(controller, @selector(rootFolderView), "@16@0:8") &&
 	    today_method(controller, @selector(isViewLoaded), "B16@0:8");
 	if (!view_count) profile_grids = false;
+	Class child = objc_lookUpClass("SBHWidgetContainerViewController");
+	Class host = objc_lookUpClass("SBHWidgetViewController");
+	if (inspect_list && original[StackKeep] && child && host && icon &&
+	    today_method(icon, @selector(customIconImageViewController), "@16@0:8") &&
+	    today_method(child, @selector(_widgetHostViewController), "@16@0:8") &&
+	    today_method(host, @selector(_hasScene), "B16@0:8") &&
+	    today_method(host, @selector(performBatchUpdate:), "v24@0:8@?16"))
+		install(GridEnumeration, "SBIconListView", false, "enumerateIconViewsUsingBlock:",
+		    "v24@0:8@?16", (IMP)grid_enumeration);
+	if (profile_grids || original[GridEnumeration])
+		install(GridContent, "SBIconListView", false, "setContentVisibility:", "v24@0:8Q16", (IMP)grid_content);
 	if (profile_grids) {
-		install(ProfileContent, "SBIconListView", false, "setContentVisibility:", "v24@0:8Q16", (IMP)profile_content);
 		install(ProfileMode, "SBHWidgetStackViewController", false, "setPresentationMode:", "v24@0:8q16", (IMP)profile_mode);
 		install(ProfileStatus, "SBHWidgetStackViewController", false, "setUserVisibilityStatus:", "v24@0:8Q16", (IMP)profile_status);
 		install(ProfilePause, "SBHWidgetStackViewController", false, "setPauseReasons:", "v24@0:8Q16", (IMP)profile_pause);
