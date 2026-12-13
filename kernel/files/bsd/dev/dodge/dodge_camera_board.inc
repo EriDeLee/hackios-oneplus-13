@@ -129,6 +129,29 @@ dc_prepare(struct dodge_cam_board *b)
 	return complete;
 }
 
+/* .402 clk-qcom.ko: clk_rcg2_enable first forces the root, waits for
+ * ROOT_OFF to clear, then updates CFG. All eight Sun BIST MCLK RCGs
+ * carry the HW_CLK_CTRL flag (bit 20). Drop the temporary force before
+ * requesting the branch. Restore the saved value with the same handshake. */
+static bool
+dc_mclk_root(uint32_t cfg, uint32_t original)
+{
+	uint32_t cmd = reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR);
+	if (cmd & 1u) return false;
+	reg_wr(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, cmd | 2u);
+	bool ready = false;
+	for (unsigned i = 0; i < 500; i++) {
+		cmd = reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR);
+		if ((cmd & 0x80000003u) == 2) { ready = true; break; }
+		delay_for_interval(1, NSEC_PER_USEC);
+	}
+	bool changed = ready && cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, cfg, 2);
+	cmd = reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR);
+	if (cmd & 1u) return false;
+	reg_wr(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, (cmd & ~2u) | (original & 2u));
+	return changed && !((reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR) ^ original) & 3u);
+}
+
 static enum dodge_cam_claim
 dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request *req)
 {
@@ -208,18 +231,17 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		b->clock = reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR);
 		printf("dodge: camera MCLK1 prior cmd %#x cfg %#x branch %#x sleep %#x\n",
 		    b->cmd, b->cfg, b->clock, b->sleep_clock);
-		if ((b->cmd & 1) || b->cfg == UINT32_MAX || (b->clock & 1) || req->hz != 19200000 ||
-		    ((b->cmd & 2) && (b->cfg & CAM_RCG_FIELDS) != 1))
+		if ((b->cmd & 3) || b->cfg == UINT32_MAX || (b->clock & 1) || req->hz != 19200000)
 			return DCAM_DENIED;
 		b->mclk = true;
 		tlmm_config_pin(90, 1, 0, 1, false, false);
 		bool ok = (reg_rd(tlmm_base, 90 * 4096) & 0x3c) == 4 &&
-		    ((b->cmd & 2) || cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR,
-		    (b->cfg & ~CAM_RCG_FIELDS) | 1, 2)) && cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);
+		    dc_mclk_root((b->cfg & ~CAM_RCG_FIELDS) | 0x100001, b->cmd) &&
+		    cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);
 		/* R23/R24: the root reports running but HALT stays high on
 		 * the branch. Check the actual MCLK pin before lifting reset. */
-		if (!ok && reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR) == 2 &&
-		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR) == 1 &&
+		if (!ok && reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR) == 0 &&
+		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR) == 0x100001 &&
 		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) == 0x88000001 &&
 		    (reg_rd(tlmm_base, 90 * 4096) & 0x3ff) == 0x44) {
 			unsigned changes = 0, high = 0;
@@ -300,7 +322,7 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 	}
 	if (key == DCAM_MCLK && b->mclk) {
 		reg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, b->clock);
-		bool ok = (b->cmd & 2) || cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, b->cfg, b->cmd);
+		bool ok = dc_mclk_root(b->cfg, b->cmd);
 		return dc_restore_pin(b, 0) && ok && !(reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & 1);
 	}
 	if (key == DCAM_TITAN && b->branch) {

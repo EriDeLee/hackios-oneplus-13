@@ -171,8 +171,8 @@ def peach_transport(fw: Path):
     # Match Sun's 64-byte context alignment and size-aligned ring wrap.
     # R24 reached AMSS, then failed on its first channel command.
     change(fw, "#define HOST_RINGS              3u", """#define HOST_RINGS              3u
-#define PEACH_EV_OFF            ((CHANNELS * CTX + 63u) & ~63u)
-#define PEACH_CMD_OFF           ((PEACH_EV_OFF + EVENT_RINGS * CTX + 63u) & ~63u)
+#define PEACH_EV_OFF            4096u
+#define PEACH_CMD_OFF           (PEACH_EV_OFF + 256u)
 static bool peach_mission_event, peach_transport_error;""")
     change(fw, "uint32_t ev_off = CHANNELS * CTX, cmd_off = ev_off + EVENT_RINGS * CTX,",
            "uint32_t ev_off = PEACH_EV_OFF, cmd_off = PEACH_CMD_OFF,")
@@ -297,8 +297,70 @@ contexts(uint64_t pa)""")
 \t\tms(5);""", """\t\tevents(0);
 \t\tevents(2);
 \t\tif (peach_transport_error) return false;
-\t\tms(1);""")
-    change(fw, "\tcontexts(ctx_pa);\n\tmhi_pcie_pause", "\tmhi_pcie_pause")
+\t\tif (uptime_ms() - start < 20) delay_for_interval(200, NSEC_PER_USEC);
+\t\telse ms(1);""")
+    change(fw, """\t\tms(5);
+\t}
+\tprintf("pcie: step 7: the end""", """\t\tif (phase == MhiDone || phase == MhiFailed) break;
+\t\tif (uptime_ms() - start < 1200) delay_for_interval(200, NSEC_PER_USEC);
+\t\telse ms(5);
+\t}
+\tprintf("pcie: step 7: the end""")
+    # Give the controller its independent receive area before BHI, as
+    # on the stock host. Keep it within the EFI pool until a cold reset.
+    change(fw, """\tuint32_t on = 0;
+
+\tif (!PE_parse_boot_argn("pcie_rddm", &on, sizeof(on)) || on == 0) {
+\t\treturn;
+\t}""", """\tif (bhie != 0x224 || rddm.va) return;
+\tfor (unsigned off = BHIE_RXVECADDR_LOW; off < BHIE_RXVECSTATUS; off += 4)
+\t\twr(bar + bhie + off, 0);""")
+    change(fw, "\trddm_arm(0x2dd3);", "\trddm_arm(1);")
+    change(fw, "\t\trddm_prepare(boot.bhie);", "\t\t/* Already armed in the primary boot loader. */")
+    text = fw.read_text(encoding="utf8")
+    a = text.index("/* at SYS_ERR, from step 8's thread:")
+    b = text.index("bool\nmhi_pcie_firmware(", a)
+    text = text[:a] + r'''/* A radio failure can precede the first IPCR completion. Record
+ * controller status only. The receive area remains private to the device. */
+static void
+rddm_collect(void)
+{
+	if (!rddm.va) return;
+	uint32_t status = 0;
+	for (unsigned i = 0; i < 500; i++) {
+		status = rd(bar + rddm.bhie + BHIE_RXVECSTATUS);
+		if ((status >> 30) >= 2) break;
+		ms(2);
+	}
+	printf("dodge: Peach RDDM status %#x seq %u, BHI error %#x\n",
+	    status, rddm.seq, rd(bar + 0x130));
+}
+
+static bool peach_ipcr_buffers(void);
+
+''' + text[b:]
+    a = text.index("\tfor (unsigned i = 0; i < IPCR_ELEMENTS; i++) {", text.index("bool\nmhi_pcie_ipcr(void)"))
+    b = text.index("\tif (!channel(&ul", a)
+    reserve = text[a:b]
+    text = text[:a] + text[b:]
+    p = text.index("bool\nmhi_pcie_ipcr(void)")
+    text = text[:p] + "static bool\npeach_ipcr_buffers(void)\n{\n" + reserve + "\treturn true;\n}\n\n" + text[p:]
+    fw.write_text(text, encoding="utf8")
+    change(fw, "\tmhi_pcie_pause(\"step 7: the boot loader through BHI\");",
+           """\tif (!peach_ipcr_buffers()) return false;
+\trddm_prepare(boot.bhie);
+\tif (!rddm.va || rddm.entries != 15) return false;
+\twr(bar + boot.bhi + 0x2c, 0);
+\tmhi_pcie_pause("step 7: the boot loader through BHI");""")
+    change(fw, "\tdoorbell(MHI_CRDB, cmd.wp);",
+           """\tprintf("dodge: Peach channel %u first command EE %#x state %#x error %#x\\n",
+\t    number, rd(bar + 0x128), rd(bar + 0x48), rd(bar + 0x130));
+\tif (rd(bar + 0x128) != MhiEeAmss || (rd(bar + 0x48) & 0xff04) != 0x200) {
+\t\trddm_collect();
+\t\treturn false;
+\t}
+\tdoorbell(MHI_CRDB, cmd.wp);""")
+    change(fw, "\tcontexts(ctx_pa);\n\tif (!peach_ipcr_buffers())", "\tif (!peach_ipcr_buffers())")
     change(fw, "\t\t\tcontexts(ctx_pa);", "\t\t\tif (!contexts(ctx_pa)) return false;")
     change(fw, "unsigned moved = events(0) + events(1);", "unsigned moved = events(0) + events(1) + events(2);")
     change(fw, "\t\tev_local[r] = device;", """\t\tif (device < ev_pa[r] || device >= ev_pa[r] + ev_len[r] ||
@@ -398,6 +460,12 @@ bt_default_address(uint8_t out[6])
 \t\tmsi_sink = PCIE_MSI_PHYS;""")
     change(pci, "\t\tannibale_bt_start();\n\t}\n\tprintf(\"pcie: the survey",
            "\t\tannibale_bt_start();\n\t} else { annibale_bt_ios_ended(); }\n\tprintf(\"pcie: the survey")
+    change(pci, "\tmhi_pcie_wake();\n\treturn 0;",
+           """\tmhi_pcie_wake();
+\t/* Never run both firmware loaders against the combo chip at once.
+\t * The survey's out path also starts Ganges if WLAN failed. */
+\tannibale_bt_start();
+\treturn 0;""")
     change(pci, '\tPE_parse_boot_argn("pcie_pause",', '''\tuint32_t requested = 0;
 \tif (!platform_is_dodge() || !PE_parse_boot_argn("dodge_radio", &requested, sizeof(requested)) ||
 \t    requested != 1 || steps != 10) return;
@@ -444,7 +512,6 @@ bt_default_address(uint8_t out[6])
 \t\t    rd(bar + 0x28), rd(bar + 0x128), rd(bar + 0x130));
 \t\treturn false;
 \t}
-\tannibale_bt_start();
 \tcard_link_setup(sink_pa);
 \twr(card->dm_core + 4, 6);
 \twr(conf + 4, 6);
