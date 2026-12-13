@@ -3,6 +3,7 @@
  * transaction: no shared Titan reset, queue writes or capture DMA. */
 #include "dodge_camera_probe.inc"
 #include "dodge_camera_mode.inc"
+#include "dodge_camera_receiver.inc"
 
 /* The four AO clock enables at the end of cam_cc_sun_probe in the
  * original .402 vendor_boot. No resets or PLL programming are needed. */
@@ -16,6 +17,7 @@ struct dodge_cam_board {
 	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only, titan_owned;
 	const uint8_t *program;
 	bool mode_ok;
+	struct dc_rx rx;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
 static const uint32_t dc_pins[] = {90, 115, 116};
@@ -377,6 +379,7 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 	}
 	if (key == DCAM_TITAN && b->branch) {
 		bool ok = true;
+		if (!dc_rx_release(&b->rx)) return false;
 		if (b->sleep_owned) {
 			reg_wr(mclkcc_base, MCLKCC_SLEEP_CBCR, b->sleep_clock);
 			ok = !(reg_rd(mclkcc_base, MCLKCC_SLEEP_CBCR) & 1u);
@@ -423,6 +426,10 @@ dc_id(void *ctx, struct dodge_cam_result *r)
 	if (b->program && b->titan_owned) {
 		dc_receiver_state();
 		b->mode_ok = dc_standby(b->program);
+		if (b->mode_ok && b->rx.requested) {
+			dc_rx_identify(&b->rx);
+			if (!dc_rx_release(&b->rx)) printf("dodge: camera RX clocks still held\n");
+		}
 	}
 	return DCAM_MATCH;
 }
@@ -439,6 +446,8 @@ dodge_camera_identify(void)
 			return;
 		}
 		dc_receiver_route();
+		uint32_t rx = 0;
+		board.rx.requested = PE_parse_boot_argn("dodge_camera_rx", &rx, sizeof(rx)) && rx == 1;
 	}
 	const struct dodge_cam_ops ops = {&board, dc_claim, dc_release, dc_delay, NULL, NULL, dc_id};
 	bool ok = dodge_camera_probe_main(&ops, &r);
@@ -446,4 +455,6 @@ dodge_camera_identify(void)
 	    r.chip, (unsigned)r.status, (unsigned)r.failed_at, r.pending, ok ? 1u : 0u);
 	if (mode) printf("dodge: camera standby verified %u pending %#x\n",
 	    (unsigned)(ok && board.mode_ok), r.pending);
+	if (board.rx.requested) printf("dodge: camera receiver verified %u pending %#x\n",
+	    (unsigned)(ok && board.mode_ok && board.rx.identified), r.pending);
 }

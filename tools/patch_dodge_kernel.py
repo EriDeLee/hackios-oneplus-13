@@ -1401,8 +1401,58 @@ platform_is_sm8750(void)
     replace_once(
         freq_c,
         "static bool governing;",
-        "static bool governing;\nstatic bool dodge_idle_tick_ready;",
+        """static bool governing;
+static bool dodge_idle_tick_ready;
+static bool dodge_screen_off;
+static uint64_t dodge_screen_change;
+void dodge_panel_power(bool on);
+
+void
+dodge_panel_power(bool on)
+{
+\tif (!os_atomic_load(&dodge_idle_tick_ready, acquire) || mode != 1) return;
+\tos_atomic_store(&dodge_screen_change, mach_absolute_time(), relaxed);
+\tos_atomic_store(&dodge_screen_off, !on, release);
+\tif (on) thread_wakeup((event_t)&touch_at);
+}
+
+/* The USB loader and system services can keep a CPU fully occupied even
+ * when iOS has stopped drawing. R30 spent entire blank 30 s windows at
+ * 2.4 GHz. Apply a second, lower ceiling only during display inactivity.
+ * Watch the actual swaps as well: selector 12 can precede the final fade. */
+static bool
+dodge_panel_quiet(uint64_t now, uint64_t touched)
+{
+\tstatic uint32_t frames;
+\tstatic uint64_t last;
+\tstatic bool quiet;
+\tif (!os_atomic_load(&dodge_idle_tick_ready, acquire) || mode != 1) return false;
+\tuint32_t count = os_atomic_load(&annibale_frames_shown, relaxed);
+\tbool off = os_atomic_load(&dodge_screen_off, acquire);
+\tuint64_t changed = os_atomic_load(&dodge_screen_change, relaxed);
+\tif (count != frames || !last) {
+\t\tframes = count;
+\t\tlast = now;
+\t}
+\tuint64_t latest = MAX(last, touched), ns = 0;
+\tif (changed > latest) latest = changed;
+\tif (now >= latest) absolutetime_to_nanoseconds(now - latest, &ns);
+\tbool idle = frames >= 64 && ns >= (off ? 1ULL : 6ULL) * NSEC_PER_SEC;
+\tif (idle != quiet) {
+\t\tquiet = idle;
+\t\tprintf("dodge: panel idle %u off %u frame %u\\n", (unsigned)idle, (unsigned)off, count);
+\t}
+\treturn idle;
+}""",
     )
+    replace_once(freq_c, "\t\tuint32_t boosts = (touched != 0", """\t\tbool panel_idle = dodge_panel_quiet(now, touched);
+\t\tuint32_t boosts = (touched != 0""")
+    replace_once(freq_c, "\t\t\tif (want > pd->now || pd->limit < pd->now) {",
+                 """\t\t\t/* perf_want already applied the thermal limit. Never increase it. */
+\t\t\tif (panel_idle) {
+\t\t\t\twhile (want && pd->khz[want] > 1410000u) want--;
+\t\t\t}
+\t\t\tif (want > pd->now || pd->limit < pd->now) {""")
     replace_once(
         freq_c,
         "annibale_gpu_temperature(int32_t *tenths)\n{",
@@ -2039,6 +2089,8 @@ annibale_buttons_init(void)
 
     patch_native_display(iokit, repo_root)
 
+    replace_once(iokit / "MiniIOMobileFramebuffer.cpp", 'extern "C" void annibale_touch_display_power(bool on);',
+                 'extern "C" void dodge_panel_power(bool on);\nextern "C" void annibale_touch_display_power(bool on);')
     uc_inc = iokit / "MiniFramebufferUserClient.inc"
     replace_once(
         uc_inc,
@@ -2050,11 +2102,13 @@ annibale_buttons_init(void)
 \t\tif (args->scalarInputCount == 1 && in[0] <= 1) {
 \t\t\tif (annibale_platform_is_annibale()) {
 \t\t\t\tannibale_touch_display_power(in[0] == 1);
+\t\t\t} else if (platform_is_dodge() && DodgeAdaptiveRefreshRequested()) {
+\t\t\t\tdodge_panel_power(in[0] == 1);
 \t\t\t}
 \t\t}""",
     )
 
-    for name in ("dodge_camera_probe.inc", "dodge_camera_board.inc", "dodge_camera_mode.inc"):
+    for name in ("dodge_camera_probe.inc", "dodge_camera_board.inc", "dodge_camera_mode.inc", "dodge_camera_receiver.inc"):
         shutil.copy2(repo_root / "kernel/files/bsd/dev/dodge" / name, upstream_drivers / name)
     replace_once(upstream_drivers / "annibale_camera.c",
                  "void\nannibale_camera_init(void)\n{\n\tstatic bool initialized = false;",
