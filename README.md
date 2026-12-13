@@ -215,6 +215,14 @@ portrait status row down 10 points on the 360-point layout. Check
 `dodge-display:` for `system single hole`, `app single hole` and
 `aperture suppressed after workspace`.
 
+In R34 Settings, the clock started 20 points from the left edge and the
+battery ended 49.75 points from the right. R35 targets a 20-point margin
+by moving the battery group after layout. Check `trailing region right`
+in both SpringBoard and Preferences, then compare the visible margins.
+For an unknown screen class, ProgressUI uses the compact D5x artwork and
+OnBoardingKit selects its 360-point template. In the Wi-Fi sheet, check
+the title margins and both input rows with the keyboard open.
+
 R13 delivered both volume keys to backboardd but lacked the audio service
 and plug-in. The new helper installs `AnnibaleAudio.driver` at the target
 of the existing HAL symlink and registers `com.apple.audiomxd` on demand.
@@ -606,6 +614,25 @@ successive full scans. The firmware rejected two country updates. Association,
 DHCP and Internet access still need a test on a selected network.
 On R34 the first limited scan timed out. The following two full scans
 reported six and seven access points and Settings showed a network list.
+An open-network join failed with error 45 (`ENOTSUP`) before association.
+
+### Wi-Fi association trial
+
+R35 adds open networks and WPA2 Enterprise to the WPA2 Personal path.
+Use Settings to select a network. For an open hotspot, check for a DHCP
+lease and the iOS captive login sheet. For enterprise Wi-Fi, enter the
+account in the iOS prompt. The [station adapter](tools/patch_dodge_wifi.py)
+passes EAP to the system `eapolclient`. Until the four-way handshake and
+key installation finish, only authentication traffic can pass. Both
+WPA2 modes require CCMP and an AP that permits unprotected management
+frames.
+
+`dodge: Peach matched` identifies the selected mode. For enterprise,
+`802.1X control port active` means the radio has associated;
+`native 802.1X result 0` means the driver has authorized data traffic.
+Check the lease and load a web page before reporting Internet access.
+The [offline tests](tools/test_dodge_wifi.c) cover mode matching,
+frame routing, cancellation and key handoff. Live login remains unverified.
 
 ### Battery on the RAM profile
 
