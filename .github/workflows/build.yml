@@ -1,10 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets || 'display-audio-only' }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'userland-graphics' }} · ${{ github.ref_name }}
 
 on:
   push:
     branches: [main]
-    paths: ['userland/dodge_today.inc']
+    paths: ['tools/patch_dodge_metal.py']
   workflow_dispatch:
     inputs:
       image:
@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R69 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[graphics] R72 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -255,7 +255,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON((github.event_name == 'push' || inputs.targets == 'display-audio-only') && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["userland-graphics"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -725,6 +725,7 @@ jobs:
             cp "$K/out/ios26-resume/bbmetal-device/libannibaleair.dylib" "$dist/"
             grep -aq 'dodge: skipped unused FP16 tile load' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: skipped masked color0 tile load' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR first-pass clears' "$dist/libannibaleair.dylib"
             if grep -aq 'dodge: native single-output sysmem' "$dist/libannibaleair.dylib"; then exit 1; fi
             cp "$tree/air-build-record.json" "$dist/"
 

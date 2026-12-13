@@ -318,7 +318,140 @@ dodge_serial(const char *name)
            '\t\t\tif (sync && sample)\n\t\t\t\t[self thumbWork:work index:work_index after:NO];')
 
 
+def fold_initial_clear(air: Path):
+    """Use a full attachment clear instead of a separate A830 blit and idle."""
+    private = air / "air_metal_resource_private.h"
+    allocation = air / "air_metal_allocation.inc"
+    purge = air / "air_metal_purgeable.inc"
+    draw = air / "air_metal_render_draw.inc"
+    clear = air / "air_metal_clear.inc"
+    # Only the owning public constructor can defer. Internal buffer copies,
+    # RGB2P scratch, imports and volatile backing rebuilds stay eager.
+    change(private, "   bool has_res_templ;", "   bool has_res_templ, dodge_needs_zero;")
+    change(allocation, """texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                 const struct rwa_surface_import *import, char *why, size_t why_size)""",
+           """dodge_allocate_texture(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                       const struct rwa_surface_import *import, char *why, size_t why_size, bool direct)""")
+    change(allocation, """   }
+   return texture;
+}
+
+static struct rwa_texture *
+texture_make(""", r"""   } else if (!import) {
+      const struct pipe_resource *r = texture->res;
+      const char *client = direct && !device->software ? getprogname() : NULL;
+      if (client && (!strcmp(client, "backboardd") || !strcmp(client, "SpringBoard")) &&
+          device->pipe->clear && device->pipe->clear_texture && texture->has_res_templ &&
+          (shape->usage & RWA_USAGE_RENDER_TARGET) && (r->bind & PIPE_BIND_RENDER_TARGET) &&
+          shape->type == RWA_TYPE_2D && r->target == PIPE_TEXTURE_2D && r->depth0 == 1 &&
+          !r->last_level && r->array_size == 1 && !r->nr_samples &&
+          r->width0 == shape->width && r->height0 == shape->height &&
+          r->width0 >= 128 && r->height0 >= 128 &&
+          (r->format == PIPE_FORMAT_B8G8R8A8_UNORM || r->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           r->format == PIPE_FORMAT_R16G16B16A16_FLOAT || r->format == PIPE_FORMAT_R16G16_UINT)) {
+         texture->dodge_needs_zero = true;
+      } else {
+         texture_start_zeroed(device, texture);
+      }
+   }
+   return texture;
+}
+
+static struct rwa_texture *
+texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                 const struct rwa_surface_import *import, char *why, size_t why_size)
+{
+   return dodge_allocate_texture(device, shape, import, why, why_size, false);
+}
+
+static struct rwa_texture *
+texture_make(""")
+    change(allocation, "   return texture_start_zeroed(device, texture);", "   return texture;")
+    change(allocation, "   return texture_of_shape(device, shape, NULL, why, why_size);",
+           "   return dodge_allocate_texture(device, shape, NULL, why, why_size, true);")
+    # The library serializes resource access with rwa_lock. Validation of an
+    # attachment must not consume the pending zero: a draw can still fail.
+    change(purge, "texture_require_backing(const struct rwa_texture *texture, const char *op,",
+           "texture_check_backing(const struct rwa_texture *texture, const char *op,")
+    change(purge, "static bool\ntexture_can_purge(", r"""static inline void
+dodge_materialize(struct rwa_texture *t)
+{
+   if (!t->dodge_needs_zero) return;
+   texture_start_zeroed(t->device, t);
+   t->dodge_needs_zero = false;
+}
+
+/* Sampling, image access, blits, CPU maps and view creation all need
+ * the original whole-resource clear before they expose any bytes. */
+static bool
+texture_require_backing(struct rwa_texture *texture, const char *op, char *why, size_t why_size)
+{
+   if (!texture_check_backing(texture, op, why, why_size)) return false;
+   dodge_materialize(texture);
+   return true;
+}
+
+static bool
+texture_can_purge(""")
+    change(purge, "   texture->purgeable_state = RWA_PURGEABLE_EMPTY;",
+           "   texture->dodge_needs_zero = false;\n   texture->purgeable_state = RWA_PURGEABLE_EMPTY;")
+    change(air / "air_metal_texels.inc", "   u_box_2d(0, 0, width, height, &box);",
+           "   dodge_materialize(texture);\n   u_box_2d(0, 0, width, height, &box);")
+    change(clear, "      texture_written(into);", "      dodge_materialize(into);\n      texture_written(into);")
+    change(clear, 'texture_require_backing(t, "clear attachment"', 'texture_check_backing(t, "clear attachment"')
+    change(draw, "texture_require_backing(t, what, why, why_size)", "texture_check_backing(t, what, why, why_size)")
+    # fd6_clear_texture emits an independent batch, cache flush and WAIT_FOR_IDLE.
+    # A matching full, one-level render pass can instead use fd6_clear, which
+    # clears the tiles before rasterization, including outside the draw scissor.
+    change(clear, "clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)",
+           """clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw,
+                        const struct pipe_framebuffer_state *fb)""")
+    change(clear, "   for (unsigned n = 0; n < color_clear_count; n++) {", r"""   unsigned zeros = 0, channels = 0, folded = 0;
+   for (unsigned i = 0; i < draw->color_count; i++) {
+      struct rwa_texture *t = draw->color[i];
+      if (!t || !t->dodge_needs_zero) continue;
+      const struct pipe_resource *r = t->res;
+      bool full = t->device->pipe == pipe && fb->samples == 1 && !t->first_level && !t->first_layer &&
+                  !t->storage_owner && !t->chroma && !t->imported && !t->backing &&
+                  fb->width == r->width0 && fb->height == r->height0 &&
+                  fb->cbufs[i].texture == r && fb->cbufs[i].format == r->format;
+      for (unsigned j = 0; full && j < fb->nr_cbufs; j++)
+         if (i != j && fb->cbufs[j].texture == r) full = false;
+      if (!full) {
+         dodge_materialize(t);
+         continue;
+      }
+      unsigned mask = 0xfu << (4 * i);
+      bool replaced = false;
+      for (unsigned n = 0; n < color_clear_count; n++)
+         if (color_clears[n].attachment == i && color_clears[n].write_mask == mask)
+            replaced = true;
+      if (!replaced) {
+         zeros |= PIPE_CLEAR_COLOR0 << i;
+         channels |= mask;
+      }
+      folded |= 1u << i;
+   }
+   if (zeros) {
+      union pipe_color_union zero = { 0 };
+      pipe->clear(pipe, zeros, channels, 0xff, NULL, &zero, 0.0, 0);
+   }
+   for (unsigned n = 0; n < color_clear_count; n++) {""")
+    change(clear, "   unsigned depth_stencil_mask = 0;", r"""   if (folded) {
+      static unsigned count;
+      for (unsigned i = 0; i < draw->color_count; i++)
+         if (folded & (1u << i)) draw->color[i]->dodge_needs_zero = false;
+      if ((++count & 1023u) == 1)
+         printf("dodge: AIR first-pass clears %u at %ux%u targets %u zero %u\n",
+                count, fb->width, fb->height, folded, zeros >> 2);
+   }
+   unsigned depth_stencil_mask = 0;""")
+    for source in (draw, clear):
+        change(source, "   clear_bound_attachments(pipe, draw);", "   clear_bound_attachments(pipe, draw, &fb);")
+
+
 def patch_air(air: Path):
+    fold_initial_clear(air)
     bind = air / "air_metal_bind.inc"
     draw = air / "air_metal_render_draw.inc"
     compute = air / "air_metal_dispatch.inc"
