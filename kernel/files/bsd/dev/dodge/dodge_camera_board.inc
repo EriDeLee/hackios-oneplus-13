@@ -12,7 +12,7 @@ struct dodge_cam_board {
 	uint8_t saved[2][6];
 	uint32_t ao[4], ao_changes;
 	uint32_t ahb, xo, cam_ahb, vote, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
-	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only;
+	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only, titan_owned;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
 static const uint32_t dc_pins[] = {90, 115, 116};
@@ -134,6 +134,35 @@ dc_prepare(struct dodge_cam_board *b)
 	return complete;
 }
 
+static bool
+dc_titan_power(struct dodge_cam_board *b, bool on)
+{
+	/* The stock cam_clk supply is the same domain as CCI0. R28 saw
+	 * exactly this cold, software-collapsed state after the four AO
+	 * gates. Do not take a running or hardware-managed camera domain. */
+	if (!on && !b->titan_owned) return true;
+	uint32_t ctl = reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC);
+	uint32_t cfg = reg_rd(camcc_base, CAMCC_TITAN_TOP_CFG_GDSCR);
+	if (ctl == UINT32_MAX || cfg == UINT32_MAX || (ctl & 2)) return false;
+	if (on && (ctl != 0x0222f801 || cfg != 0x04088000)) return false;
+	if (on) b->titan_owned = true;
+	/* .402 gdsc-regulator: update only SW_COLLAPSE and wait for
+	 * CFG_GDSCR.PWR_UP_COMPLETE or PWR_DN_COMPLETE, respectively. */
+	reg_wr(camcc_base, CAMCC_TITAN_TOP_GDSC, on ? ctl & ~1u : ctl | 1u);
+	for (unsigned n = 0; n < 2000; n++) {
+		delay_for_interval(2, NSEC_PER_USEC);
+		cfg = reg_rd(camcc_base, CAMCC_TITAN_TOP_CFG_GDSCR);
+		if (cfg == UINT32_MAX || (cfg & 0x18000u) == (on ? 0x10000u : 0x8000u)) break;
+	}
+	ctl = reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC);
+	bool ok = ctl != UINT32_MAX && cfg != UINT32_MAX &&
+	    (ctl & 3u) == (on ? 0u : 1u) && (cfg & 0x18000u) == (on ? 0x10000u : 0x8000u);
+	printf("dodge: camera Titan request %u control %#x cfg %#x confirmed %u\n",
+	    (unsigned)on, ctl, cfg, (unsigned)ok);
+	if (ok && !on) b->titan_owned = false;
+	return ok;
+}
+
 /* .402 clk-qcom.ko: clk_rcg2_enable first forces the root, waits for
  * ROOT_OFF to clear, then updates CFG. All eight Sun BIST MCLK RCGs
  * carry the HW_CLK_CTRL flag (bit 20). Drop the temporary force before
@@ -225,7 +254,7 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		uint32_t state = reg_rd(camcc_base, CAMCC_TITAN_TOP_CFG_GDSCR);
 		printf("dodge: camera Titan %#x/%#x AO %#x/%#x/%#x/%#x changed %#x\n", top, state,
 		    b->ao[0], b->ao[1], b->ao[2], b->ao[3], b->ao_changes);
-		if (top == UINT32_MAX || state == UINT32_MAX) return DCAM_PARTIAL;
+		if (top == UINT32_MAX || state == UINT32_MAX || !dc_titan_power(b, true)) return DCAM_PARTIAL;
 		/* Sun's CAM_BIST_MCLK_CC_SLEEP_CLK is a critical branch. */
 		b->sleep_clock = reg_rd(mclkcc_base, MCLKCC_SLEEP_CBCR);
 		b->sleep_cmd = reg_rd(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR);
@@ -351,6 +380,7 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 		}
 		if (b->sleep_root) ok = cam_native_rcg_write(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR,
 		    b->sleep_cfg, b->sleep_cmd) && ok;
+		if (!dc_titan_power(b, false)) return false;
 		for (unsigned n = sizeof(dc_ao) / sizeof(dc_ao[0]); n; n--) {
 			unsigned i = n - 1;
 			if (!(b->ao_changes & (1u << i))) continue;

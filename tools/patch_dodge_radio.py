@@ -587,6 +587,10 @@ def patch_wifi(kdir: Path):
 \tpeach.target_ce_config = target;
 \tpeach.name = "OnePlus 13 Peach v2";
 \tpeach.internal_sleep_clock = false;
+\tpeach.rfkill_pin = 0;
+\tpeach.rfkill_cfg = 0;
+\tpeach.rfkill_on_level = 0;
+\tpeach.otp_board_id_register = 0;
 \tpeach.fw.download_aux_ucode = true;
 \tpeach.qmi_service_ins_id = 1;
 \tpeach.supports_shadow_regs = false;
@@ -595,6 +599,48 @@ def patch_wifi(kdir: Path):
 \tpeach.qmi_cnss_feature_bitmap = BIT(CNSS_AUX_UC_SUPPORT_V01);
 \tab->hw_params = &peach;
 \tif ((ret = ath12k_core_pre_init(ab)) != 0 ||""")
+    # Stock Peach vote after unified-ready (hakios.mhi_wake.h at
+    # a13be6f). Serialize each access with the polling driver, never
+    # hold the window spin lock across a sleep.
+    change(bus, "int\nlx_start(void)\n{", """static bool
+peach_awake(struct ath12k_base *ab)
+{
+\tif (bus_read32(ab, 0x128) != 2 || (bus_read32(ab, 0x48) & 0xff04) != 0x200) return false;
+\tbus_write32(ab, 0x3004, 1);
+\tu32 state = ~0u;
+\tfor (unsigned attempt = 0; attempt <= 10; attempt++) {
+\t\tstate = ~0u;
+\t\tspin_lock_bh(&bus.window_lock);
+\t\tu32 saved = ioread32(bus.mem + WCN7850_WINDOW_REG);
+\t\tif (saved != ~0u) {
+\t\t\tu32 target = (saved & ~0x3fu) | WINDOW_ENABLE_BIT | 0x3cu;
+\t\t\tiowrite32(target, bus.mem + WCN7850_WINDOW_REG);
+\t\t\tif (ioread32(bus.mem + WCN7850_WINDOW_REG) == target)
+\t\t\t\tstate = ioread32(bus.mem + 0x84040);
+\t\t\tiowrite32(saved, bus.mem + WCN7850_WINDOW_REG);
+\t\t\tif (ioread32(bus.mem + WCN7850_WINDOW_REG) != saved) state = ~0u;
+\t\t\tbus.window = ~0u;
+\t\t}
+\t\tspin_unlock_bh(&bus.window_lock);
+\t\tif (state == 2) {
+\t\t\tlx_tell("dodge: Peach UMAC awake in %u ms\\n", attempt * 5u);
+\t\t\treturn true;
+\t\t}
+\t\tif (state == ~0u || attempt == 10) break;
+\t\tlx_pause_ms(5);
+\t}
+\tbus_write32(ab, 0x3004, 0);
+\tlx_tell("dodge: Peach UMAC vote released, state %#x\\n", state);
+\treturn false;
+}
+
+int
+lx_start(void)
+{""")
+    change(bus, "\tlx_pause_ms(1000);\t\t\t/* (for what the firmware says unasked once it is ready) */",
+           """\t(void)peach_awake(ab);
+\tlx_pause_ms(1000);
+\tif (bus_read32(ab, 0x128) != 2) return EIO;""")
 
 
 def patch_qmi(kdir: Path):
