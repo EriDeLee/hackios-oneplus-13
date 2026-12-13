@@ -6,6 +6,10 @@
 - (NSIndexSet *)visibleGridCellIndexes;
 - (NSIndexSet *)prefetchedGridCellIndexes;
 - (NSArray *)visibleIcons;
+- (NSUInteger)iconColumnsForCurrentOrientation;
+- (NSUInteger)iconRowsForCurrentOrientation;
+- (id)model;
+- (BOOL)isEditing;
 @end
 
 @protocol DodgeToday <NSObject>
@@ -13,6 +17,9 @@
 - (BOOL)isViewLoaded;
 - (BOOL)isEditing;
 - (id<DodgeTodayList>)rootIconListView;
+- (id)listModel;
+- (void)loadViewIfNeeded;
+- (NSUInteger)contentVisibility;
 @end
 
 typedef void (*TodayAction)(id, SEL);
@@ -22,6 +29,8 @@ static char today_key;
 static NSMapTable *today_owners;
 static id<DodgeTodayList> today_transition;
 static id today_departing;
+static NSHashTable *launch_list;
+static SEL today_grid;
 
 static bool
 home_sidebar(id<DodgeToday> controller)
@@ -200,6 +209,10 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 		if (ticket) {
 			bool reuse = visible.count && [list prefetchedGridCellIndexes] == ticket.firstObject &&
 			    [[list prefetchedGridCellIndexes] containsIndex:visible.firstIndex];
+			if ([launch_list anyObject] == list) {
+				[launch_list removeAllObjects];
+				if (reuse) note_once(HomeReused, "Today launch rows reactivated");
+			}
 			objc_setAssociatedObject(list, &today_key, nil, OBJC_ASSOCIATION_ASSIGN);
 			if (reuse) note_once(TodayReused, "Today rows reactivated");
 		}
@@ -248,6 +261,118 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 			note_once(TodayExpired, "Today prefetch retired");
 		}
 	});
+}
+
+@protocol DodgeHomeManager <NSObject>
+- (id)rootFolderController;
+- (id<DodgeToday>)leadingTodayViewController;
+- (BOOL)isEditing;
+- (BOOL)isRootFolderContentVisible;
+- (BOOL)isRootFolderScrolling;
+- (BOOL)isShowingOrTransitioningToLeadingCustomView;
+- (BOOL)isShowingModalInteraction;
+@end
+
+/* The first reveal still paid for creating every icon view synchronously.
+ * Ask the Home list for one screen of non-visible cells once, after Home
+ * settles. No presentation or appearance callbacks and no Cover Sheet. */
+static unsigned home_generation;
+static bool launch_attempted;
+
+static void
+release_launch_rows(void)
+{
+	id<DodgeTodayList> list = [launch_list anyObject];
+	if (!list) return;
+	[launch_list removeAllObjects];
+	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+	if (ticket.count != 2) return;
+	bool ours = [list cellVisibility] == 1 && ![list visibleGridCellIndexes].count &&
+	    [list prefetchedGridCellIndexes] == ticket.firstObject;
+	objc_setAssociatedObject(list, &today_key, nil, OBJC_ASSOCIATION_ASSIGN);
+	if (ours) {
+		((TodayCellAction)original[TodayCells])(list, today_grid, 2, nil, nil);
+		note_once(HomeLeaving, "Today launch rows retired");
+	}
+}
+
+static void
+prime_home(id<DodgeHomeManager> manager, id root)
+{
+	if (launch_attempted || !ready || [manager rootFolderController] != root) return;
+	if (![manager isRootFolderContentVisible] || [manager isEditing] || [manager isRootFolderScrolling] ||
+	    [manager isShowingOrTransitioningToLeadingCustomView] || [manager isShowingModalInteraction]) {
+		note_once(HomeSkipped, "Today launch skipped busy Home");
+		return;
+	}
+	id<DodgeToday> today = [manager leadingTodayViewController];
+	if (![today isKindOfClass:objc_lookUpClass("SBHTodayViewController")] ||
+	    [today location] != 1 || [today isEditing] || ![today listModel]) {
+		note_once(HomeSkipped, "Today launch skipped missing Home list");
+		return;
+	}
+	launch_attempted = true;
+	[today loadViewIfNeeded];
+	id<DodgeTodayList> list = [today rootIconListView];
+	if (!home_sidebar(today) || ![list isKindOfClass:objc_lookUpClass("SBIconListView")] ||
+	    [today listModel] != [list model] || [list isEditing]) {
+		note_once(HomeSkipped, "Today launch skipped list mismatch");
+		return;
+	}
+	remember_today(today, list);
+	NSUInteger state = [today contentVisibility];
+	NSUInteger columns = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
+	if ((state != 1 && state != 2) || [list cellVisibility] != 2 || [list visibleGridCellIndexes].count ||
+	    [list prefetchedGridCellIndexes].count || objc_getAssociatedObject(list, &today_key) ||
+	    columns < 1 || columns > 12 || !rows) {
+		char line[100];
+		snprintf(line, sizeof(line), "Today launch skip state %lu mode %ld grid %lux%lu",
+		    (unsigned long)state, (long)[list cellVisibility], (unsigned long)columns, (unsigned long)rows);
+		note_once(HomeSkipped, line);
+		return;
+	}
+	/* Previously observed 36 visible cells on this 360 x 792 pt display.
+	 * Bound rows before multiplication; some list layouts are unbounded. */
+	NSUInteger count = columns * MIN(rows, 36u / columns);
+	NSIndexSet *screen = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, count)];
+	((TodayCellAction)original[TodayCells])(list, today_grid, 1, [NSIndexSet indexSet], screen);
+	NSIndexSet *held = [list prefetchedGridCellIndexes];
+	if ([list cellVisibility] != 1 || [list visibleGridCellIndexes].count || ![held isEqualToIndexSet:screen]) return;
+	objc_setAssociatedObject(list, &today_key, @[held, @"launch"], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	launch_list = [[NSHashTable weakObjectsHashTable] retain];
+	[launch_list addObject:list];
+	char line[96];
+	snprintf(line, sizeof(line), "Today launch prefetched %lu cells", (unsigned long)count);
+	note_once(HomePrefetch, line);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		release_launch_rows();
+	});
+}
+
+static void
+home_entering(id<DodgeHomeManager> manager, SEL cmd, id root)
+{
+	((TodayUpdateAction)original[HomeEntering])(manager, cmd, root);
+	if (![NSThread isMainThread] || launch_attempted || !root || [manager rootFolderController] != root) return;
+	unsigned generation = ++home_generation;
+	note_once(HomeEntering, "Today launch scheduled");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		if (generation != home_generation) return;
+		if (ready) prime_home(manager, root);
+		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			if (generation == home_generation) prime_home(manager, root);
+		});
+	});
+}
+
+static void
+home_leaving(id<DodgeHomeManager> manager, SEL cmd, id root)
+{
+	((TodayUpdateAction)original[HomeLeaving])(manager, cmd, root);
+	if ([NSThread isMainThread] && [manager rootFolderController] == root) {
+		home_generation++;
+		release_launch_rows();
+	}
 }
 
 static bool
@@ -323,4 +448,25 @@ install_today(void)
 	install(TodayCleanup, "SBHTodayViewController", false, "cleanupViews", "v16@0:8", (IMP)today_cleanup);
 	install(TodayUpdate, "SBHTodayViewController", false, "_updateVisibleRowRangeForListView:",
 	    "v24@0:8@16", (IMP)today_update);
+	Class manager = objc_lookUpClass("SBHIconManager");
+	if (!manager || !today_method(manager, @selector(rootFolderController), "@16@0:8") ||
+	    !today_method(manager, @selector(leadingTodayViewController), "@16@0:8") ||
+	    !today_method(manager, @selector(isRootFolderContentVisible), "B16@0:8") ||
+	    !today_method(manager, @selector(isRootFolderScrolling), "B16@0:8") ||
+	    !today_method(manager, @selector(isShowingOrTransitioningToLeadingCustomView), "B16@0:8") ||
+	    !today_method(manager, @selector(isShowingModalInteraction), "B16@0:8") ||
+	    !today_method(manager, @selector(isEditing), "B16@0:8") ||
+	    !today_method(today, @selector(loadViewIfNeeded), "v16@0:8") ||
+	    !today_method(today, @selector(contentVisibility), "Q16@0:8") ||
+	    !today_method(today, @selector(listModel), "@16@0:8") ||
+	    !today_method(list, @selector(model), "@16@0:8") ||
+	    !today_method(list, @selector(isEditing), "B16@0:8") ||
+	    !today_method(list, @selector(iconColumnsForCurrentOrientation), "Q16@0:8") ||
+	    !today_method(list, @selector(iconRowsForCurrentOrientation), "Q16@0:8")) return;
+	today_grid = sel_registerName("setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:");
+	install(HomeLeaving, "SBHIconManager", false, "rootFolderControllerViewDidDisappear:",
+	    "v24@0:8@16", (IMP)home_leaving);
+	if (original[HomeLeaving])
+		install(HomeEntering, "SBHIconManager", false, "rootFolderControllerViewWillAppear:",
+		    "v24@0:8@16", (IMP)home_entering);
 }
