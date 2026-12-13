@@ -8,6 +8,7 @@
 - (NSArray *)visibleIcons;
 - (NSUInteger)iconColumnsForCurrentOrientation;
 - (NSUInteger)iconRowsForCurrentOrientation;
+- (NSUInteger)numberOfDisplayedIconViews;
 - (id)model;
 - (BOOL)isEditing;
 @end
@@ -32,6 +33,43 @@ static id today_departing;
 static NSHashTable *launch_list;
 static SEL today_grid;
 static NSHashTable *launch_stacks;
+static NSMapTable *home_grids, *home_roots, *home_children;
+static bool home_list_active(id<DodgeTodayList> list);
+
+/* The run-loop sampler starts at 25 ms. On motion-profile boots only,
+ * time shorter synchronous updates on the same clock as the contacts.
+ * Nested calls overlap; the records are not additive. */
+static void
+grid_sample(const char *op, const char *area, double start, long state, long before, long after)
+{
+	static unsigned samples;
+	double end = CACurrentMediaTime();
+	if (samples >= 512 || end >= 1200 || (end - start < .0004 && before == after)) return;
+	samples++;
+	char line[144];
+	snprintf(line, sizeof(line), "dodge: grid %s %s at %.0f us %.0f state %ld views %ld %ld",
+	    area, op, start * 1e6, (end - start) * 1e6, state, before, after);
+	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
+}
+
+static const char *
+grid_area(id list)
+{
+	if ([home_roots objectForKey:list]) return "home";
+	if ([today_owners objectForKey:list]) return "today";
+	Class controls = objc_lookUpClass("CCUIIconListView");
+	return controls && [list isKindOfClass:controls] ? "control" : NULL;
+}
+
+static void
+profile_content(id<DodgeTodayList> list, SEL cmd, NSUInteger state)
+{
+	const char *area = [NSThread isMainThread] ? grid_area(list) : NULL;
+	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
+	double start = area ? CACurrentMediaTime() : 0;
+	((void (*)(id, SEL, NSUInteger))original[ProfileContent])(list, cmd, state);
+	if (area) grid_sample("content", area, start, state, count, [list numberOfDisplayedIconViews]);
+}
 
 static bool
 home_sidebar(id<DodgeToday> controller)
@@ -72,8 +110,20 @@ stack_list(id<DodgeWidgetStack> stack)
 		id<DodgeToday> owner = [today_owners objectForKey:v];
 		if (owner && home_sidebar(owner) && [owner rootIconListView] == (id)v)
 			return (id<DodgeTodayList>)v;
+		if ([home_roots objectForKey:v] && home_list_active((id)v)) return (id)v;
 	}
 	return nil;
+}
+
+static void
+profile_stack(id<DodgeWidgetStack> stack, SEL cmd, NSInteger mode)
+{
+	id list = [NSThread isMainThread] ? ([today_stacks objectForKey:stack] ?: stack_list(stack)) : nil;
+	const char *area = list ? grid_area(list) : NULL;
+	long count = area ? (long)[stack childViewControllers].count : 0;
+	double start = area ? CACurrentMediaTime() : 0;
+	((void (*)(id, SEL, NSInteger))original[ProfileStack])(stack, cmd, mode);
+	if (area) grid_sample("stack", area, start, mode, count, [stack childViewControllers].count);
 }
 
 static bool
@@ -86,13 +136,13 @@ can_prefetch(id<DodgeTodayList> list, NSIndexSet *cells, NSIndexSet *pending)
 static void
 stack_leaving(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 {
-	if ([NSThread isMainThread] && today_owners) {
+	if ([NSThread isMainThread] && (today_owners || home_roots)) {
 		/* The view can already be detached by the time of the layout. */
 		id<DodgeTodayList> list = stack_list(stack);
 		if (list) {
 			if (!today_stacks) today_stacks = [[NSMapTable weakToWeakObjectsMapTable] retain];
 			[today_stacks setObject:list forKey:stack];
-			note_once(StackLeaving, "Today stack leaving Home list");
+			if ([today_owners objectForKey:list]) note_once(StackLeaving, "Today stack leaving Home list");
 		} else [today_stacks removeObjectForKey:stack];
 	}
 	((StackAppearance)original[StackLeaving])(stack, cmd, animated);
@@ -125,21 +175,37 @@ stack_hidden(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 			note_once(LaunchChildReady, "Today hidden stack has child");
 		}
 	}
-	note_once(StackHidden, "Today stack completed disappearance");
+	id list = [today_stacks objectForKey:stack];
+	if (list && [today_owners objectForKey:list])
+		note_once(StackHidden, "Today stack completed disappearance");
 }
 
 static BOOL
 stack_keep(id<DodgeWidgetStack> stack, SEL cmd)
 {
 	BOOL preferred = ((BOOL (*)(id, SEL))original[StackKeep])(stack, cmd);
-	if (preferred || ![NSThread isMainThread] || !today_owners || !ready) return preferred;
+	if (preferred || ![NSThread isMainThread] || (!today_owners && !home_roots) || !ready) return preferred;
 	id<DodgeTodayList> list = [today_stacks objectForKey:stack] ?: stack_list(stack);
 	if (!list || [stack isEditing]) return NO;
 	id<DodgeToday> owner = [today_owners objectForKey:list];
-	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) return NO;
 	id child = [stack childViewControllers].firstObject;
 	NSUInteger status = [stack userVisibilityStatus];
 	BOOL hosted = [stack host] != nil;
+	if (!owner) {
+		/* A Home page can finish disappearing before its cell handoff.
+		 * An already attached child may survive that handoff, never a
+		 * detached stack from a different list or a new child. */
+		if (!child || !hosted || !home_list_active(list) || stack_list(stack) != list ||
+		    (status != 1 && !(status == 2 && today_departing == stack))) return NO;
+		NSIndexSet *held = [home_grids objectForKey:list];
+		if (today_departing != stack && (!held || [list cellVisibility] != 1 ||
+		    [list visibleGridCellIndexes].count || [list prefetchedGridCellIndexes] != held)) return NO;
+		if (!home_children) home_children = [[NSMapTable weakToWeakObjectsMapTable] retain];
+		[home_children setObject:child forKey:stack];
+		note_once(HomeStackHeld, "Home retained widget child");
+		return YES;
+	}
+	if (!home_sidebar(owner) || [owner rootIconListView] != list) return NO;
 	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
 	NSIndexSet *cells = [list visibleGridCellIndexes], *pending = [list prefetchedGridCellIndexes];
 	bool early = today_departing == stack && !ticket && [list cellVisibility] == 1 &&
@@ -182,6 +248,10 @@ static void
 stack_returning(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 {
 	if ([NSThread isMainThread]) {
+		id home_child = [home_children objectForKey:stack];
+		if (home_child && [[stack childViewControllers] indexOfObjectIdenticalTo:home_child] != NSNotFound)
+			note_once(HomeStackReused, "Home reused widget child");
+		[home_children removeObjectForKey:stack];
 		id child = [today_children objectForKey:stack];
 		if (child && [[stack childViewControllers] indexOfObjectIdenticalTo:child] != NSNotFound)
 			note_once(StackReturning, "Today stack reused existing child");
@@ -226,11 +296,14 @@ today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
 - (NSArray *)iconListViews;
 @end
 
+@protocol DodgeRootController <NSObject>
+- (BOOL)isViewLoaded;
+- (id<DodgeHomePages>)rootFolderView;
+@end
+
 /* 23G90 uses numberOfInitialPagesToPreferVisible only after intersection
  * with the viewport. Once settled it still calls hideAllIcons on the
  * adjacent list. Keep its allocation in the native non-visible set. */
-static NSMapTable *home_grids, *home_roots;
-
 static bool
 home_pair_active(id<DodgeHomePages> root)
 {
@@ -241,31 +314,47 @@ home_pair_active(id<DodgeHomePages> root)
 	return (state == 0 || state == 3) && first >= 0 && page >= first && page - first < 2;
 }
 
+static NSArray *
+register_home_pair(id<DodgeHomePages> root)
+{
+	if (!home_pair_active(root)) return nil;
+	NSArray *pages = [root iconListViews];
+	Class list = objc_lookUpClass("SBIconListView");
+	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 ||
+	    ![pages[0] isKindOfClass:list] || ![pages[1] isKindOfClass:list]) return nil;
+	if (!home_roots) home_roots = [[NSMapTable weakToWeakObjectsMapTable] retain];
+	for (NSUInteger i = 0; i < 2; i++)
+		if ([home_roots objectForKey:pages[i]] != root) [home_roots setObject:root forKey:pages[i]];
+	return pages;
+}
+
 static void
 home_grid_update(id<DodgeHomePages> root, SEL cmd, BOOL layout)
 {
 	typedef void (*Update)(id, SEL, BOOL);
 	Update update = (Update)original[HomeGridUpdate];
-	if ([NSThread isMainThread] && home_pair_active(root)) {
-		NSArray *pages = [root iconListViews];
-		if ([pages isKindOfClass:[NSArray class]] && pages.count >= 2) {
-			if (!home_roots) home_roots = [[NSMapTable weakToWeakObjectsMapTable] retain];
-			for (NSUInteger i = 0; i < 2; i++)
-				if ([home_roots objectForKey:pages[i]] != root) [home_roots setObject:root forKey:pages[i]];
-		}
-	}
+	bool main = [NSThread isMainThread];
+	double start = profile_grids && main ? CACurrentMediaTime() : 0;
+	if (main) register_home_pair(root);
 	update(root, cmd, layout);
+	if (start) grid_sample("update", "root", start, layout, 0, 0);
+}
+
+static bool
+home_list_active(id<DodgeTodayList> list)
+{
+	id<DodgeHomePages> root = [home_roots objectForKey:list];
+	if (!home_pair_active(root)) return false;
+	/* The model count can advance before the backing view array. */
+	NSArray *pages = [root iconListViews];
+	return [pages isKindOfClass:[NSArray class]] && pages.count >= 2 &&
+	    (pages[0] == list || pages[1] == list) && ![list isEditing] && [list model];
 }
 
 static bool
 home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
-	id<DodgeHomePages> root = [home_roots objectForKey:list];
-	if (!home_pair_active(root) || mode < 0 || mode > 2) return false;
-	/* The model count can advance before the backing view array. */
-	NSArray *pages = [root iconListViews];
-	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 || (pages[0] != list && pages[1] != list) ||
-	    [list isEditing] || ![list model]) return false;
+	if (mode < 0 || mode > 2 || !home_list_active(list)) return false;
 	NSUInteger cols = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
 	if (!cols || cols > 12 || !rows || rows > 12 || cols * rows > 72) return false;
 	NSUInteger count = cols * rows;
@@ -304,10 +393,38 @@ home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *vi
 	return true;
 }
 
+/* R66 first registered the second grid during the drag. Set up the same
+ * explicit partition at idle, only on an already loaded, settled pair. */
+static bool can_prime_pair;
+
+static void
+prime_home_pair(id<DodgeRootController> controller)
+{
+	if (!can_prime_pair || !original[HomeGridUpdate] ||
+	    ![controller isKindOfClass:objc_lookUpClass("SBRootFolderController")] || ![controller isViewLoaded]) return;
+	id<DodgeHomePages> root = [controller rootFolderView];
+	if (![root isKindOfClass:objc_lookUpClass("SBRootFolderView")] ||
+	    [root currentPageIndex] != [root firstIconPageIndex]) return;
+	NSArray *pages = register_home_pair(root);
+	if (!pages) return;
+	id<DodgeTodayList> first = pages[0], next = pages[1];
+	if ([next cellVisibility] != 2 || [next visibleGridCellIndexes].count ||
+	    [next prefetchedGridCellIndexes].count || [next numberOfDisplayedIconViews] ||
+	    ![first visibleGridCellIndexes].count || !home_list_active(first)) return;
+	if ([first cellVisibility] == 0) home_grid_cells(first, today_grid, 0, nil, nil);
+	if (home_grid_cells(next, today_grid, 2, nil, nil) && [home_grids objectForKey:next]) {
+		char line[100];
+		snprintf(line, sizeof(line), "Home primed adjacent page %lu views",
+		    (unsigned long)[next numberOfDisplayedIconViews]);
+		note_once(HomeGridPrimed, line);
+	}
+}
+
 static void
 release_home_grids(void)
 {
 	[home_roots removeAllObjects];
+	[home_children removeAllObjects];
 	for (id<DodgeTodayList> list in [[home_grids keyEnumerator] allObjects]) {
 		NSIndexSet *ticket = [home_grids objectForKey:list];
 		[home_grids removeObjectForKey:list];
@@ -318,7 +435,7 @@ release_home_grids(void)
 }
 
 static void
-today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
+apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
 	TodayCellAction apply = (TodayCellAction)original[TodayCells];
 	id<DodgeToday> owner = [NSThread isMainThread] ? [today_owners objectForKey:list] : nil;
@@ -389,6 +506,16 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 	});
 }
 
+static void
+today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
+{
+	const char *area = profile_grids && [NSThread isMainThread] ? grid_area(list) : NULL;
+	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
+	double start = area ? CACurrentMediaTime() : 0;
+	apply_cells(list, cmd, mode, visible, prefetch);
+	if (area) grid_sample("cells", area, start, mode, count, [list numberOfDisplayedIconViews]);
+}
+
 @protocol DodgeHomeManager <NSObject>
 - (id)rootFolderController;
 - (id<DodgeToday>)leadingTodayViewController;
@@ -431,6 +558,7 @@ prime_home(id<DodgeHomeManager> manager, id root)
 		note_once(HomeSkipped, "Today launch skipped busy Home");
 		return;
 	}
+	prime_home_pair(root);
 	id<DodgeToday> today = [manager leadingTodayViewController];
 	if (![today isKindOfClass:objc_lookUpClass("SBHTodayViewController")] ||
 	    [today location] != 1 || [today isEditing] || ![today listModel]) {
@@ -591,6 +719,17 @@ install_today(void)
 		install(HomeEntering, "SBHIconManager", false, "rootFolderControllerViewWillAppear:",
 		    "v24@0:8@16", (IMP)home_entering);
 	Class root = objc_lookUpClass("SBRootFolderView");
+	Class controller = objc_lookUpClass("SBRootFolderController");
+	bool view_count = today_method(list, @selector(numberOfDisplayedIconViews), "Q16@0:8");
+	can_prime_pair = view_count && controller && today_method(controller, @selector(rootFolderView), "@16@0:8") &&
+	    today_method(controller, @selector(isViewLoaded), "B16@0:8");
+	if (!view_count) profile_grids = false;
+	if (profile_grids) {
+		install(ProfileContent, "SBIconListView", false, "setContentVisibility:", "v24@0:8Q16", (IMP)profile_content);
+		if (original[StackKeep])
+			install(ProfileStack, "SBHWidgetStackViewController", false, "_updateWidgetViewsWithAnimationUpdateMode:",
+			    "v24@0:8q16", (IMP)profile_stack);
+	}
 	if (original[HomePages] && original[HomeLeaving] && today_method(root, @selector(isRotating), "B16@0:8") &&
 	    today_method(root, @selector(contentVisibility), "Q16@0:8") &&
 	    today_method(root, @selector(firstIconPageIndex), "q16@0:8") &&

@@ -49,9 +49,11 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     SystemReused, AppReused, TodayCleanup, TodayUpdate, TodayCells, TodayExpired, TodayReused,
     HomePages, StackLeaving, StackHidden, StackDecision, StackKeep, StackReturning,
     HomeEntering, HomeLeaving, HomePrefetch, HomeReused, HomeSkipped,
-    LaunchChild, LaunchChildReady, HomeGridUpdate, HomeGridHeld, HomeGridReused, Count };
+    LaunchChild, LaunchChildReady, HomeGridUpdate, HomeGridHeld, HomeGridReused,
+    HomeGridPrimed, HomeStackHeld, HomeStackReused, ProfileContent, ProfileStack, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
+static bool profile_grids;
 static unsigned shift = 10;
 
 static void
@@ -274,6 +276,8 @@ dodge_display_start(void)
 	if (!arg || (arg != args && arg[-1] != ' ') ||
 	    (arg[strlen(key)] && arg[strlen(key)] != ' ')) return;
 	springboard = !strcmp(name, "SpringBoard");
+	profile_grids = springboard && strstr(args, "xfm_log=1") &&
+	    strstr(args, "dodge_timing=1") && strstr(args, "dodge_gestures=1");
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
 	suppress = !strstr(args, "dodge_keep_aperture=1");
