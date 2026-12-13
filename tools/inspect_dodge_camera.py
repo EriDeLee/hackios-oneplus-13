@@ -357,6 +357,54 @@ def main_receiver(tree: dict, paths: dict, control: dict) -> dict:
     return dict(blocks=blocks, rails=rails, smmu=paths[provider], sid=sid, mask=mask)
 
 
+def receiver_timing(image: bytes, main: dict, receiver: dict) -> dict:
+    """Resolve the .402 PHY5 rate table as data; never execute camera.ko."""
+    require(hashlib.sha256(image).hexdigest() == CAMERA_KO, f"camera.ko does not match {BUILD}")
+    mode, = [v for v in main["offline_preview"]["candidates"] if v["mode"] == 7]
+    stream, = mode["streams"]
+    require(main["lane_assign"] == 0x210 and (mode["phy"], mode["lanes"], stream["bits"]) == ("C-PHY", 3, 10)
+            and receiver["blocks"]["phy"]["base"] == 0xadb3000, "expected three trios on CSI PHY 5")
+    # .402 is a relocatable ELF64 module. The 2.3.0 data-rate array has
+    # 29 entries of 208 bytes. Each has eight PHY indices and three variants
+    # per PHY. Read the actual relocation for PHY 5, default variant.
+    sections = struct.unpack_from("<Q", image, 40)[0]
+
+    def section(index):
+        return struct.unpack_from("<IIQQQQIIQQ", image, sections + 64 * index)
+
+    data, rela = section(23), section(24)
+    require(data[1] == 1 and rela[1] == 4 and rela[7] == 23 and rela[9] == 24, "camera.ko data layout")
+    symbols = section(rela[6])
+    strings_offset = section(symbols[6])[4]
+    require(symbols[1] == 2 and symbols[9] == 24, "camera.ko symbol layout")
+    base = 0xa24b0  # data_rate_settings_2_3_0 in .data
+    levels = [struct.unpack_from("<QI", image, data[4] + base + i * 208) for i in range(29)]
+    require(all(a[0] < b[0] for a, b in zip(levels, levels[1:])), "unordered PHY bandwidths")
+    rate = (mode["pixel_clock"] * stream["bits"] + mode["lanes"] - 1) // mode["lanes"]
+    index = next((i for i, (limit, _) in enumerate(levels) if rate <= limit), None)
+    require(index == 4 and levels[index] == (798000000, 36), "unexpected PHY5 rate bracket")
+    location = base + index * 208 + 16 + 5 * 24
+    records = memoryview(image)[rela[4]:rela[4]+rela[5]]
+    info, = [info for addr, info, addend in struct.iter_unpack("<QQq", records)
+             if addr == location and info & 0xffffffff == 257 and addend == 0]
+    name, _, _, section_id, offset, size = struct.unpack_from("<IBBHQQ", image, symbols[4] + (info >> 32) * 24)
+    require(section_id == 23 and size == levels[index][1] * 16 and offset + size <= data[5] and
+            image.startswith(b"datarate_230_350Msps\0", strings_offset + name), "wrong .402 PHY5 rate table")
+    payload = image[data[4]+offset:data[4]+offset+size]
+    regs = list(struct.iter_unpack("<4I", payload))
+    require(len({v[0] for v in regs}) == len(regs) and
+            all(not addr % 4 and addr < 0x2000 and value < 256 and delay <= 10 and kind in (1, 4, 8, 2048)
+                for addr, value, delay, kind in regs), "invalid PHY5 register group")
+    # The stock driver substitutes the sensor's settle count at runtime.
+    # Keep those tags intact instead of applying the table's default delay.
+    for tag, start in ((4, 0x20c), (8, 0x208), (2048, 0x278)):
+        require([r[0] for r in regs if r[3] == tag] == [start + i * 0x400 for i in range(3)],
+                "unexpected PHY5 lane controls")
+    return dict(mode=7, estimated_bps_per_trio=rate, previous_bps=levels[index-1][0],
+                supported_bps=levels[index][0], rate_index=index, settle=mode["settle"],
+                register_count=len(regs), table_sha256=hashlib.sha256(payload).hexdigest())
+
+
 def board_routes(tree: dict, paths: dict | None = None) -> list[dict]:
     if paths is None:
         paths = phandles(tree)
@@ -498,8 +546,8 @@ def main() -> None:
     args = ap.parse_args()
     if args.out and not args.out.resolve().is_relative_to(LOCAL):
         ap.error("private camera reports belong under local/")
-    with (args.stock / "camera.ko").open("rb") as stream:
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == CAMERA_KO, f"camera.ko does not match {BUILD}")
+    driver = args.stock / "camera.ko"
+    require(driver.stat().st_size == 7565712, f"camera.ko does not match {BUILD}")
     overlay_id, overlay, overlay_sha = stock_overlay(args.stock)
     routes, control, receiver, bases = None, None, None, {}
     for index, base, digest in stock_bases(args.stock, overlay):
@@ -543,8 +591,11 @@ def main() -> None:
     require({v["slot"] for v in modules.values() if v["listed_by_engmode"]} == set(expected),
             "a camera listed by engineering mode has no corresponding module")
     check_main_module(modules, control)
+    timing = receiver_timing(driver.read_bytes(), modules["com.qti.sensormodule.dodgemain.bin"], receiver)
+    receiver["mode7"] = timing
     print("Main ID candidate 0x9186: CCI0 M1 at 100 kHz, PM8550VE GPIO5 reset / GPIO7 analog enable")
     print(f"Main receiver: CSI PHY 5, CSID/IFE-lite0 {receiver['blocks']['ife']['base']:#x}, SID {receiver['sid']:#x}")
+    print(f"Mode 7 estimate: {timing['estimated_bps_per_trio']} bit/s per trio, PHY5 rate index {timing['rate_index']}")
     for r in routes:
         print(f"{r['role']}: {r['bus']['kind']} {r['bus']['base']:#x}, CSI PHY {r['phy']}, "
               f"{r['mclk_hz']} Hz, {len(r['rails'])} supplies")

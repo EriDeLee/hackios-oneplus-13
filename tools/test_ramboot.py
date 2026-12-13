@@ -210,6 +210,14 @@ class ResidentKernelTests(unittest.TestCase):
                         cmd + " cam=5", cmd + " root_apfs=1", cmd + " ufs=1"):
             with self.subTest(cmd=invalid), self.assertRaisesRegex(ValueError, "camera mode check"):
                 ramboot.encode_xnup_payload(self.kernel, self.root, invalid, memsize_hex="400000000")
+        with self.assertRaisesRegex(ValueError, "receiver kernel"):
+            self.build(*args, "--camera-receiver-check")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: camera receiver verified %u")
+        rx = self.build(*args, "--camera-receiver-check")[b"cmdline"].rstrip(b"\0").decode()
+        self.assertIn("dodge_camera_id=1 dodge_camera_mode=7 dodge_camera_rx=1", rx)
+        with self.assertRaisesRegex(ValueError, "receiver kernel"):
+            ramboot.encode_xnup_payload(self.kernel, self.root, rx.replace("dodge_camera_mode=7", ""),
+                                       memsize_hex="400000000")
 
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
