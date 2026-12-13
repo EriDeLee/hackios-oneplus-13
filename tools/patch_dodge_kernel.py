@@ -1072,6 +1072,14 @@ def patch_direct_display(iokit: Path, repo_root: Path) -> None:
 \tbool dodgePresent(const uint8_t *, MiniIOSurface **, const DodgeFrameStamp &);""")
     replace_once(cpp, '#include "MiniFramebufferPacing.inc"',
                  '#include "MiniFramebufferPacing.inc"\n#include "DodgeRetirement.inc"')
+    # The presenter owns the head slot through show(). Keep the timestamp
+    # from SwapEnd (before waiting for a credit) with that particular slot.
+    replace_once(cpp, "\tuint64_t        fDodgeBlocked;",
+                 "\tuint64_t        fDodgeBlocked, fDodgeSubmitted[SWAP_QUEUE];")
+    replace_once(cpp, "\tmemcpy(fSwap[slot], swap, SWAP_SIZE);",
+                 "\tfDodgeSubmitted[slot] = now;\n\tmemcpy(fSwap[slot], swap, SWAP_SIZE);")
+    replace_once(cpp, "\tDodgeFrameStamp stamps[SWAP_LAYERS] = {};",
+                 "\tDodgeFrameStamp stamps[SWAP_LAYERS] = {};\n\tuint64_t entered = began;")
     # Keep CoreAnimation notifications phase-locked across a late callback.
     # The panel still has to confirm each individual scan independently.
     client = iokit / "MiniFramebufferUserClient.inc"
@@ -1116,6 +1124,11 @@ def patch_direct_display(iokit: Path, repo_root: Path) -> None:
 \t\t}
 \t}
 \tif (pipeline && dodgePresent(swap, surfaces, stamps[0])) {
+\t\tif (gDodgeTimeline == 1 && dodge_scan.pending) {
+\t\t\tdodge_scan.submitted = fDodgeSubmitted[fSwapFirst];
+\t\t\tdodge_scan.entered = entered;
+\t\t\tdodge_scan.ready = ready;
+\t\t}
 \t\tlayers = 1;
 \t\tfSingleLayer = true;
 \t\tfIslandFresh = false;

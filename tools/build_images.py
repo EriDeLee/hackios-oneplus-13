@@ -1894,7 +1894,8 @@ def build_helper_vtree(
             job.setdefault("EnvironmentVariables", {})["FONT_SERVICES_UNBLOCKED"] = "1"
         job.pop("_LimitLoadToDeviceTree", None)
         if label == "com.apple.backboardd":
-            job.setdefault("EnvironmentVariables", {})["OS_ACTIVITY_DT_MODE"] = "YES"
+            # R42: mirroring activity to the console produced over 1,000
+            # messages during a single drag. Keep the native logging policy.
             job["EnvironmentVariables"]["DODGE_PRESENT_SYNC"] = "deferred"
         if label == "com.apple.timed":
             job["RunAtLoad"] = True

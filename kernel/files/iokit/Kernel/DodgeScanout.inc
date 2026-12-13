@@ -31,6 +31,7 @@ static struct {
 	MiniIOSurface *source;
 	DodgeFrameStamp stamp;
 	uint64_t began, cost;
+	uint64_t submitted, entered, ready;
 	uint32_t confirmed, misses, cached, bound, repeats, failed_tx;
 	uint32_t last_sid, last_seed, last_fence;
 } dodge_scan;

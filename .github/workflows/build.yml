@@ -1,10 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-display' }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
   push:
     branches: [main]
-    paths: ['tools/patch_dodge_kernel.py']
+    paths: ['tools/patch_dodge_metal.py']
   workflow_dispatch:
     inputs:
       image:
@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R42 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R45 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -255,7 +255,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(github.event_name == 'push' && '["kernel","display-audio"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -520,6 +520,7 @@ jobs:
             grep -aq "dodge: native double buffer active" "$kernel"
             grep -aq "dodge: presentation gaps" "$kernel"
             grep -aq "dodge: shown " "$kernel"
+            grep -aq "dodge: stages " "$kernel"
             grep -aq "dodge_timing" "$kernel"
             grep -aq "dodge: touch GX" "$kernel"
             grep -aq "dodge: GPU leaf" "$kernel"
@@ -575,6 +576,7 @@ jobs:
             grep -aq 'desk-six' dist-out/dodge-gestures
             grep -aq 'control-eight' dist-out/dodge-gestures
             grep -aq 'touch-worst-us' dist-out/dodge-gestures
+            grep -aq 'glide-inner' dist-out/dodge-gestures
             grep -aq 'window-left' dist-out/dodge-gestures
             grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
             grep -aq '/dev/annibale-audio' "$audio/AnnibaleAudio"
@@ -653,6 +655,7 @@ jobs:
             /usr/bin/codesign --force --sign - "$dist/dodge-blue"
             /usr/bin/codesign --verify --strict "$dist/dodge-blue" "$dist/dodge-cache"
             grep -aq "WidgetRenderer_Default" "$dist/libannibale-sbmetal-experiment.dylib"
+            grep -aq "dodge: turn " "$dist/libannibale-sb26.dylib"
             cp "$obj/AnnibaleMetal" "$bundle/"
             cp "$U/userland/src/gfx/metal_plugin.plist" "$bundle/Info.plist"
             /usr/bin/codesign --force --sign - "$bundle"
@@ -660,6 +663,7 @@ jobs:
               grep -aq "dodge: native Metal buffer accepted" "$metal"
               grep -aq "dodge: native Metal output fence" "$metal"
               grep -aq "dodge: Metal interactive completion and compact bindings" "$metal"
+              grep -aq "indexed render cache" "$metal"
             done
 
             python3 -m venv "$RUNNER_TEMP/mesa-venv"

@@ -10,6 +10,93 @@ def change(file: Path, old: str, new: str):
     file.write_text(source.replace(old, new), encoding="utf-8")
 
 
+def index_render_cache(driver: Path):
+    cache = driver / "annibalemetal_pipecache.inc"
+    index = Path(__file__).resolve().parents[1] / "userland/dodge_pipe_index.inc"
+    change(cache, "\tstruct rw_pipe_entry *next;\n};",
+           "\tstruct rw_pipe_entry *next, *key_next, *render_next;\n};")
+    change(cache, "static struct rw_pipe_entry *rw_pipes;",
+           "static struct rw_pipe_entry *rw_pipes;\n" + index.read_text(encoding="utf-8"))
+    # Leave the global release order intact for LRU eviction and device teardown.
+    change(cache, """\tfor (struct rw_pipe_entry *e = rw_pipes; e != NULL; e = e->next) {
+\t\tif (e->device == device && memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
+\t\t\tif (e->users++ == 0) {
+\t\t\t\trw_pipes_idle--;
+\t\t\t}
+\t\t\t*info = e->info;
+\t\t\trender = e->render;
+\t\t\tbreak;
+\t\t}
+\t}""", """\tstruct rw_pipe_entry *e = dodge_pipe_lookup(device, key);
+\tif (e) {
+\t\tif (e->users++ == 0) rw_pipes_idle--;
+\t\t*info = e->info;
+\t\trender = e->render;
+\t}""")
+    change(cache, """\tfor (struct rw_pipe_entry *e = rw_pipes; e != NULL; e = e->next) {
+\t\tif (e->device == device && memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
+\t\t\tfound = true;
+\t\t\tbreak;
+\t\t}
+\t}""", "\tfound = dodge_pipe_lookup(device, key) != NULL;")
+    change(cache, """\tfor (struct rw_pipe_entry *cur = rw_pipes; cur != NULL; cur = cur->next) {
+\t\tif (cur->device == device && memcmp(cur->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
+\t\t\tos_unfair_lock_unlock(&rw_pipes_lock);
+\t\t\tfree(e);
+\t\t\treturn;
+\t\t}
+\t}
+\te->next = rw_pipes;""", """\tif (dodge_pipe_lookup(device, key)) {
+\t\tos_unfair_lock_unlock(&rw_pipes_lock);
+\t\tfree(e);
+\t\treturn;
+\t}
+\tdodge_pipe_link(e);
+\te->next = rw_pipes;""")
+    change(cache, "for (e = rw_pipes; e != NULL; e = e->next) {",
+           "for (e = dodge_by_render[dodge_render_bucket(render)]; e; e = e->render_next) {")
+    change(cache, "\t\t*oldest = drop->next;\n\t\trw_pipes_idle--;",
+           "\t\t*oldest = drop->next;\n\t\tdodge_pipe_unlink(drop);\n\t\trw_pipes_idle--;")
+    change(cache, "\t\t\tmine = e;\n\t\t\trw_pipes_idle--;",
+           "\t\t\tmine = e;\n\t\t\tdodge_pipe_unlink(e);\n\t\t\trw_pipes_idle--;")
+
+
+def compact_work(driver: Path):
+    command = driver / "annibalemetal_commandbuffer.inc"
+    submit = driver / "annibalemetal_commandbuffer_submit.inc"
+    completion = driver / "annibalemetal_completion.inc"
+    # One recording site for all encoders. A pending older deferred commit
+    # still diverts the next one, even if the latter contains no wait.
+    change(command, "\tNSMutableArray *_work;", """\tNSMutableArray *_work;
+\tBOOL _dodgeHasWait, _dodgeHasSignal, _dodgeHasDraw;""")
+    change(command, "\t[work retainResources];", """\tif (work->copyKind == RW_COPY_WAIT_EVENT) _dodgeHasWait = YES;
+\tif (work->copyKind == RW_COPY_SIGNAL_EVENT) _dodgeHasSignal = YES;
+\tif (work->render != nil) _dodgeHasDraw = YES;
+\t[work retainResources];""")
+    change(command, "_work = [[NSMutableArray alloc] init];",
+           "_work = [[NSMutableArray alloc] initWithCapacity:dodge_compositor() ? 96 : 8];")
+    change(submit, "i = 0; !needs_defer && i < [_work count];",
+           "i = 0; _dodgeHasWait && !needs_defer && i < [_work count];")
+    change(submit, "\tif (on_defer_q) {", "\tif (on_defer_q && _dodgeHasWait) {")
+    change(submit, "BOOL pacing = rw_gpu_yield() &&", "BOOL pacing = !_dodgeHasDraw && rw_gpu_yield() &&")
+    change(completion, "\tif (!wait_failed) {\n\t\tfor (AnnibaleMetalWork *work in _work)",
+           "\tif (!wait_failed && _dodgeHasSignal) {\n\t\tfor (AnnibaleMetalWork *work in _work)")
+    # Do not format a diagnostic on each reuse, or collect and sort a
+    # diagnostic-only table for every draw in every process by default.
+    change(driver / "annibalemetal_device.inc", '\t\trw_print("render pipelines: %lu built,',
+           '\t\tif (!reused || rw_log_verbose) rw_print("render pipelines: %lu built,')
+    encoder = driver / "annibalemetal_renderencoder.inc"
+    text = encoder.read_text(encoding="utf-8")
+    first = text.index("\tid firstColor = nil;")
+    block = text[first:text.index("\tif (__builtin_expect(rw_g31_trace_limit()", first)]
+    if block.count("rw_pipeline_note(") != 1 or "recordWork:" in block:
+        raise RuntimeError("unexpected render diagnostics")
+    change(encoder, block, "\tif (rw_log_verbose) {\n" +
+           "".join("\t" + line for line in block.splitlines(keepends=True)) + "\t}\n")
+    change(command, 'rw_print("dodge: Metal interactive completion and compact bindings\\n");',
+           'rw_print("dodge: Metal interactive completion and compact bindings; indexed render cache\\n");')
+
+
 def fast_submit(driver: Path):
     command = driver / "annibalemetal_commandbuffer.inc"
     submit = driver / "annibalemetal_commandbuffer_submit.inc"
@@ -177,6 +264,43 @@ def optimize_targets(file: Path):
     file.write_text(text, encoding="utf-8")
 
 
+def motion_profile(rate: Path):
+    """Allow the upstream run-loop sampler during a bounded direct-display experiment."""
+    # touch_lat=1 switches to the copy path. Keep it off for a direct trial.
+    # Require the existing test and motion options together and stop sampling
+    # when the gesture window expires. Leave stock timing-only runs alone.
+    change(rate, "static unsigned xfm_active_touches;",
+           "static atomic_uint xfm_active_touches;\nstatic int dodge_motion_profile;")
+    change(rate, "static volatile uint64_t turn_began;", "static _Atomic(uint64_t) turn_began;")
+    change(rate, """    if (!sb26_boot_arg_present("touch_lat=1")) {
+        return;
+    }""", """    dodge_motion_profile = xfm_log && sb26_boot_arg_present("dodge_timing=1") &&
+        sb26_boot_arg_present("dodge_gestures=1");
+    if (!dodge_motion_profile && !sb26_boot_arg_present("touch_lat=1")) return;""")
+    change(rate, """    uint64_t said_turn = 0, next_ms = 25;""",
+           """    uint64_t said_turn = 0, next_ms = 25;
+    unsigned samples = 0;""")
+    change(rate, """        usleep(5000);
+        uint64_t began = turn_began;""", """        usleep(5000);
+        if (dodge_motion_profile) {
+            if (samples >= 160 || dl_micros() >= 1200000000ull) return NULL;
+            if (!atomic_load_explicit(&xfm_active_touches, memory_order_relaxed)) continue;
+        }
+        uint64_t began = turn_began;""")
+    change(rate, "            stall_say(main_thread, ms);", """            if (dodge_motion_profile) {
+                if (turn_began != began) continue;
+                samples++;
+            }
+            stall_say(main_thread, ms);""")
+    change(rate, '    at = snprintf(line, sizeof(line), "tl: t %llu", (unsigned long long)ms);',
+           '''    at = dodge_motion_profile ?
+        snprintf(line, sizeof(line), "dodge: turn %llu at %llu", (unsigned long long)ms, dl_micros()) :
+        snprintf(line, sizeof(line), "tl: t %llu", (unsigned long long)ms);''')
+    change(rate, '    fprintf(stderr, "sb26: stall_watch: main loop observer installed for touch_lat=1\\n");',
+           '''    fprintf(stderr, "sb26: stall_watch: main loop observer installed for %s\\n",
+        dodge_motion_profile ? "dodge direct motion" : "touch_lat=1");''')
+
+
 def patch(driver: Path) -> None:
     file = driver / "annibalemetal_commandbuffer_submit.inc"
     text = file.read_text(encoding="utf-8")
@@ -244,10 +368,15 @@ def patch(driver: Path) -> None:
         text = text.replace(anchor, anchor + extra)
     file.write_text(text, encoding="utf-8")
     fast_submit(driver)
+    index_render_cache(driver)
+    compact_work(driver)
 
 
 if __name__ == "__main__":
     patch(Path(sys.argv[1]))
     if len(sys.argv) == 3:
-        patch_air(Path(sys.argv[2]))
-        optimize_targets(Path(sys.argv[2]).parents[2] / "userland/compile_targets.py")
+        air = Path(sys.argv[2])
+        userland = air.parents[2] / "userland"
+        patch_air(air)
+        optimize_targets(userland / "compile_targets.py")
+        motion_profile(userland / "src/inject/inject_sb26_rate.c")
