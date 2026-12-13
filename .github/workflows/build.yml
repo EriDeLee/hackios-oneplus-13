@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R47 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R48 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -566,6 +566,7 @@ jobs:
             grep -aq 'trailing region right anchor 20 pt' "dist-out/$display"
             grep -aq 'reused trailing region aligned' "dist-out/$display"
             grep -aq 'Today cells prefetched' "dist-out/$display"
+            grep -aq 'Today rows reactivated' "dist-out/$display"
             grep -aq 'Today prefetch retired' "dist-out/$display"
             grep -aq 'Wi-Fi sheet adapters ready' "dist-out/$display"
             grep -aq 'Wi-Fi header margins active' "dist-out/$display"

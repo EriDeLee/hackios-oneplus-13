@@ -2,12 +2,9 @@
  * the viewport, even during one uninterrupted drag. Keep the last screen
  * of cells in SpringBoard's own prefetch set for a short reversal. */
 @protocol DodgeTodayList <NSObject>
-- (NSUInteger)contentVisibility;
 - (NSInteger)cellVisibility;
 - (NSIndexSet *)visibleGridCellIndexes;
 - (NSIndexSet *)prefetchedGridCellIndexes;
-- (void)setCellVisibility:(NSInteger)mode visibleGridCellIndexes:(NSIndexSet *)visible
-    prefetchedGridCellIndexes:(NSIndexSet *)prefetch;
 @end
 
 @protocol DodgeToday <NSObject>
@@ -18,8 +15,16 @@
 @end
 
 typedef void (*TodayAction)(id, SEL);
+typedef void (*TodayUpdateAction)(id, SEL, id);
+typedef void (*TodayCellAction)(id, SEL, NSInteger, NSIndexSet *, NSIndexSet *);
 static char today_key;
-static id<DodgeTodayList> cleaning_today;
+static id<DodgeTodayList> today_list;
+
+static bool
+home_sidebar(id<DodgeToday> controller)
+{
+	return ready && [controller location] == 1 && [controller isViewLoaded] && ![controller isEditing];
+}
 
 static void
 today_cleanup(id<DodgeToday> controller, SEL cmd)
@@ -27,56 +32,90 @@ today_cleanup(id<DodgeToday> controller, SEL cmd)
 	TodayAction clean = (TodayAction)original[TodayCleanup];
 	/* Location 1 is left of Home. Cover Sheet has a different owner (2).
 	 * Never load a view just to optimize its disappearance. */
-	if (![NSThread isMainThread] || !ready || [controller location] != 1 ||
-	    ![controller isViewLoaded] || [controller isEditing]) {
+	if (![NSThread isMainThread] || !home_sidebar(controller)) {
 		clean(controller, cmd);
 		return;
 	}
-	id<DodgeTodayList> saved = cleaning_today;
-	cleaning_today = [controller rootIconListView];
-	if (cleaning_today) note_once(TodayCleanup, "Today home list cleanup");
+	id<DodgeTodayList> saved = today_list;
+	today_list = [controller rootIconListView];
+	if (today_list) note_once(TodayCleanup, "Today home list cleanup");
 	@try {
 		/* Includes cancelling touch assertions, ending child appearances,
 		 * suspending row updates, and finally the list's hideAllIcons. */
 		clean(controller, cmd);
 	} @finally {
-		cleaning_today = saved;
+		today_list = saved;
+	}
+}
+
+/* The visible rectangle can become empty before viewDidDisappear.
+ * Both paths must see the same previously visible cells. */
+static void
+today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
+{
+	TodayUpdateAction update = (TodayUpdateAction)original[TodayUpdate];
+	if (![NSThread isMainThread] || !home_sidebar(controller) || [controller rootIconListView] != list) {
+		update(controller, cmd, list);
+		return;
+	}
+	id<DodgeTodayList> saved = today_list;
+	today_list = list;
+	@try {
+		update(controller, cmd, list);
+	} @finally {
+		today_list = saved;
 	}
 }
 
 static void
-today_hide(id<DodgeTodayList> list, SEL cmd)
+today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
-	TodayAction hide = (TodayAction)original[TodayHide];
-	if (![NSThread isMainThread] || list != cleaning_today || [list contentVisibility] != 2 ||
-	    [list cellVisibility] != 1 || [list prefetchedGridCellIndexes].count) {
-		hide(list, cmd);
+	TodayCellAction apply = (TodayCellAction)original[TodayCells];
+	if (![NSThread isMainThread] || list != today_list) {
+		apply(list, cmd, mode, visible, prefetch);
+		return;
+	}
+	/* Mode 0 shows all cells. Mode 1 takes two sets and folds to mode 2
+	 * (remove all) when both are empty. Never replace native prefetches. */
+	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+	if ((mode != 1 && mode != 2) || visible.count || prefetch.count) {
+		if (ticket) {
+			bool reuse = visible.count && [list prefetchedGridCellIndexes] == ticket.firstObject &&
+			    [[list prefetchedGridCellIndexes] containsIndex:visible.firstIndex];
+			objc_setAssociatedObject(list, &today_key, nil, OBJC_ASSOCIATION_ASSIGN);
+			if (reuse) note_once(TodayReused, "Today rows reactivated");
+		}
+		apply(list, cmd, mode, visible, prefetch);
 		return;
 	}
 	NSIndexSet *cells = [list visibleGridCellIndexes];
-	if (![cells isKindOfClass:[NSIndexSet class]] || !cells.count || cells.count > 256) {
-		hide(list, cmd);
+	NSIndexSet *pending = [list prefetchedGridCellIndexes];
+	if (ticket && !cells.count && pending == ticket.firstObject && [list cellVisibility] == 1) {
+		/* The later cleanup is the same disappearance. Don't extend it. */
+		apply(list, cmd, 1, [NSIndexSet indexSet], pending);
 		return;
 	}
-	/* The list is already hidden. An empty visible set still hides every
-	 * cell, but the native diff retains prefetched views without removing
-	 * them from their windows. A normal row update replaces both sets. */
-	NSObject *ticket = [[NSObject alloc] init];
+	if (![cells isKindOfClass:[NSIndexSet class]] || !cells.count || cells.count > 256 || pending.count) {
+		apply(list, cmd, mode, visible, prefetch);
+		return;
+	}
+	/* Keep the *visible* set empty. 23G90 diffs the union for allocation
+	 * and uses visible cells alone for widget content visibility. */
+	apply(list, cmd, 1, [NSIndexSet indexSet], cells);
+	NSIndexSet *held = [list prefetchedGridCellIndexes];
+	if (!held.count || [list visibleGridCellIndexes].count || ![held isEqualToIndexSet:cells]) return;
+	ticket = @[held];
 	objc_setAssociatedObject(list, &today_key, ticket, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	[list setCellVisibility:1 visibleGridCellIndexes:[NSIndexSet indexSet] prefetchedGridCellIndexes:cells];
-	note_once(TodayHide, "Today cells prefetched");
+	note_once(TodayCells, "Today cells prefetched");
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 		if (objc_getAssociatedObject(list, &today_key) != ticket) return;
 		objc_setAssociatedObject(list, &today_key, nil, OBJC_ASSOCIATION_ASSIGN);
-		if ([list contentVisibility] == 2 && [list cellVisibility] == 1 &&
-		    ![list visibleGridCellIndexes].count && [[list prefetchedGridCellIndexes] isEqualToIndexSet:cells]) {
-			hide(list, cmd);
+		if ([list cellVisibility] == 1 && ![list visibleGridCellIndexes].count &&
+		    held.count && [list prefetchedGridCellIndexes] == held) {
+			apply(list, cmd, 2, nil, nil);
 			note_once(TodayExpired, "Today prefetch retired");
-		} else if ([list visibleGridCellIndexes].count) {
-			note_once(TodayReused, "Today rows reactivated");
 		}
 	});
-	[ticket release];
 }
 
 static bool
@@ -90,19 +129,19 @@ today_method(Class cls, SEL sel, const char *encoding)
 static void
 install_today(void)
 {
-	if (original[TodayCleanup]) return;
+	if (original[TodayCleanup] && original[TodayUpdate]) return;
 	Class today = objc_lookUpClass("SBHTodayViewController"), list = objc_lookUpClass("SBIconListView");
 	if (!today || !list || !today_method(today, @selector(location), "q16@0:8") ||
 	    !today_method(today, @selector(rootIconListView), "@16@0:8") ||
 	    !today_method(today, @selector(isViewLoaded), "B16@0:8") ||
 	    !today_method(today, @selector(isEditing), "B16@0:8") ||
-	    !today_method(list, @selector(contentVisibility), "Q16@0:8") ||
 	    !today_method(list, @selector(cellVisibility), "q16@0:8") ||
 	    !today_method(list, @selector(visibleGridCellIndexes), "@16@0:8") ||
-	    !today_method(list, @selector(prefetchedGridCellIndexes), "@16@0:8") ||
-	    !today_method(list, @selector(setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:),
-	        "v40@0:8q16@24@32")) return;
-	install(TodayHide, "SBIconListView", false, "hideAllIcons", "v16@0:8", (IMP)today_hide);
-	if (original[TodayHide])
-		install(TodayCleanup, "SBHTodayViewController", false, "cleanupViews", "v16@0:8", (IMP)today_cleanup);
+	    !today_method(list, @selector(prefetchedGridCellIndexes), "@16@0:8")) return;
+	install(TodayCells, "SBIconListView", false, "setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:",
+	    "v40@0:8q16@24@32", (IMP)today_cells);
+	if (!original[TodayCells]) return;
+	install(TodayCleanup, "SBHTodayViewController", false, "cleanupViews", "v16@0:8", (IMP)today_cleanup);
+	install(TodayUpdate, "SBHTodayViewController", false, "_updateVisibleRowRangeForListView:",
+	    "v24@0:8@16", (IMP)today_update);
 }
