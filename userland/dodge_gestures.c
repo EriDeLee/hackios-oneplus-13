@@ -60,8 +60,23 @@ swipe(int x0, int y0, int x1, int y1, unsigned samples)
 }
 
 static bool
+tap(unsigned x, unsigned y)
+{
+	/* Fixed destinations in the 360 x 792 point PJZ110 RAM layout. */
+	x = x * 65535u / 360u;
+	y = y * 65535u / 792u;
+	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
+	usleep(70000);
+	return send_one(ANNIBALE_TOUCH_UP, 0, x, y);
+}
+
+static bool
 run(const char *name)
 {
+	if (!strcmp(name, "settings")) return tap(136, 582);
+	if (!strcmp(name, "wifi-pane")) return tap(120, 348);
+	if (!strcmp(name, "bluetooth-pane")) return tap(120, 400);
+	if (!strcmp(name, "back")) return swipe(12, 31000, 49000, 31000, 65);
 	if (!strcmp(name, "volume-down")) return button(ANNIBALE_BUTTON_VOLUME_DOWN);
 	if (!strcmp(name, "volume-up")) return button(ANNIBALE_BUTTON_VOLUME_UP);
 	if (!strcmp(name, "home")) return swipe(32768, 65100, 32768, 27000, 60);
