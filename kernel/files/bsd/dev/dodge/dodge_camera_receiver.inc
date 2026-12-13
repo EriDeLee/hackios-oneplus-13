@@ -85,13 +85,34 @@ dc_rx_identify(struct dc_rx *r)
 	}
 	for (unsigned i = 0; i < DC_RX_GATES; i++) {
 		uint32_t off = dc_rx_gates[i];
-		bool halt = off != CAMCC_CORE_AHB_CBCR;
+		uint32_t before = reg_rd(camcc_base, off);
+		if (before & 1u) return;
 		r->enabled |= 1u << i;
-		if (!cbcr_enable(camcc_base, off, halt) ||
-		    (reg_rd(camcc_base, off) & (halt ? 0x80000001u : 1u)) != 1u) {
+		if (off == CAMCC_CORE_AHB_CBCR) {
+			/* R32: the core branch reads 0x08000000 both before and
+			 * after the request. cbcr_enable(false) still requires an
+			 * echoed bit 0. The stock delay-only branch does not. */
+			reg_wr(camcc_base, off, before | 1u);
+			delay_for_interval(10, NSEC_PER_USEC);
+			uint32_t after = reg_rd(camcc_base, off);
+			printf("dodge: camera RX core AHB %#x -> %#x\n", before, after);
+			if ((after & 0x80000001u) == 1u) continue;
+			if (before != 0x08000000u || after != before ||
+			    (reg_rd(camcc_base, CAMCC_SLOW_AHB_CMD_RCGR) & 0x80000003u) != 2u ||
+			    (reg_rd(camcc_base, CAMCC_CPAS_AHB_CBCR) & 0x80000001u) != 1u) return;
+			continue;
+		}
+		if (!cbcr_enable(camcc_base, off, true) ||
+		    (reg_rd(camcc_base, off) & 0x80000001u) != 1u) {
 			printf("dodge: camera RX halted gate %#x value %#x\n", off, reg_rd(camcc_base, off));
 			return;
 		}
+	}
+	/* Recheck every functional clock immediately before the first read.
+	 * The core vote alone is never evidence that the receiver is usable. */
+	for (unsigned i = 0; i < DC_RX_GATES; i++) {
+		if (dc_rx_gates[i] != CAMCC_CORE_AHB_CBCR &&
+		    (reg_rd(camcc_base, dc_rx_gates[i]) & 0x80000001u) != 1u) return;
 	}
 	uint32_t csid = reg_rd(csid_lite_base, CSID_HW_VERSION);
 	uint32_t ife = reg_rd(csid_lite_base, VFE_LITE_SUB_HW_VERSION);

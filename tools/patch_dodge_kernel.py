@@ -1424,13 +1424,25 @@ static bool
 dodge_panel_quiet(uint64_t now, uint64_t touched)
 {
 \tstatic uint32_t frames;
-\tstatic uint64_t last;
+\tstatic uint64_t last, motion, recent[2];
 \tstatic bool quiet;
 \tif (!os_atomic_load(&dodge_idle_tick_ready, acquire) || mode != 1) return false;
 \tuint32_t count = os_atomic_load(&annibale_frames_shown, relaxed);
 \tbool off = os_atomic_load(&dodge_screen_off, acquire);
 \tuint64_t changed = os_atomic_load(&dodge_screen_change, relaxed);
 \tif (count != frames || !last) {
+\t\t/* R32: SpringBoard submits ten times per second on the static
+\t\t * home screen. Four separate swaps in 220 ms, multiple swaps in
+\t\t * one tick, or the first swap after a long gap end this slow path.
+\t\t * A touch or a wake releases it even before the first swap. */
+\t\tuint64_t span = 0, gap = 0;
+\t\tif (recent[0]) absolutetime_to_nanoseconds(now - recent[0], &span);
+\t\tif (last) absolutetime_to_nanoseconds(now - last, &gap);
+\t\tif (!recent[0] || count - frames > 1 || gap >= 500 * NSEC_PER_MSEC ||
+\t\t    span <= 220 * NSEC_PER_MSEC) motion = now;
+\t\t/* recent[0], recent[1], last are the three most recent samples. */
+\t\trecent[0] = recent[1];
+\t\trecent[1] = last;
 \t\tframes = count;
 \t\tlast = now;
 \t}
@@ -1438,6 +1450,12 @@ dodge_panel_quiet(uint64_t now, uint64_t touched)
 \tif (changed > latest) latest = changed;
 \tif (now >= latest) absolutetime_to_nanoseconds(now - latest, &ns);
 \tbool idle = frames >= 64 && ns >= (off ? 1ULL : 6ULL) * NSEC_PER_SEC;
+\tif (!off && frames >= 64 && recent[0] && (quiet || ns < 500 * NSEC_PER_MSEC)) {
+\t\tuint64_t busy_until = MAX(motion, touched), slow = 0;
+\t\tif (changed > busy_until) busy_until = changed;
+\t\tif (now >= busy_until) absolutetime_to_nanoseconds(now - busy_until, &slow);
+\t\tidle = slow >= 2ULL * NSEC_PER_SEC;
+\t}
 \tif (idle != quiet) {
 \t\tquiet = idle;
 \t\tprintf("dodge: panel idle %u off %u frame %u\\n", (unsigned)idle, (unsigned)off, count);
