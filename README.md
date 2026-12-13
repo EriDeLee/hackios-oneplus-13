@@ -612,6 +612,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R83 (graphics 84, normal layout) | 48.95 | 23.12 | 101 | 91.06 ms |
 | R85 (graphics 85, R48 layout) | 36.26 | 13.13 | 93 | 99.31 ms |
 | R87 (graphics 86, normal layout) | 46.09 | 19.49 | 94 | 91.04 ms |
+| R89 (graphics 87, normal layout) | 44.75 | 19.40 | 100 | 107.60 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -806,6 +807,7 @@ enters or leaves the viewport. R66 logged both prefetch and reactivation.
 | R67 | 37.90 (22) | 30.20 | 33.12 ms | 43.83 ms | 115.55 | 28/48 |
 | R71 | 35.84 (22) | 24.37 | 56.83 ms | 23.40 ms | 115.11 | 30/48 |
 | R78 | 35.71 (22) | 23.94 | 59.05 ms | 39.69 ms | 115.24 | 26/48 |
+| R89 | 34.85 (22) | 22.65 | 66.22 ms | 15.52 ms | 114.61 | 27/48 |
 
 The R66 tail averaged 14.12 ms before SwapEnd, down from 31.82 ms
 on R63. All 24 return swipes still had a gap of at least 22 ms.
@@ -987,6 +989,10 @@ In the 175 sampled notification intervals between 22 and 50 ms the presenter wai
 
 Six of the eight recorded wallpaper fragment pipelines use three scalar `fast_acos` and two `fast_asin` calls each. R88 reduces these float32 operations to an argument in [0, 0.5] before polynomial evaluation. The [host check](tools/test_dodge_air_angles.c) compares the same operations with double-precision libm and checks both signed zeros, endpoints and invalid inputs. It measures arithmetic error on the host; device performance needs a separate run.
 
+The Windows and macOS host checks found at most two ULP of error for the sine inverse and one for cosine. R88 also traced the wallpaper passes. In intervals with no GPU frequency changes, the 11-large-buffer jobs at 1,100 MHz averaged 8.74 ms vs 8.71 ms in R86. At 1,050 MHz the means were 9.08 vs 9.05 ms. No speedup was established.
+
+All 33 sampled wallpaper draws requested front-face culling with clockwise winding. The encoder discarded both settings. R90 passes them to the [rasterizer](userland/dodge_air_faces.inc) for triangles and triangle strips. The [host test](tools/test_dodge_air_faces.c) covers combinations with scissoring, reuse, allocation failure and unbinding before destruction. R89 supplies the visual reference: after the two scored gestures, a separate notification sequence stopped after the fifth contact to capture a settled frame.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -1043,6 +1049,7 @@ direct transfers.
 | R83 | — | — | 116.40 | 0 |
 | R85 (R48 layout) | — | — | 114.28 | 0 |
 | R87 | — | — | 116.33 | 0 |
+| R89 | — | — | 115.03 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s

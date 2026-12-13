@@ -733,8 +733,8 @@ def lower_fragment_angles(air: Path):
 ''' + fallback)
 
 
-def trace_poster(driver: Path):
-    """Collect GPU ranges for the ExtensionKit renderer in a GPU timeline boot."""
+def encode_faces(driver: Path):
+    """Snapshot per-draw winding and culling, including in the poster GPU trace."""
     diag = driver / "annibalemetal_diag.inc"
     change(diag, "__attribute__((constructor)) static void\nrw_runtime_env(void)",
            """static bool dodge_poster_trace;
@@ -766,11 +766,19 @@ rw_runtime_env(void)""")
 		}
 	}''')
     encoder = driver / "annibalemetal_renderencoder.inc"
+    # Preserve the paired ABI. The attachment masks occupy bits 0..15;
+    # the batch planner uses 16. Clears never inherit face state.
+    change(encoder, "@implementation AnnibaleMetalRenderEncoder {", """_Static_assert(MTLCullModeNone == 0 && MTLCullModeFront == 1 && MTLCullModeBack == 2 &&
+    MTLWindingClockwise == 0 && MTLWindingCounterClockwise == 1 &&
+    MTLPrimitiveTypeTriangle == 3 && MTLPrimitiveTypeTriangleStrip == 4, "Metal face state ABI");
+@implementation AnnibaleMetalRenderEncoder {""")
     change(encoder, "\tuint8_t _loadAction[8];", "\tuint8_t _loadAction[8];\n\tunsigned _dodgeCull, _dodgeWinding;")
     change(encoder, "- (void)setCullMode:(NSUInteger)mode                  { (void)mode; }",
-           "- (void)setCullMode:(NSUInteger)mode { if (dodge_poster_trace) _dodgeCull = (unsigned)mode; }")
+           "- (void)setCullMode:(NSUInteger)mode { if (mode <= MTLCullModeBack) _dodgeCull = (unsigned)mode; }")
     change(encoder, "- (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }",
-           "- (void)setFrontFacingWinding:(NSUInteger)winding { if (dodge_poster_trace) _dodgeWinding = (unsigned)winding; }")
+           "- (void)setFrontFacingWinding:(NSUInteger)winding { if (winding <= MTLWindingCounterClockwise) _dodgeWinding = (unsigned)winding; }")
+    change(encoder, "\twork->discards = _discards;\n\t_discards = 0;",
+           "\twork->discards = _discards | (_dodgeCull << 17) | (_dodgeWinding << 19);\n\t_discards = 0;")
     change(encoder, "\twork->render = _pipeline;", r'''	if (dodge_poster_trace) {
 		static unsigned samples;
 		unsigned n = __atomic_fetch_add(&samples, 1u, __ATOMIC_RELAXED);
@@ -784,7 +792,49 @@ rw_runtime_env(void)""")
 	work->render = _pipeline;''')
 
 
+def bind_faces(air: Path):
+    """Reuse the validated pipeline's exact depth/clip/sample state in each variant."""
+    create = air / "air_metal_render_create.inc"
+    draw = air / "air_metal_render_draw.inc"
+    code = Path(__file__).resolve().parents[1] / "userland/dodge_air_faces.inc"
+    change(air / "air_metal_reflect_vertex.inc", "   void *blend, *dsa, *rast, *velem;",
+           """   void *blend, *dsa, *rast, *velem;
+   struct pipe_rasterizer_state dodge_raster;
+   void *dodge_faces[10];""")
+    start = "static bool\nrender_create_gallium_states("
+    change(create, start, code.read_text(encoding="utf-8") + "\n" + start)
+    change(create, """   render->rast = device->pipe->create_rasterizer_state(device->pipe,
+      &(struct pipe_rasterizer_state){""", """   render->dodge_raster = (struct pipe_rasterizer_state){""")
+    change(create, """         .multisample = samples > 1, .line_width = 1.0f });
+   render->rast_scissor = device->pipe->create_rasterizer_state(device->pipe,
+      &(struct pipe_rasterizer_state){
+         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
+         .clip_plane_enable = BITFIELD_MASK(render->vinfo.clip_distances),
+         .multisample = samples > 1, .line_width = 1.0f, .scissor = 1 });""",
+           """         .multisample = samples > 1, .line_width = 1.0f };
+   render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->dodge_raster);
+   struct pipe_rasterizer_state clipped = render->dodge_raster;
+   clipped.scissor = 1;
+   render->rast_scissor = device->pipe->create_rasterizer_state(device->pipe, &clipped);""")
+    change(create, """   if (render->rast_scissor) {
+      pipe->delete_rasterizer_state(pipe, render->rast_scissor);
+   }
+   if (render->rast) {
+      pipe->bind_rasterizer_state(pipe, NULL);
+      pipe->delete_rasterizer_state(pipe, render->rast);
+   }""", "   dodge_release_faces(render, pipe);")
+    change(draw, "   void *fragment_cso = render->fs_cso;", """   void *raster = dodge_face_state(render, draw);
+   if (!raster) {
+      say(why, why_size, "could not create the requested Metal face state");
+      return -1;
+   }
+   void *fragment_cso = render->fs_cso;""")
+    change(draw, "draw->scissor != NULL ? render->rast_scissor : render->rast,", "raster,")
+
+
 def patch_air(air: Path):
+    bind_faces(air)
     lower_fragment_angles(air)
     fold_initial_clear(air)
     bind = air / "air_metal_bind.inc"
@@ -1063,7 +1113,7 @@ def motion_profile(rate: Path):
 
 
 def patch(driver: Path) -> None:
-    trace_poster(driver)
+    encode_faces(driver)
     compact_stitching(driver)
     file = driver / "annibalemetal_commandbuffer_submit.inc"
     text = file.read_text(encoding="utf-8")
