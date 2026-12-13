@@ -593,6 +593,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R48 (different widget layout) | 14.31 | 11.58 | 85 | 115.91 ms |
 | R49 | 18.11 | 11.39 | 78 | 173.82 ms |
 | R52 (build 65) | 18.13 | 13.13 | 83 | 148.97 ms |
+| R55 (build 66) | 16.85 | 9.14 | 81 | 190.42 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -615,10 +616,12 @@ one-second reversal. The mean interval was 55.16 ms, including 35.28 ms
 before the next SwapEnd. The two 48-contact tests below followed the
 drag, with a return to the first home page between scenes.
 
-| R52 | 1% Low (samples) | 0.1% Low (samples) | Max interval | Max down to first completion | Contact FPS |
+| Trial / scene | 1% Low (samples) | 0.1% Low (samples) | Max interval | Max down to first completion | Contact FPS |
 |---|---:|---:|---:|---:|---:|
-| Notification Center | 32.31 (10) | 30.16 (1) | 33.15 ms | 286.21 ms | 60.79 |
-| Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
+| R52 Notification Center | 32.31 (10) | 30.16 (1) | 33.15 ms | 286.21 ms | 60.79 |
+| R55 Notification Center | 19.89 (11) | 6.90 (2) | 240.05 ms | 77.14 ms | 62.46 |
+| R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
+| R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -641,10 +644,10 @@ accounted for 0.655 s and 0.397 s across the window. The corresponding
 5.013 s Notification Center sample had 987 such passes taking 1.496 s,
 with 0.414 s of tile loads and 0.242 s of stores across all passes.
 
-R54 allows the A830 to render directly to memory for native batches
+R54 allowed the A830 to render directly to memory for native batches
 of 6–48 draws with just the first attachment written, the second FP16
 attachment masked throughout, no clear, no depth or stencil, no MSAA
-and no framebuffer fetch. This uses Mesa's normal system-memory path.
+and no framebuffer fetch. This used Mesa's normal system-memory path.
 The compositor cache now counts its own retired pages when deciding
 whether to keep a returned target. At least 1 GiB must still be available
 outside the cache to use the larger tier, capped at 416 MiB. The Today
@@ -652,14 +655,45 @@ adapter requests reuse of existing widget children during prefetch;
 `Today stack reused existing child` checks identity on reappearance.
 The optional stage trace now stops after 8,192 records.
 
+R54 failed DSP startup before testing. R55 used the identical binaries
+after a cold reboot. On the 38 repeated Today turns after the first,
+mean GPU wait rose from 9.25 to 11.54 ms. The stack started disappearing
+before the list registered its prefetch. The child reuse marker was absent.
+Notification Center made 2,050 new large targets (42,577 MiB, 5.014 s)
+over 11 reports, down from 2,467 on R52. The GPU wait still exceeded
+15 ms on 170 of 177 recorded slow notification frames.
+
+The first notification pull on R55 completed a frame at 11.05 ms, then
+waited 240.05 ms for the next one. On R52 the longest wait was before
+the first completion and did not enter 1% Low. Control Center showed a
+similar shift. In the R55 Control Center tail, all 12 records were
+captured: 65.14 ms on average before SwapEnd and 6.70 ms waiting for
+the GPU. `desk-six` after both panels returned 20.13 FPS 1% Low on
+three samples. R49's 32.92 was measured before the panels.
+
+R56 restores Mesa's render-path selection and avoids a redundant vertex
+binding when the current draw batch already references it. The widget
+adapter now checks the disappearance layout before row removal. For
+stage attribution R56 records intervals from 12 ms, including one
+missed refresh at 120 Hz. R45–R55 recorded intervals from 22 ms.
+
 #### Frame stages and longer tests
 
-On R45, `--stages` shows intervals of at least 22 ms with recent input.
+`--stages` shows logged long intervals with recent input.
 `before_swap_us` is the time from the previous completed transfer until
 the next SwapEnd request, or zero if the request came earlier. Queue,
 GPU wait, launch and transfer can overlap the previous frame. Add
 `--motion-profile` for a separate diagnostic run. This enables SpringBoard
 scroll samples and up to 160 main-thread samples during slow touch events.
+
+For the endurance check, `glide-600` follows the original drag for
+600 seconds without lifting. Start with at least 601 seconds left in
+the helper window. `done` cancels it at the next half-second check and
+releases the contact. Save overlapping logs through the release and
+completion marker. `gesture_timing.py FIRST_LOG glide-600 SEQUENCE
+--next SECOND_LOG …` checks the duration and input timing, then tests
+the unrounded 1% Low and the minimum rolling second against 110.
+A pass covers this drag only. The 40 s runs are not endurance results.
 
 For the longer tests, use the first five complete `pages` windows and
 the first six `glide` windows. Start on the first home page each time.
@@ -678,6 +712,7 @@ direct transfers.
 | R48 | — | — | 107.53 | 0 |
 | R49 | 112.95 | 0 | 109.83 | 0 |
 | R52 | — | — | 108.43 | 0 |
+| R55 | — | — | 105.94 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
