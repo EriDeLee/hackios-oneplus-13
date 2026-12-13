@@ -601,6 +601,9 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R63 (display 73) | 33.36 | 17.76 | 89 | 99.38 ms |
 | R65 (display 74, R48 layout) | 29.14 | 11.62 | 79 | 173.83 ms |
 | R66 (display 75, normal layout) | 33.11 | 17.32 | 99 | 91.07 ms |
+| R67 (display 76) | 27.82 | 12.05 | 93 | 157.29 ms |
+| R70 (display 77, R48 layout) | 31.86 | 11.62 | 95 | 157.33 ms |
+| R71 (display 77, normal layout) | 31.40 | 10.41 | 93 | 182.10 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -630,11 +633,13 @@ drag, with a return to the first home page between scenes.
 | R57 Notification Center | 19.55 (10) | 4.17 (1) | 239.99 ms | 72.89 ms | 61.50 |
 | R61 Notification Center | 31.33 (11) | 26.83 (2) | 41.40 ms | 248.43 ms | 63.23 |
 | R62 Notification Center | 20.95 (11) | 7.79 (2) | 215.21 ms | 72.97 ms | 63.05 |
+| R70 Notification Center | 19.12 (10) | 4.83 (1) | 206.97 ms | 74.89 ms | 62.35 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
 | R61 Control Center | 13.57 (12) | 7.08 (2) | 198.63 ms | 100.05 ms | 70.36 |
 | R62 Control Center | 13.58 (12) | 10.98 (2) | 91.06 ms | 188.74 ms | 69.89 |
+| R70 Control Center | 14.60 (13) | 10.84 (2) | 92.27 ms | 219.29 ms | 74.52 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -776,6 +781,8 @@ enters or leaves the viewport. R66 logged both prefetch and reactivation.
 | R63 | 20.93 (21) | 18.93 | 57.96 ms | 24.76 ms | 107.90 | 47/48 |
 | R65 | 20.91 (21) | 17.15 | 59.03 ms | 53.54 ms | 107.14 | 48/48 |
 | R66 | 33.22 (22) | 30.18 | 33.14 ms | 55.24 ms | 114.79 | 37/48 |
+| R67 | 37.90 (22) | 30.20 | 33.12 ms | 43.83 ms | 115.55 | 28/48 |
+| R71 | 35.84 (22) | 24.37 | 56.83 ms | 23.40 ms | 115.11 | 30/48 |
 
 The R66 tail averaged 14.12 ms before SwapEnd, down from 31.82 ms
 on R63. All 24 return swipes still had a gap of at least 22 ms.
@@ -783,6 +790,37 @@ R66's drag had 4,494 presentations. Its first two gaps over 50 ms
 started 48.76 and 1,000.67 ms after touch-down. On R66 the hidden
 Today stack received a request to prepare a child, but there was no
 confirmation of an attached child at startup. R65 had no such request.
+
+R67 prepared 19 adjacent-page views before the first drag. It also
+retained an existing Home widget child through disappearance and checked
+its identity on return. In the `desk-48` tail the time before SwapEnd
+fell to 9.20 ms. The drag regressed: the longest interval began 3.68 s
+after touch-down and included 141.95 ms before SwapEnd.
+
+R68 and R69 were motion profiles. `dodge: grid` shows the start and
+duration in microseconds, the requested state and counts of views before
+and after the call. Parent calls include their children. During the R68
+drag the second page lost 19 views 39 times. The 38 recreations took a
+median 30.01 ms. R69 kept the registered second page in the native
+prefetch set while scrolling across the Today boundary. The 19-to-zero
+transitions disappeared. Updating Today content still took a median
+10.31 ms on entry and 5.99 ms on exit.
+
+The same trace showed 42–52 ms to restore a 12-control page. R69
+prefetches up to three previously visible Control Center grids for at
+most three seconds each. The two recorded full-page returns on R69
+kept all 12 views and took 0.58 and 0.75 ms. The first pull still
+created two other pages. R70 recorded 49.90 ms before SwapEnd in the
+Control Center tail. Notification Center spent over 15 ms waiting
+for the GPU in 191 of 198 intervals of at least 22 ms. Its 11 reports
+included 1,972 large allocations (41,185 MiB cumulative, 5.13 s).
+
+R71 repeated the drag with the normal widget arrangement. It presented
+4,573 frames in 40.001 s. The worst gap started at 35.80 s with 170.47 ms
+before SwapEnd. After `desk-48`, a separate Control Center sequence
+was deliberately cancelled after the fifth contact to inspect the
+settled connectivity page. That sequence is excluded. The loader's
+snapshot is an idle copy and can be stale during continuous motion.
 
 #### Frame stages and longer tests
 
@@ -829,6 +867,9 @@ direct transfers.
 | R63 | — | — | 112.59 | 1 |
 | R65 (R48 layout) | — | — | 111.56 | 1 |
 | R66 | — | — | 113.02 | 0 |
+| R67 | — | — | 112.85 | 0 |
+| R70 (R48 layout) | — | — | 114.20 | 1 |
+| R71 | — | — | 115.59 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
