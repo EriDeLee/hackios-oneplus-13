@@ -3,10 +3,14 @@
  * transaction: no shared Titan reset, queue writes or capture DMA. */
 #include "dodge_camera_probe.inc"
 
+/* The four AO clock enables at the end of cam_cc_sun_probe in the
+ * original .402 vendor_boot. No resets or PLL programming are needed. */
+static const uint32_t dc_ao[] = { CAMCC_DRV_AHB_CBCR, CAMCC_DRV_XO_CBCR, CAMCC_XO_CBCR, CAMCC_SLEEP_CBCR };
 struct dodge_cam_board {
 	vm_offset_t core, owner, obs, out[2];
 	uint32_t apid[DCAM_COUNT], gpio[3], io[3];
 	uint8_t saved[2][6];
+	uint32_t ao[4], ao_changes;
 	uint32_t ahb, xo, cam_ahb, vote, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
 	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only;
 };
@@ -73,7 +77,8 @@ dc_prepare(struct dodge_cam_board *b)
 	tlmm_base = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	gcc_base = ml_io_map(GCC_PHYS, GCC_SIZE);
 	mclkcc_base = ml_io_map(MCLKCC_PHYS, MCLKCC_SIZE);
-	if (!b->core || !b->owner || !b->obs || !tlmm_base || !gcc_base || !mclkcc_base ||
+	camcc_base = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	if (!b->core || !b->owner || !b->obs || !tlmm_base || !gcc_base || !mclkcc_base || !camcc_base ||
 	    (reg_rd(b->core, 0) >> 28) != 7) return false;
 	for (unsigned i = 0; i < 3; i++) {
 		b->gpio[i] = reg_rd(tlmm_base, dc_pins[i] * 4096);
@@ -208,6 +213,19 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		printf("dodge: camera clocks XO %#x AHB %#x ready %u\n", reg_rd(gcc_base, GCC_CAMERA_XO_CBCR),
 		    reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR), (unsigned)enabled);
 		if (!enabled) return DCAM_PARTIAL;
+		for (unsigned i = 0; i < sizeof(dc_ao) / sizeof(dc_ao[0]); i++) {
+			b->ao[i] = reg_rd(camcc_base, dc_ao[i]);
+			if (b->ao[i] == UINT32_MAX) return DCAM_PARTIAL;
+			if (!(b->ao[i] & 1)) {
+				b->ao_changes |= 1u << i;
+				if (!cbcr_enable(camcc_base, dc_ao[i], false)) return DCAM_PARTIAL;
+			}
+		}
+		uint32_t top = reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC);
+		uint32_t state = reg_rd(camcc_base, CAMCC_TITAN_TOP_CFG_GDSCR);
+		printf("dodge: camera Titan %#x/%#x AO %#x/%#x/%#x/%#x changed %#x\n", top, state,
+		    b->ao[0], b->ao[1], b->ao[2], b->ao[3], b->ao_changes);
+		if (top == UINT32_MAX || state == UINT32_MAX) return DCAM_PARTIAL;
 		/* Sun's CAM_BIST_MCLK_CC_SLEEP_CLK is a critical branch. */
 		b->sleep_clock = reg_rd(mclkcc_base, MCLKCC_SLEEP_CBCR);
 		b->sleep_cmd = reg_rd(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR);
@@ -333,6 +351,14 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 		}
 		if (b->sleep_root) ok = cam_native_rcg_write(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR,
 		    b->sleep_cfg, b->sleep_cmd) && ok;
+		for (unsigned n = sizeof(dc_ao) / sizeof(dc_ao[0]); n; n--) {
+			unsigned i = n - 1;
+			if (!(b->ao_changes & (1u << i))) continue;
+			uint32_t before = reg_rd(camcc_base, dc_ao[i]);
+			if (before == UINT32_MAX) { ok = false; continue; }
+			reg_wr(camcc_base, dc_ao[i], before & ~1u);
+			if (reg_rd(camcc_base, dc_ao[i]) & 1u) ok = false;
+		}
 		reg_wr(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, b->ahb);
 		reg_wr(gcc_base, GCC_CAMERA_XO_CBCR, b->xo);
 		reg_wr(gcc_base, GCC_CAMERA_AHB_CBCR, b->cam_ahb);

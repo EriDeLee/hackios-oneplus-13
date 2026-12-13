@@ -373,6 +373,16 @@ def patch_radio(kdir: Path, repo: Path):
     mhi = dev / "mhi"
     ann = dev / "annibale"
     preserve_boot_votes(ann / "annibale_rpmh.c")
+    change(ann / "annibale_qmi.c", "\tmessage = (uint16_t)(header[3] | header[4] << 8);\n\tif (type == QMI_RESPONSE) {",
+           """\tmessage = (uint16_t)(header[3] | header[4] << 8);
+\tif (type == QMI_INDICATION && node == 7 && port == 1) {
+\t\tstatic unsigned notices;
+\t\tif (notices < 16) {
+\t\t\tnotices++;
+\t\t\tos_log("dodge: Peach WLFW indication %#x length %zu\\n", (unsigned)message, length);
+\t\t}
+\t}
+\tif (type == QMI_RESPONSE) {""")
     change(ann / "annibale_apps_smmu_private.h", "#define ANNIBALE_APPS_SMMU_MAX_SMRS 128u",
            "#define ANNIBALE_APPS_SMMU_MAX_SMRS 256u")
     power(mhi / "mhi_pcie_power.c")
@@ -447,6 +457,8 @@ bt_default_address(uint8_t out[6])
     change(pci, "if (steps < 4 || !link_up)", "if (steps < 4 || !link_up || !peach_v2)")
     change(pci, '\t} else if (strcmp(last, "m3.bin") == 0) {', '''\t} else if (!strcmp(last, "tmel_peach_20.elf")) {
 \t\tfile = "tmel_peach_20.elf";
+\t} else if (!strcmp(last, "qdss_trace_config_v2.cfg")) {
+\t\tfile = "qdss_trace_config_v2.cfg";
 \t} else if (!strcmp(last, "aux_ucode.bin")) {
 \t\tfile = "aux_ucode20.elf";
 \t} else if (strcmp(last, "m3.bin") == 0) {''')
@@ -465,6 +477,9 @@ bt_default_address(uint8_t out[6])
 \t/* Never run both firmware loaders against the combo chip at once.
 \t * The survey's out path also starts Ganges if WLAN failed. */
 \tannibale_bt_start();
+\t/* The firmware and IPCR are live. Publish the radio's down link
+\t * before wifid's first interface lookup. Only the station can raise it. */
+\tannibale_lx_net_early();
 \treturn 0;""")
     change(pci, '\tPE_parse_boot_argn("pcie_pause",', '''\tuint32_t requested = 0;
 \tif (!platform_is_dodge() || !PE_parse_boot_argn("dodge_radio", &requested, sizeof(requested)) ||
@@ -626,6 +641,14 @@ def patch_qmi(kdir: Path):
     change(qmi, hook, source.read_text(encoding="utf-8") + "\n" + hook)
     anchor = "\tret = ath12k_qmi_load_bdf_qmi(ab, ATH12K_QMI_BDF_TYPE_REGDB);"
     change(qmi, anchor, "\tret = dodge_peach_tme(ab);\n\tif (ret) return ret;\n" + anchor)
+    load_aux = "\t\tret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);"
+    change(qmi, load_aux, load_aux + """
+\t\tif (ret >= 0)
+\t\t\treturn dodge_peach_config(ab);""")
+    change(qmi, "\t\t\tret = ath12k_core_qmi_firmware_ready(ab);",
+           """\t\t\tath12k_info(ab, "dodge: Peach WLFW initialized\\n");
+\t\t\tret = ath12k_core_qmi_firmware_ready(ab);
+\t\t\tath12k_info(ab, "dodge: Peach station initialization result %d\\n", ret);""")
 
 
 if __name__ == "__main__":

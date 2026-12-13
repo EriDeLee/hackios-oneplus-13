@@ -1624,6 +1624,14 @@ def stage_radio(root: VNode, directory: Path, userland: Path) -> None:
         v_put_bytes(root, f"fw/{name}", data, mode=0o600)
     if check.hexdigest() != "5b15bd95c656c27a69a5b13f18b6f428f35be738c18252bdb2c57b38427b1641":
         raise ValueError("wrong Peach/Ganges firmware or board data for OxygenOS .402")
+    # Older radio kits predate the final CNSS configuration request.
+    config = directory / "qdss_trace_config_v2.cfg"
+    if config.is_file():
+        data = config.read_bytes()
+        if hashlib.sha256(data).hexdigest() != "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889":
+            raise ValueError("wrong Peach v2 configuration for OxygenOS .402")
+        v_put_bytes(root, f"fw/{config.name}", data, mode=0o600)
+        wanted.add(config.name)
     blue = (userland / "dodge-blue").read_bytes()
     if b"OnePlus 13 Ganges 2.0" not in blue or b"kern.annibale.bt_ready" not in blue:
         raise ValueError("the radio needs the OnePlus 13 BlueTool adapter")
