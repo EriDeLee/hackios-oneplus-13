@@ -1,5 +1,17 @@
 /* Used only by the finite, opt-in RAM test helper. */
 #import <AVFAudio/AVFAudio.h>
+#import <Foundation/Foundation.h>
+
+void dodge_media_wait(unsigned ms)
+{
+	/* AVAudioSession publishes route and level changes on the main
+	 * run loop. A blocked test thread can keep reading a cached value. */
+	@autoreleasepool {
+		NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+		[[NSRunLoop currentRunLoop] runUntilDate:limit];
+		if (limit.timeIntervalSinceNow > 0) [NSThread sleepUntilDate:limit];
+	}
+}
 
 unsigned dodge_media_level(void)
 {
