@@ -1555,7 +1555,7 @@ def _stage_display_audio(root: VNode, directory: Path) -> None:
             info.get("CFPlugInTypes", {}).get("443ABAB8-E7B3-491A-B985-BEB9187030DB") != [factory]):
         raise ValueError("unexpected audio HAL factory or executable")
     for name, kind, markers in (
-        (DISPLAY_COMPAT_LIB, 6, (b"system single hole 76x160", b"app single hole 76x160", b"no island scene")),
+        (DISPLAY_COMPAT_LIB, 6, (b"system single hole 76x160", b"app single hole 76x160", b"aperture suppressed after workspace")),
         (f"{AUDIO_DRIVER}/AnnibaleAudio", 8, (b"AnnibaleAudio_Create", b"/dev/annibale-audio")),
     ):
         data = (directory / name).read_bytes()
@@ -1632,6 +1632,7 @@ def build_helper_vtree(
     display_audio_dir: Path | None = None,
     radio_firmware: Path | None = None,
     pipeline_cache: Path | None = None,
+    gesture_test: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1919,6 +1920,18 @@ def build_helper_vtree(
         if missing:
             raise ValueError(f"missing radio jobs: {missing}")
     cache_tool = userland_dist / "dodge-cache"
+    if gesture_test:
+        tool = audio / "dodge-gestures"
+        data = tool.read_bytes()
+        if (data[:16] != struct.pack("<4I", 0xfeedfacf, 0x0100000c, 0x80000002, 2) or
+                b"dodge-test:" not in data or b"dodge_gestures=1" not in data):
+            raise ValueError("missing arm64e gesture test")
+        v_put_bytes(root, "bin/dodge-gestures", data, mode=0o755)
+        label = "org.hakios.dodge.gestures"
+        job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-gestures"], "RunAtLoad": True,
+               "UserName": "mobile", "StandardErrorPath": "/dev/console"}
+        job_dicts[label + ".plist"] = job
+        v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if cache_tool.is_file():
         v_put_host_file(root, "bin/dodge-cache", cache_tool, mode=0o755)
         label = "org.hakios.dodge.pipeline-cache"
@@ -1968,13 +1981,14 @@ def main() -> int:
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
     ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
     ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest from a preceding RAM boot")
+    ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--display-audio-dir", type=Path,
                     help="Use a display-audio-only artifact with an existing userland-graphics directory")
     renamed_option(ap, "--keep-update-firmware", "--keep-update-fw", action="store_true",
                    help="Keep unused Apple /usr/standalone/update blobs")
     ap.add_argument("--zlib-level", type=int, default=6, help="zlib level for compressing uncompressed raw files (default 6)")
     args = ap.parse_args()
-    if (args.radio_firmware or args.pipeline_cache) and (args.core_jobs_only or args.target == "system"):
+    if (args.radio_firmware or args.pipeline_cache or args.gesture_test) and (args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
     if args.camera_bridge and (args.core_jobs_only or args.target == "system"):
         ap.error("--camera-bridge requires a helper build with on-demand jobs")
@@ -2007,6 +2021,7 @@ def main() -> int:
                 camera_bridge=args.camera_bridge,
                 display_audio_dir=args.display_audio_dir,
                 radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
+                gesture_test=args.gesture_test,
             )
             write_apfs_from_vtree(
                 mkapfs,

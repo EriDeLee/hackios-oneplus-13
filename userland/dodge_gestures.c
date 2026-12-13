@@ -1,0 +1,110 @@
+/* Opt-in PJZ110 RAM test. Fixed gestures only; no shell, file upload,
+ * coordinate input, or persistent jobs in a normal helper. */
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach_time.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include "annibale_input.h"
+
+static int fd;
+static mach_timebase_info_data_t tb;
+
+static void
+note(const char *name, unsigned n)
+{
+	char text[100];
+	snprintf(text, sizeof(text), "dodge-test: %s %u", name, n);
+	sysctlbyname("kern.annibale.say", NULL, NULL, text, strlen(text) + 1);
+}
+
+static bool
+send_one(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	struct annibale_touch t = {.type = type, .finger = finger, .x = x, .y = y};
+	ssize_t n;
+	do n = write(fd, &t, sizeof(t)); while (n < 0 && errno == EINTR);
+	return n == (ssize_t)sizeof(t);
+}
+
+static bool
+button(unsigned key)
+{
+	if (!send_one(ANNIBALE_BUTTON_DOWN, key, 0, 0)) return false;
+	usleep(75000);
+	return send_one(ANNIBALE_BUTTON_UP, key, 0, 0);
+}
+
+/* Position samples are 0..65535. Keep an absolute cadence and release
+ * the finger even when a motion event fails or the test runs late. */
+static bool
+swipe(int x0, int y0, int x1, int y1, unsigned samples)
+{
+	int x = x0, y = y0;
+	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
+	uint64_t began = mach_absolute_time();
+	bool ok = true;
+	for (unsigned i = 1; i <= samples; i++) {
+		uint64_t due = began + (uint64_t)i * 4000000 * tb.denom / tb.numer;
+		if (mach_wait_until(due) != KERN_SUCCESS) { ok = false; break; }
+		x = x0 + (x1 - x0) * (int)i / (int)samples;
+		y = y0 + (y1 - y0) * (int)i / (int)samples;
+		if (!send_one(ANNIBALE_TOUCH_MOVE, 0, x, y)) { ok = false; break; }
+	}
+	return send_one(ANNIBALE_TOUCH_UP, 0, x, y) && ok;
+}
+
+static bool
+run(const char *name)
+{
+	if (!strcmp(name, "volume-down")) return button(ANNIBALE_BUTTON_VOLUME_DOWN);
+	if (!strcmp(name, "volume-up")) return button(ANNIBALE_BUTTON_VOLUME_UP);
+	if (!strcmp(name, "home")) return swipe(32768, 65100, 32768, 27000, 60);
+	if (!strcmp(name, "left")) return swipe(54500, 38000, 11000, 38000, 75);
+	if (!strcmp(name, "right")) return swipe(11000, 38000, 54500, 38000, 75);
+	if (strcmp(name, "pages")) return false;
+	/* 40 page transitions in 32s. No sleeps during each 500ms drag. */
+	for (unsigned i = 0; i < 40; i++) {
+		bool back = (i & 1) != 0;
+		if (!swipe(back ? 11000 : 54500, 38000, back ? 54500 : 11000, 38000, 125)) return false;
+		usleep(300000);
+	}
+	return true;
+}
+
+int
+main(void)
+{
+	char args[1024] = {0};
+	size_t size = sizeof(args);
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || size >= sizeof(args) ||
+	    !strstr(args, "dodge_gestures=1") || !strstr(args, "dodge_ui_scale=4") ||
+	    !strstr(args, "rootdev=md0") || strstr(args, "root_apfs=") || strstr(args, "ufs=")) return 0;
+	if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom) return 1;
+	fd = open(ANNIBALE_TOUCH_DEVICE, O_WRONLY);
+	if (fd < 0) return 1;
+	unsigned long long last = 0;
+	note("ready", 1);
+	for (unsigned tick = 0; tick < 12000; tick++) {
+		char line[160] = {0}, *end = NULL;
+		size = sizeof(line);
+		usleep(100000);
+		if (sysctlbyname("kern.annibale.cmd", line, &size, NULL, 0) || size >= sizeof(line)) continue;
+		unsigned long long seq = strtoull(line, &end, 10);
+		if (!seq || seq == last) continue;
+		last = seq;
+		if (strncmp(end, " dodge-test ", 12)) continue;
+		const char *name = end + 12;
+		if (!strcmp(name, "done")) break;
+		note("begin", (unsigned)seq);
+		note(run(name) ? "complete" : "failed", (unsigned)seq);
+	}
+	close(fd);
+	note("closed", 0);
+	return 0;
+}

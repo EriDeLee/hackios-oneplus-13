@@ -1,6 +1,7 @@
 /* 23G90, V57 artwork on a 1440 x 3168 OnePlus 13, four pixels per point. */
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
@@ -14,7 +15,16 @@
 @protocol DodgeScreen <NSObject>
 - (BOOL)_isEmbeddedScreen;
 - (CGFloat)_scale;
-- (CGRect)nativeBounds;
+@end
+
+@protocol DodgeBar <NSObject>
+- (CALayer *)layer;
+- (CGRect)bounds;
+@end
+
+@protocol DodgeWorkspace <NSObject>
++ (id)sharedInstanceIfExists;
+- (id)suppressSystemApertureCompletelyWithReason:(NSString *)reason;
 @end
 
 @protocol DodgeLeaf <NSObject>
@@ -29,9 +39,10 @@ typedef CGImageRef (*Logo)(id, SEL, const char *, int, int);
 typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 
 enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
-    IslandDevice, IslandScene, IslandCurtain, IslandActivity, IslandBanner, Count };
+    IslandScene, IslandHidden, SystemLayout, AppLayout, Count };
 static IMP original[Count];
-static bool springboard, backboard;
+static bool springboard, backboard, suppress, ready;
+static unsigned shift = 10;
 
 static void
 note_once(unsigned slot, const char *what)
@@ -43,118 +54,20 @@ note_once(unsigned slot, const char *what)
 	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
-/* OxygenOS .402, android_framework_res_overlay.display.product.23893:
- * config_mainBuiltInDisplayCutout is x ±38, y 0..160 in panel pixels.
- * This is an exclusion rectangle. The panel already has the actual hole. */
-enum { PanelWidth = 1440, PanelHeight = 3168, Scale = 4, CutoutWidth = 76, BarHeight = 160 };
-typedef struct { CGFloat top, leading, bottom, trailing; } BarInsets;
-typedef BarInsets (*InsetsMethod)(id, SEL, CGFloat, BOOL);
-
-static struct bar_profile {
-	dispatch_once_t once;
-	const char *base, *name;
-	Class cls;
-	InsetsMethod insets;
-} bars[] = {
-	[SystemBar] = { .base = "STUIStatusBarVisualProvider_Split1080_Wide", .name = "DodgeSystemBar" },
-	[AppBar] = { .base = "_UIStatusBarVisualProvider_Split1080_Wide", .name = "DodgeApplicationBar" }
-};
-
-static CGFloat bar_height(id self, SEL cmd) { (void)self; (void)cmd; return (CGFloat)BarHeight / Scale; }
-static CGFloat bar_scale(id self, SEL cmd) { (void)self; (void)cmd; return Scale; }
-static CGFloat bar_width(id self, SEL cmd) { (void)self; (void)cmd; return PanelWidth; }
-static CGSize cutout_size(id self, SEL cmd)
-{
-	return (CGSize){ (CGFloat)CutoutWidth / Scale, bar_height(self, cmd) };
-}
-
-static CGRect cutout_rect(id self, SEL cmd)
-{
-	return (CGRect){ { (CGFloat)(PanelWidth - CutoutWidth) / (2 * Scale), 0 }, cutout_size(self, cmd) };
-}
-
-/* FixedSplit normally centres the left and right groups halfway to a wide
- * notch. A single round hole would put them almost a quarter-screen in. */
-static CGFloat bar_group_center(id self, SEL cmd)
-{
-	(void)self; (void)cmd;
-	return 54;
-}
-
-static BarInsets bar_insets(unsigned slot, id self, SEL cmd, CGFloat center, BOOL trailing)
-{
-	/* Keep Apple's width calculation for the battery, signal and Wi-Fi
-	 * group. Centre its 20 pt row within the portrait exclusion height. */
-	BarInsets edges = bars[slot].insets(self, cmd, center, trailing);
-	edges.top = edges.bottom = (bar_height(self, cmd) - 20) / 2;
-	return edges;
-}
-
-static BarInsets system_insets(id self, SEL cmd, CGFloat center, BOOL trailing)
-{
-	return bar_insets(SystemBar, self, cmd, center, trailing);
-}
-
-static BarInsets app_insets(id self, SEL cmd, CGFloat center, BOOL trailing)
-{
-	return bar_insets(AppBar, self, cmd, center, trailing);
-}
-
-/* Specialise the fixed layout for the internal screen only. Verify the
- * inherited ABI before adding overrides; never change the stock classes. */
-static void
-make_bar(void *context)
-{
-	struct bar_profile *bar = context;
-	Class base = objc_lookUpClass(bar->base);
-	if (!base) return;
-	const struct { bool meta; const char *sel, *type; IMP fn; } methods[] = {
-		{ true, "height", "d16@0:8", (IMP)bar_height },
-		{ true, "referenceScreenScale", "d16@0:8", (IMP)bar_scale },
-		{ true, "nativeDisplayWidth", "d16@0:8", (IMP)bar_width },
-		{ true, "notchSize", "{CGSize=dd}16@0:8", (IMP)cutout_size },
-		{ false, "notchRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", (IMP)cutout_rect },
-		{ false, "leadingCenteringEdgeInset", "d16@0:8", (IMP)bar_group_center },
-		{ false, "trailingCenteringEdgeInset", "d16@0:8", (IMP)bar_group_center },
-		{ false, "_edgeInsetsFromCenteringEdgeInset:trailing:",
-		    "{NSDirectionalEdgeInsets=dddd}28@0:8d16B24", (IMP)(bar == &bars[SystemBar] ? system_insets : app_insets) },
-	};
-	Class cls = objc_allocateClassPair(base, bar->name, 0);
-	if (!cls) return;
-	for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
-		SEL sel = sel_registerName(methods[i].sel);
-		Method m = class_getInstanceMethod(methods[i].meta ? object_getClass(base) : base, sel);
-		const char *type = m ? method_getTypeEncoding(m) : NULL;
-		if (!type || strcmp(type, methods[i].type) ||
-		    !class_addMethod(methods[i].meta ? object_getClass(cls) : cls, sel, methods[i].fn, type)) {
-			objc_disposeClassPair(cls);
-			return;
-		}
-		if (methods[i].fn == (IMP)system_insets || methods[i].fn == (IMP)app_insets)
-			bar->insets = (InsetsMethod)method_getImplementation(m);
-	}
-	bar->cls = cls;
-	objc_registerClassPair(cls);
-}
-
+/* R18: keep the original provider choice. Only a missing 1440px match
+ * needs a fallback. The stock scene must exist before workspace startup. */
 static Class
 provider(unsigned slot, id self, SEL cmd, id<DodgeScreen> screen, id info)
 {
 	Class result = ((Provider)original[slot])(self, cmd, screen, info);
-	if (![screen respondsToSelector:@selector(_isEmbeddedScreen)] ||
+	if (result || ![screen respondsToSelector:@selector(_isEmbeddedScreen)] ||
 	    ![screen respondsToSelector:@selector(_scale)] ||
-	    ![screen respondsToSelector:@selector(nativeBounds)] ||
 	    ![screen _isEmbeddedScreen] || [screen _scale] != 4) return result;
-	CGSize pixels = [screen nativeBounds].size;
-	if (pixels.width != PanelWidth || pixels.height != PanelHeight) return result;
-	struct bar_profile *bar = &bars[slot];
-	dispatch_once_f(&bar->once, bar, make_bar);
-	if (bar->cls) {
-		note_once(slot, slot == SystemBar ? "system single hole 76x160" : "app single hole 76x160");
-		return bar->cls;
-	}
-	note_once(slot, "single-hole provider unavailable");
-	return result ?: objc_lookUpClass(bar->base);
+	const char *name = slot == SystemBar ? "STUIStatusBarVisualProvider_DynamicSplitMedium" :
+	    "_UIStatusBarVisualProvider_DynamicSplitMedium";
+	result = objc_lookUpClass(name);
+	if (result) note_once(slot, name);
+	return result;
 }
 
 static Class system_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
@@ -167,26 +80,58 @@ static Class app_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
 	return provider(AppBar, self, cmd, screen, info);
 }
 
-/* 23G90 creates these two main-display scenes independently of the bar
- * provider. Both creation methods normally return early on a non-island
- * phone. Keep Live Activities on their banner path. */
-static BOOL no_island(id self, SEL cmd)
+/* The .402 exclusion is 76 x 160 px. R18 placed the status text at
+ * y=41 px. Translate the rendered row to y=81, leaving all safe-area
+ * calculations, indicator widths and status-bar input regions to UIKit. */
+static void
+layout_bar(unsigned slot, id<DodgeBar> bar, SEL cmd)
 {
-	(void)self; (void)cmd;
-	return NO;
+	((void (*)(id, SEL))original[slot])(bar, cmd);
+	if (!shift || (springboard && !ready)) return;
+	CALayer *layer = [bar layer];
+	CGSize size = [bar bounds].size;
+	if (!layer) return;
+	CATransform3D offset = CATransform3DMakeTranslation(0, shift, 0);
+	bool portrait = size.width == 360 && size.height >= 19 && size.height <= 65;
+	CATransform3D current = layer.sublayerTransform;
+	if (portrait ? !CATransform3DIsIdentity(current) : !CATransform3DEqualToTransform(current, offset)) return;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	layer.sublayerTransform = portrait ? offset : CATransform3DIdentity;
+	[CATransaction commit];
+	if (portrait) note_once(slot, slot == SystemLayout ? "system single hole 76x160" : "app single hole 76x160");
 }
 
-static BOOL use_banner(id self, SEL cmd, id item)
+static void system_layout(id self, SEL cmd) { layout_bar(SystemLayout, self, cmd); }
+static void app_layout(id self, SEL cmd) { layout_bar(AppLayout, self, cmd); }
+
+/* Retain a native suppression assertion only after the main workspace
+ * exists. Do not skip either scene or replace SBApplication capabilities. */
+static id suppression;
+static void
+after_workspace(id<DodgeWorkspace> controller, unsigned attempt)
 {
-	(void)item;
-	return no_island(self, cmd);
+	Class<DodgeWorkspace> cls = (Class<DodgeWorkspace>)objc_lookUpClass("SBMainWorkspace");
+	if (!cls || !class_getClassMethod(cls, @selector(sharedInstanceIfExists)) || ![cls sharedInstanceIfExists]) {
+		if (attempt < 80) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{ after_workspace(controller, attempt + 1); });
+		return;
+	}
+	ready = true;
+	if (!suppress || suppression) return;
+	SEL sel = @selector(suppressSystemApertureCompletelyWithReason:);
+	Method method = class_getInstanceMethod(object_getClass(controller), sel);
+	if (!method || strcmp(method_getTypeEncoding(method), "@24@0:8@16")) return;
+	suppression = [[controller suppressSystemApertureCompletelyWithReason:@"OnePlus13SingleHole"] retain];
+	if (suppression) note_once(IslandHidden, "aperture suppressed after workspace");
 }
 
 static void single_hole_scene(id self, SEL cmd, id config)
 {
-	(void)self; (void)config;
-	bool main = cmd == sel_registerName("createHighLevelWindowSceneWithDisplayConfiguration:");
-	note_once(main ? IslandScene : IslandCurtain, main ? "no island scene" : "no island curtain");
+	((void (*)(id, SEL, id))original[IslandScene])(self, cmd, config);
+	note_once(IslandScene, "native aperture scene created");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
+	    ^{ after_workspace(self, 0); });
 }
 
 static CGImageRef
@@ -256,17 +201,12 @@ image_added(const struct mach_header *header, intptr_t slide)
 	}
 	const char *bar = "visualProviderSubclassForScreen:visualProviderInfo:";
 	install(AppBar, "_UIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)app_bar);
+	install(AppLayout, "_UIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)app_layout);
 	if (!springboard) return;
 	install(SystemBar, "STUIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)system_bar);
-	install(IslandDevice, "SBApplication", true, "_deviceHasDynamicIsland", "B16@0:8", (IMP)no_island);
+	install(SystemLayout, "STUIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)system_layout);
 	install(IslandScene, "SBSystemApertureController", false, "createHighLevelWindowSceneWithDisplayConfiguration:",
 	    "v24@0:8@16", (IMP)single_hole_scene);
-	install(IslandCurtain, "SBSystemApertureController", false, "createSuperHighLevelCurtainWindowSceneWithDisplayConfiguration:",
-	    "v24@0:8@16", (IMP)single_hole_scene);
-	install(IslandActivity, "SBActivityBannerObserver", false, "_shouldShowSystemApertureUIForActivityItem:",
-	    "B24@0:8@16", (IMP)use_banner);
-	install(IslandBanner, "SBActivityBannerViewController", false, "_shouldShowSystemApertureUI",
-	    "B16@0:8", (IMP)no_island);
 	const char *layer = "makeIconLayerWithInfo:traitCollection:context:options:";
 	const char *image = "makeIconImageWithInfo:traitCollection:context:options:";
 	const char *signature = "@72@0:8{SBIconImageInfo={CGSize=dd}dd}16@48@56Q64";
@@ -291,5 +231,11 @@ dodge_display_start(void)
 	    (arg[strlen(key)] && arg[strlen(key)] != ' ')) return;
 	springboard = !strcmp(name, "SpringBoard");
 	backboard = !strcmp(name, "backboardd");
+	suppress = !strstr(args, "dodge_keep_aperture=1");
+	const char *dy = strstr(args, "dodge_status_y=");
+	if (dy) {
+		unsigned value = (unsigned)strtoul(dy + strlen("dodge_status_y="), NULL, 10);
+		if (value <= 16) shift = value;
+	}
 	_dyld_register_func_for_add_image(image_added);
 }
