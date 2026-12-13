@@ -1,6 +1,6 @@
 import unittest
 
-from gesture_timing import capture, summary
+from gesture_timing import capture, slow_frames, summary
 
 
 class TimingTests(unittest.TestCase):
@@ -37,3 +37,23 @@ class TimingTests(unittest.TestCase):
             capture(lines[:1] + labels[:-1] + lines[1:], 7, "desk-six")
         result = summary(capture(lines[:1] + labels + lines[1:], 7, "desk-six"))
         self.assertEqual((result["worst_input_late_ms"], result["max_ms"]), (9.07, 100.0))
+
+    def test_overlapping_swap_and_unrelated_frame(self):
+        lines = self.sample()
+        touches = capture(lines, 7, "desk-six")
+        early = "dodge: stages 4 1018333 1014000 1015000 1100000 1101000 1118333 1118000"
+        unrelated = "dodge: stages 6 1118333 1490000 1491100 1492000 1493000 1500000 1497000"
+        row, = slow_frames([early, unrelated], touches)
+        self.assertEqual((row["before_swap_us"], row["gpu_wait_us"], row["interval_us"]), (0, 85000, 100000))
+        for bad in ([early, early], [early.replace("1101000", "1099000")]):
+            with self.assertRaises(ValueError):
+                list(slow_frames(bad, touches))
+
+    def test_console_prefix_but_never_reconstruct_a_damaged_batch(self):
+        lines = self.sample()
+        expected = capture(lines, 7, "desk-six")
+        lines[4] = "a" + lines[4]  # R49 batch 566: "adodge: shown ..."
+        self.assertEqual(capture(lines, 7, "desk-six"), expected)
+        lines[4] = lines[4].replace(" 16667", " 16console667")
+        with self.assertRaises(ValueError):
+            capture(lines, 7, "desk-six")

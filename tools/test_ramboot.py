@@ -292,6 +292,28 @@ class ResidentKernelTests(unittest.TestCase):
                 ramboot.build_xnup_payload(self.kernel, self.root, self.folder / "bad",
                                            cmd[:-1].decode() + " " + option, memsize_hex="400000000")
 
+    def test_motion_profile_requires_a_compatible_ram_trial(self):
+        markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
+                   ramboot.DOUBLE_BUFFER_MARKER, ramboot.FRAME_SOURCE_MARKER, *ramboot.ADAPTIVE_REFRESH_MARKERS,
+                   *ramboot.DIRECT_MARKERS, b"dodge: no memory for signature blob", b"GPU recovery completed; submissions resumed")
+        self.kernel.write_bytes(b"\0".join(markers))
+        args = ("adaptive-display", 16, "--adaptive-refresh", "--direct-display")
+        with self.assertRaisesRegex(ValueError, "--gesture-test"):
+            self.build(*args, "--motion-profile")
+        with self.assertRaisesRegex(ValueError, "RAM-only helper"):
+            self.build(*args, "--gesture-test", "--gesture-timing")
+        self.root.write_bytes(b"org.hakios.dodge.gestures.plist")
+        with self.assertRaisesRegex(ValueError, "confirmed transfer"):
+            self.build(*args, "--gesture-test", "--motion-profile")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: shown \0dodge_timing")
+        plain = self.build(*args, "--gesture-test")[b"cmdline"]
+        timed = self.build(*args, "--gesture-test", "--gesture-timing")[b"cmdline"]
+        profiled = self.build(*args, "--gesture-test", "--motion-profile")[b"cmdline"]
+        self.assertNotIn(b"dodge_timing=", plain)
+        self.assertNotIn(b"xfm_log=", timed)
+        self.assertEqual(profiled.replace(b" xfm_log=1", b""), timed)
+        self.assertNotIn(b"touch_lat=", profiled)
+
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((
             ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

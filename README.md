@@ -220,13 +220,16 @@ battery ended 49.75 points from the right. On R35, the battery still had
 a 49.75-point margin in Settings and Bluetooth. On R36 the visible right
 margin fell to 21 points on the home screen but stayed at 49.75 points
 in Settings. R37 also adjusts existing constraints on reused status bars.
+On R38, the visible right margin in Settings and the Wi-Fi list was
+21 points. The clock started 19.25 points from the left edge.
 Check `trailing region right anchor` and `reused trailing region aligned`
 and measure both edges in Settings.
 
 R35 used the compact ProgressUI class with the D5x artwork at boot.
 Backboardd no longer reported `Unsupported screen class -1`. On R35 and
 R36, Preferences reported the 360-point OnBoardingKit template, nonzero
-header margins, centered text and both rows above the keyboard.
+header margins, centered text and both rows above the keyboard. The
+tester confirmed both the title layout and the password row on R36.
 
 R13 delivered both volume keys to backboardd but lacked the audio service
 and plug-in. The new helper installs `AnnibaleAudio.driver` at the target
@@ -524,6 +527,135 @@ The helper skips any command already in the mailbox on startup. It
 accepts new commands only within the first 20 minutes of uptime.
 The iOS session continues after the helper exits.
 
+### Metal and in-contact frame timing
+
+Build `macos-only` for the Metal front end, AIR and kernel together. On
+R39 both compositor processes use an interactive completion worker.
+The driver drains completions in FIFO batches, reuses binding lookups
+and caches the disabled audit state. AIR keeps small constant uploads
+with the stage and frees larger windows after the draw. GPU completion,
+writeback, surface holds and the panel transfer checks still gate reuse.
+
+R42 requests a GPU clock increase on the governor's first wake after
+touch. The request yields to outstanding work and respects the thermal
+limit. R45 indexes render pipelines by digest and handle, checks the
+full key and device on lookup, and skips event walks on command buffers
+that carry no such events.
+
+For a finite test add `--gesture-test --gesture-timing` to the direct
+display payload and build the helper with `--gesture-test`.
+Once the first home page is visible, the loader command
+`oem sh dodge-test desk-six` returns a sequence number. Wait for
+`dodge-test: complete` with that number. `dodge: shown` records confirmed
+transfer timestamps in batches of up to 16. Analyze one log snapshot
+containing the whole gesture, using the number returned for that test:
+
+```text
+python tools/gesture_timing.py LOG desk-six SEQUENCE
+python tools/gesture_timing.py LOG glide SEQUENCE --stages
+```
+
+Use `desk-six`, `control-eight` and `notices-eight` from the first home
+page. Use `library-six` from the App Library, after checking the view.
+Verify the ending view too: pulling past the top of a short App Library
+opens alphabetical search. A test in that view has a different workload.
+
+`interval_fps` measures consecutive completions within the same contact.
+`contact_fps` includes the entire time the finger was down, even when
+no frame reached the display. The first completion may belong to a
+previously submitted frame, so its delay is not touch-to-photon latency.
+Keep intervals over 90 ms and flag gestures that missed their deadlines.
+
+On R45, `--stages` shows intervals of at least 22 ms with recent input.
+`before_swap_us` is the time from the previous completed transfer until
+the next SwapEnd request, or zero if the request came earlier. Queue,
+GPU wait, launch and transfer can overlap the previous frame. Add
+`--motion-profile` for a separate diagnostic run. This enables SpringBoard
+scroll samples and up to 160 main-thread samples during slow touch events.
+
+For the longer tests, use the first five complete `pages` windows and
+the first six `glide` windows. Start on the first home page each time.
+These measurements include pauses. All rows below had zero failed
+direct transfers.
+
+| Trial | Pages FPS | Pauses ≥90 ms | Glide FPS | Pauses ≥90 ms |
+|---|---:|---:|---:|---:|
+| R34 | 112.09 | 0 | 96.59 | 30 |
+| R38 | 82.72 | 18 | 34.19 | 30 |
+| R42 | 113.04 | 0 | 98.29 | 30 |
+| R43 | 112.83 | 0 | 97.46 | 31 |
+| R44 | — | — | 97.76 | 31 |
+| R46 | — | — | 98.56 | 30 |
+| R47 | — | — | 100.45 | 30 |
+| R48 | — | — | 107.53 | 0 |
+| R49 | 112.95 | 0 | 109.83 | 0 |
+
+The extra backboardd console output fell from 1,034 lines during the
+R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
+drag contained 39 intervals of at least 90 ms. All 39 coincided with
+the home screen crossing from 360 to 356 points toward Today View.
+SpringBoard took a median 115.74 ms between those two position updates.
+The longest backboardd fence wait reported during the test was 14.31 ms.
+`glide-inner` moves the reversal 53.5 points away from that boundary
+after a 112 ms lead-in. Treat it as a separate workload.
+
+R45 presented 4,717 frames in 40.113 s (117.59 FPS) on `glide-inner`.
+The first six full windows reached 118.11 FPS with no pauses. The
+original R45 drag lost its start marker to log rollover. On R46 the
+original path produced 3,936 frames in 40.000 s (98.40 FPS). Its 39
+long gaps took 4.752 s, including 3.942 s waiting for the next SwapEnd.
+The median GPU wait on those frames was 9.74 ms.
+
+R45 main-thread samples during these reversals included Today View
+row updates, icon insertion and widget controller creation. The
+[Today adapter](userland/dodge_today.inc) leaves the visible set empty
+and asks SpringBoard to keep the last cells prefetched for 1.4 s after
+leaving the home sidebar. R47 and R48 both reached cleanup without
+a confirmed prefetch. R48 had a different widget layout, including a
+large blank widget. Its full drag still had 40 intervals of at least
+50 ms, including one over 90 ms.
+
+R49 tracked the list outside the controller's own callbacks. SpringBoard
+reported 36 visible cells before removal, a successful prefetch, reactivation
+on return and eviction after the page was left. The final Today View showed
+the same arrangement as R47. The full 40.001 s drag presented 4,358 frames
+(108.95 FPS), with 22 intervals of at least 50 ms. Two reached 90 ms:
+91.03 ms and 173.82 ms, both in the first 1.2 s. The six interior windows
+above exclude that startup period. On the 25.064 s page test 2,732 of
+2,831 intervals were under 10 ms. Neither test lost a swap.
+
+The table below uses actual in-contact intervals, followed by the
+whole-contact rate in parentheses. Only the whole-contact rate includes
+the wait from touch-down to the first completion.
+Each set started and ended on the first home page. R45 used motion
+profiling and a 171-pipeline seed. R46 onward used 208 pipelines with
+frame timing only. Repeats use the same panels in the same boot.
+
+| Trial | Six desktop swipes | Control Center | Notification Center |
+|---|---:|---:|---:|
+| R45 | 111.47 (111.42) | 70.35 (63.53) | 63.97 (54.26) |
+| R46 | — | 77.67 (60.66) | — |
+| R47 first pass | 114.35 (112.53) | 73.93 (66.37) | 58.67 (56.74) |
+| R47 repeat | — | 80.82 (74.25) | 65.32 (57.46) |
+| R48 | 115.20 (112.99) | — | — |
+| R49 first pass | 113.07 (111.79) | 71.68 (66.36) | 62.81 (53.55) |
+| R49 repeat | — | 75.54 (74.90) | 61.81 (57.82) |
+
+The R46 test helper exited during the notification run. The R47 repeat
+had 34 in-contact notification intervals of 22 ms or more with timing
+records. On 33 of those frames the presenter waited over 15 ms for
+the GPU. On R49 it still waited that long on 35 of 36 slow frames,
+with a median GPU wait of 23.34 ms across the 36. The larger pool did
+not improve the repeated notification interval rate. This is a different
+bottleneck from crossing into Today View.
+
+For reference, [K90's December 9 measurements](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/e5583d305f5ac723df5d60fedc8b79508cd31ac6/docs/analysis/2026-12-09-ui-gestures-120hz-baseline.md)
+use panel tick deltas and movement records. The OnePlus panel stops its
+transfer counter between updates. Use elapsed time here. [NX789J](https://github.com/GIT-LINCC/nx789j-hakios-ios26/tree/2399474bf91ca7bde0b535b628e609440dfd3cf6)
+reports Geekbench GPU results; the UI tests do not produce a compute score.
+
+### Idle power and the native display profile
+
 On R30 one CPU cluster stayed at 2.4 GHz for entire 30-second windows
 after the display blanked. The PJZ110 governor now limits both clusters
 to levels at or below 1.41 GHz after one second with the screen off and
@@ -567,9 +699,15 @@ idle before releasing each direct frame. `dodge: direct` counts confirmed
 presentations by source generation. Separate submissions can contain
 identical pixels. USB screenshots reflect the last idle copy during motion.
 
-The large render-target pool can retain 232 MiB while at least 1536 MiB
-is free. Smaller budgets still apply under memory pressure. Metal coalesces
-duplicate resource marks per commit and waits for a retained output fence
+On R47 a five-second Notification Center window had 275 new large
+compositor targets and 279 byte-limit evictions across GPU clients.
+R49 increases the compositor pool limit from 160 to 256 MiB in 16 MiB
+steps as available memory rises from 1,024 to 1,216 MiB. Below 1 GiB
+the existing 96, 48 and 0 MiB limits still apply. The pool only accepts
+retired buffers belonging to the same client. `dodge: target churn`
+reports cumulative allocation volume and time within each GPU window.
+
+Metal coalesces duplicate resource marks per commit and waits for a retained output fence
 only on deferred compositor work. To reuse compiled pipeline inputs with
 RAM-backed `/private/var`, run `python tools/ramboot.py collect-pipelines
 --out-dir local/return-01` after an orderly return. This saves the final
@@ -615,8 +753,7 @@ radio-kill pin setting. The firmware acknowledged the wake immediately.
 The first limited scan timed out. The next full scan returned 11 access
 points in 5.16 s, later scans reported up to 15, and iOS displayed the
 network list. R30 reproduced the list, with 8 then 12 access points on
-successive full scans. The firmware rejected two country updates. Association,
-DHCP and Internet access still need a test on a selected network.
+successive full scans. The firmware rejected two country updates.
 On R34 the first limited scan timed out. The following two full scans
 reported six and seven access points and Settings showed a network list.
 An open-network join failed with error 45 (`ENOTSUP`) before association.
@@ -658,6 +795,11 @@ During the first six seconds of a connection, Settings can use cached
 results while the radio stays on the AP's channel for DHCP. Directed,
 timed and passive requests still go to firmware. The [offline tests](tools/test_dodge_wifi.c)
 cover scan scheduling, frame routing, DHCP stages and native EAP handoff.
+On R38 the firmware address differed from the one used to publish `en0`.
+Three 24-channel list scans took 1.985, 1.971 and 1.972 seconds.
+On R42 the open network returned a DHCP offer and acknowledgment.
+iOS opened the captive portal in WebSheet. Internet access after login
+and successful enterprise authentication still need verification.
 
 ### Battery on the RAM profile
 

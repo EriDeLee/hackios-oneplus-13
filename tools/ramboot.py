@@ -122,7 +122,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     hold_surfaces: bool = False, direct_display: bool = False,
                     radio_mac: str | None = None, camera_id: bool = False,
                     battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False,
-                    gesture_test: bool = False, camera_mode_check: bool = False,
+                    gesture_test: bool = False, gesture_timing: bool = False, motion_profile: bool = False,
+                    camera_mode_check: bool = False,
                     camera_receiver_check: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
@@ -136,6 +137,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         raise ValueError("--speakers requires the shared --battery-dsp transport")
     if gesture_test and not direct_display:
         raise ValueError("--gesture-test requires the native direct display test profile")
+    if (gesture_timing or motion_profile) and not gesture_test:
+        raise ValueError("gesture timing and motion profiling require --gesture-test")
     camera_mode_check = camera_mode_check or camera_receiver_check
     if (radio_mac is not None or camera_id or camera_mode_check or battery_dsp or boot_utc is not None) and (
             window != EXTENDED_WINDOW or not display_buffering):
@@ -167,6 +170,10 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += " dodge_direct=1 fb_threads=2 outbox_mb=16 fb_pri=92"
         if gesture_test:
             cmdline += " dodge_gestures=1"
+            if gesture_timing or motion_profile:
+                cmdline += " dodge_timing=1"
+            if motion_profile:
+                cmdline += " xfm_log=1"
         if camera_id or camera_mode_check:
             cmdline += " dodge_camera_id=1"
         if camera_mode_check:
@@ -401,6 +408,8 @@ def encode_xnup_payload(
             any(arg.startswith(("ufs=", "root_apfs=")) for arg in args) or
             b"org.hakios.dodge.gestures.plist" not in helper):
         raise ValueError("gesture test needs the RAM-only helper built with --gesture-test")
+    if "dodge_timing=1" in args and (not direct or b"dodge: shown " not in kernel or b"dodge_timing" not in kernel):
+        raise ValueError("gesture timing requires a direct display kernel with confirmed transfer timestamps")
     add("kernel", kernel)
     add("ramdisk", helper)
     if cmdline:
@@ -674,6 +683,10 @@ def main() -> int:
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
         parser.add_argument("--speakers", action="store_true", help="Use the shared .402 DSP and AW88230 pair")
         parser.add_argument("--gesture-test", action="store_true", help="Enable the finite test job in a RAM-only helper")
+        parser.add_argument("--gesture-timing", action="store_true",
+                            help="Time confirmed transfers during a direct-display gesture test")
+        parser.add_argument("--motion-profile", action="store_true",
+                            help="Also sample home-screen motion and slow main-loop turns (includes --gesture-timing)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -689,7 +702,7 @@ def main() -> int:
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
              args.radio_mac is not None or args.camera_id or args.camera_mode_check or args.camera_receiver_check or
              args.battery_dsp or args.speakers or
-             args.gesture_test or args.boot_utc is not None or
+             args.gesture_test or args.gesture_timing or args.motion_profile or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
             ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
@@ -709,6 +722,7 @@ def main() -> int:
                 radio_mac=args.radio_mac, camera_id=args.camera_id, camera_mode_check=args.camera_mode_check,
                 camera_receiver_check=args.camera_receiver_check,
                 battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
+                gesture_timing=args.gesture_timing, motion_profile=args.motion_profile,
             )
 
     if args.cmd == "build-payload":

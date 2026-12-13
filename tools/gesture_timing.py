@@ -11,10 +11,14 @@ import statistics
 from display_windows import GESTURE
 
 
-SCENES = {"desk-six": 6, "library-six": 6, "notices-eight": 8, "control-eight": 8}
+SCENES = {"desk-six": 6, "library-six": 6, "notices-eight": 8, "control-eight": 8,
+          "glide": 1, "glide-inner": 1}
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")
 LATE = re.compile(r"\bdodge-test: touch-worst-us (\d+)\s*$")
-TRANSFER = re.compile(r"\bdodge: shown ((?:\d+ )+\d+)\s*$")
+# The loader appends a record atomically but may start it in the middle
+# of another CPU's console line. Require the entire numeric suffix.
+TRANSFER = re.compile(r"dodge: shown ((?:\d+ )+\d+)\s*$")
+STAGES = re.compile(r"dodge: stages ((?:\d+ ){7}\d+)\s*$")
 
 
 @dataclass(frozen=True)
@@ -100,13 +104,48 @@ def summary(touches):
     }
 
 
+def slow_frames(lines, touches, minimum_us=22000):
+    """Timings for logged long frame pairs wholly inside a contact.
+
+    The queue receives the next image while the previous scan may still
+    be active. Report time *before* the new swap only when positive.
+    The remaining stages are untrimmed, so they can overlap the prior scan.
+    """
+    pairs = {(a, b) for touch in touches for a, b in pairwise(touch.frames) if b - a >= minimum_us}
+    seen = set()
+    for line in lines:
+        match = STAGES.search(line)
+        if not match:
+            continue
+        swap, prev, submitted, entered, ready, started, end, sample = map(int, match[1].split())
+        if (prev, end) not in pairs:
+            continue
+        if (prev, end) in seen or not (0 < submitted <= entered <= ready <= started <= end and 0 < sample <= end):
+            raise ValueError("duplicate or unordered display stages")
+        seen.add((prev, end))
+        yield {
+            "swap": swap, "end_us": end, "interval_us": end - prev,
+            "before_swap_us": max(0, submitted - prev),
+            "queue_us": entered - submitted, "gpu_wait_us": ready - entered,
+            "launch_us": started - ready, "transfer_us": end - started, "input_age_us": end - sample,
+        }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("scene", choices=SCENES)
     parser.add_argument("sequence", type=int)
+    parser.add_argument("--stages", action="store_true", help="print recorded long-frame stage times (R45+)")
     args = parser.parse_args()
     with args.log.open(encoding="utf-8", errors="replace") as source:
-        sample = capture(source, args.sequence, args.scene)
+        lines = source.readlines()
+    sample = capture(lines, args.sequence, args.scene)
     for name, subset in (("all", sample), ("out", sample[::2]), ("back", sample[1::2])):
-        print(name, summary(subset))
+        if name == "all" or (len(sample) > 1 and subset):
+            print(name, summary(subset))
+    if args.stages:
+        rows = list(slow_frames(lines, sample))
+        print("stage coverage", len(rows), "of", sum(g >= 22000 for t in sample for g in t.gaps()))
+        for row in rows:
+            print(row)
