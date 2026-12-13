@@ -31,9 +31,11 @@ from dissect.apfs.cursor import Cursor
 from dissect.apfs.exception import Error as APFSError
 
 if __package__:
+    from .air_variants import variant_seeds
     from .camera_module import main_standby_program
     from .cli_compat import renamed_option
 else:
+    from air_variants import variant_seeds
     from camera_module import main_standby_program
     from cli_compat import renamed_option
 
@@ -1706,6 +1708,8 @@ def build_helper_vtree(
     main_camera_module: Path | None = None,
     profile_gpu_passes: bool = False,
     collect_ui_pipelines: bool = False,
+    record_air_variants: bool = False,
+    air_variant_logs: list[Path] | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1736,6 +1740,13 @@ def build_helper_vtree(
         raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
     if collect_ui_pipelines and not gesture_test:
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
+    if record_air_variants or air_variant_logs:
+        if not pipeline_cache or not include_on_demand_jobs:
+            raise ValueError("AIR variants require a UI pipeline cache and on-demand jobs")
+        if record_air_variants and (not gesture_test or air_variant_logs):
+            raise ValueError("record AIR variants in a separate gesture-test boot")
+        if b"DODGE_AIR_INDEX" not in (userland_dist / "libannibalemetal.dylib").read_bytes():
+            raise ValueError("AIR variants require a matching Metal build")
     audio = display_audio_dir or userland_dist
     with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
     if with_audio:
@@ -1804,6 +1815,17 @@ def build_helper_vtree(
             skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
             v_put_bytes(root, f"var/{name}", data, mode=0o600)
             print(f"[helper] seed {count} {client} pipelines", flush=True)
+        if (record_air_variants or air_variant_logs) and "SpringBoard" not in seeds:
+            raise ValueError("AIR variants require the four-client UI packet")
+        if air_variant_logs:
+            if b"\t/private/var/db/annibale-aircache\n" not in skeleton:
+                raise ValueError("missing AIR cache directory in var.skel")
+            variants = variant_seeds(seeds["SpringBoard"][0], air_variant_logs)
+            for key, data in variants.items():
+                name = f"db/annibale-aircache/{key}.air"
+                skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
+                v_put_bytes(root, f"var/{name}", data, mode=0o600)
+            print(f"[helper] seed {len(variants)} native SpringBoard AIR functions", flush=True)
         if len(skeleton) > 16383:
             raise ValueError("var.skel cannot hold a Metal pipeline seed")
     v_put_bytes(root, "etc/var.skel", skeleton, mode=0o644)
@@ -1922,6 +1944,8 @@ def build_helper_vtree(
         # Poster and widget renderers are extensions; the library handles them internally.
         if label in METAL_DISPLAY_JOBS:
             job["EnvironmentVariables"]["ANNIBALE_SB_METAL"] = "1"
+        if label == "com.apple.SpringBoard" and record_air_variants:
+            job["EnvironmentVariables"]["DODGE_AIR_INDEX"] = "1"
         if "fontservices" in label or "WebContent" in label:
             job.setdefault("EnvironmentVariables", {})["FONT_SERVICES_UNBLOCKED"] = "1"
         job.pop("_LimitLoadToDeviceTree", None)
@@ -2110,6 +2134,11 @@ def main() -> int:
     ap.add_argument("--dsp-firmware", type=Path, help="Private OxygenOS .402 ADSP files for the resident system disk")
     ap.add_argument("--speaker-profile", type=Path, help="Stock .402 ODM firmware/aw882xx_acf.bin for the helper")
     ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest or dodge-ui.harvest from a preceding RAM boot")
+    variants = ap.add_mutually_exclusive_group()
+    variants.add_argument("--record-air-variants", action="store_true",
+                          help="Record native SpringBoard specialization digests in a gesture-test log")
+    variants.add_argument("--air-variant-log", type=Path, action="append", dest="air_variant_logs",
+                          help="Match specialized AIR in the UI seed to a private training log (repeat for rolling logs)")
     ap.add_argument("--collect-ui-pipelines", action="store_true",
                     help="Export four UI pipeline caches together in a diagnostic gesture boot")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
@@ -2129,6 +2158,10 @@ def main() -> int:
         ap.error("--profile-gpu-passes requires --gesture-test")
     if args.collect_ui_pipelines and not args.gesture_test:
         ap.error("--collect-ui-pipelines requires --gesture-test")
+    if (args.record_air_variants or args.air_variant_logs) and not args.pipeline_cache:
+        ap.error("AIR variants require --pipeline-cache with a four-client UI packet")
+    if args.record_air_variants and not args.gesture_test:
+        ap.error("--record-air-variants requires --gesture-test")
     if (args.radio_firmware or args.pipeline_cache or args.gesture_test or args.speaker_profile) and (
             args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
@@ -2166,6 +2199,7 @@ def main() -> int:
                 gesture_test=args.gesture_test, speaker_profile=args.speaker_profile,
                 main_camera_module=args.main_camera_module, profile_gpu_passes=args.profile_gpu_passes,
                 collect_ui_pipelines=args.collect_ui_pipelines,
+                record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
             )
             write_apfs_from_vtree(
                 mkapfs,

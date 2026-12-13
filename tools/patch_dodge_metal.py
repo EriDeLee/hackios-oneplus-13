@@ -2,6 +2,11 @@
 from pathlib import Path
 import sys
 
+if __package__:
+    from . import patch_dodge_variants
+else:
+    import patch_dodge_variants
+
 
 def change(file: Path, old: str, new: str):
     source = file.read_text(encoding="utf-8")
@@ -14,27 +19,15 @@ def compact_stitching(driver: Path):
     """Leave graph validation enabled; walk object properties only for verbose diagnostics."""
     stitch = driver / "annibalemetal_stitch.inc"
     # R80: 3,144 recursive property prints during the original drag.
-    # rw_print takes the stream lock and flushes it once per line.
     change(stitch, "if (rw_stitch_dumps >= RW_STITCH_DUMPS) {",
            "if (!rw_log_verbose || rw_stitch_dumps >= RW_STITCH_DUMPS) {")
     change(stitch, 'rw_print("stitch: a library of %lu stitched function(s), the first %s\\n",',
            'if (rw_log_verbose) rw_print("stitch: a library of %lu stitched function(s), the first %s\\n",')
     change(driver / "annibalemetal_device.inc", "\trw_stitch_dump_linked(descriptor);",
            "\tif (rw_log_verbose) rw_stitch_dump_linked(descriptor);")
-    # Both the v2 lookup and its legacy fallback require exactly 64
-    # lowercase hexadecimal digits. No change to hash or key inputs.
-    change(stitch, "#include <CommonCrypto/CommonDigest.h>", """#include <CommonCrypto/CommonDigest.h>
-
-static void
-dodge_air_hex(char *hex, const unsigned char *digest)
-{
-\tstatic const char digits[] = "0123456789abcdef";
-\tfor (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-\t\thex[2 * i] = digits[digest[i] >> 4];
-\t\thex[2 * i + 1] = digits[digest[i] & 15];
-\t}
-\thex[CC_SHA256_DIGEST_LENGTH * 2] = '\\0';
-}""")
+    helper = Path(__file__).resolve().parents[1] / "userland/dodge_air_variants.inc"
+    anchor = "#include <CommonCrypto/CommonDigest.h>"
+    change(stitch, anchor, anchor + "\n\n" + helper.read_text(encoding="utf-8"))
     change(stitch, """\t\tfor (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
 \t\t\tsnprintf(&hex[i * 2], 3, "%02x", digest[i]);""", "\t\tdodge_air_hex(hex, digest);")
     change(stitch, """\tfor (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
@@ -1115,6 +1108,7 @@ def motion_profile(rate: Path):
 def patch(driver: Path) -> None:
     encode_faces(driver)
     compact_stitching(driver)
+    patch_dodge_variants.patch(driver, change)
     file = driver / "annibalemetal_commandbuffer_submit.inc"
     text = file.read_text(encoding="utf-8")
     first = text.index("\tfor (AnnibaleMetalWork *mark in _work)")

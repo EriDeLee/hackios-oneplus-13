@@ -613,6 +613,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R85 (graphics 85, R48 layout) | 36.26 | 13.13 | 93 | 99.31 ms |
 | R87 (graphics 86, normal layout) | 46.09 | 19.49 | 94 | 91.04 ms |
 | R89 (graphics 87, normal layout) | 44.75 | 19.40 | 100 | 107.60 ms |
+| R90 (graphics 88, R48 layout) | 45.02 | 19.49 | 97 | 74.48 ms |
+| R92 (graphics 88, normal layout) | 41.95 | 15.11 | 90 | 107.56 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -650,6 +652,7 @@ drag, with a return to the first home page between scenes.
 | R83 Notification Center | 18.49 (10) | 4.29 (1) | 232.91 ms | 73.17 ms | 61.32 |
 | R85 Notification Center | 19.43 (10) | 4.83 (1) | 206.91 ms | 89.76 ms | 62.33 |
 | R87 Notification Center | 28.09 (10) | 20.15 (1) | 49.62 ms | 253.06 ms | 61.74 |
+| R92 Notification Center | 35.11 (11) | 24.17 (2) | 49.65 ms | 242.44 ms | 66.92 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -663,6 +666,7 @@ drag, with a return to the first home page between scenes.
 | R83 Control Center | 13.55 (12) | 10.07 (2) | 99.33 ms | 227.98 ms | 73.08 |
 | R85 Control Center | 12.78 (13) | 9.67 (2) | 107.55 ms | 227.19 ms | 74.51 |
 | R87 Control Center | 13.08 (13) | 10.99 (2) | 91.05 ms | 210.34 ms | 74.69 |
+| R92 Control Center | 12.17 (13) | 7.55 (2) | 165.46 ms | 108.27 ms | 74.94 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -808,6 +812,7 @@ enters or leaves the viewport. R66 logged both prefetch and reactivation.
 | R71 | 35.84 (22) | 24.37 | 56.83 ms | 23.40 ms | 115.11 | 30/48 |
 | R78 | 35.71 (22) | 23.94 | 59.05 ms | 39.69 ms | 115.24 | 26/48 |
 | R89 | 34.85 (22) | 22.65 | 66.22 ms | 15.52 ms | 114.61 | 27/48 |
+| R90 | 36.35 (22) | 22.66 | 66.22 ms | 22.42 ms | 115.11 | 28/48 |
 
 The R66 tail averaged 14.12 ms before SwapEnd, down from 31.82 ms
 on R63. All 24 return swipes still had a gap of at least 22 ms.
@@ -993,6 +998,8 @@ The Windows and macOS host checks found at most two ULP of error for the sine in
 
 All 33 sampled wallpaper draws requested front-face culling with clockwise winding. The encoder discarded both settings. R90 passes them to the [rasterizer](userland/dodge_air_faces.inc) for triangles and triangle strips. The [host test](tools/test_dodge_air_faces.c) covers combinations with scissoring, reuse, allocation failure and unbinding before destruction. R89 supplies the visual reference: after the two scored gestures, a separate notification sequence stopped after the fifth contact to capture a settled frame.
 
+On R90, 99.9998% of RGB channel values in rows 980–3019 of the settled 1440 × 3168 wallpaper differed by at most one level from R89. The largest difference was two. The clock itself showed different times. In the R91 diagnostic boot, comparable wallpaper submissions averaged 7.65 ms at 1,100 MHz and 7.99 ms at 1,050 MHz. R92 recorded 4,584 presentations on the drag and a 40.29 FPS 1% Low on the six desktop swipes after both panels. The 13 slowest Control Center intervals averaged 64.35 ms before SwapEnd.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -1050,6 +1057,8 @@ direct transfers.
 | R85 (R48 layout) | — | — | 114.28 | 0 |
 | R87 | — | — | 116.33 | 0 |
 | R89 | — | — | 115.03 | 0 |
+| R90 (R48 layout) | — | — | 115.08 | 0 |
+| R92 | — | — | 114.64 | 2 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
@@ -1217,6 +1226,10 @@ cached; SpringBoard replayed 14 and found 108; WidgetRenderer replayed
 72 and found one. The wallpaper extension found all eight cached. No
 new render pipeline builds were recorded in SpringBoard or WidgetRenderer
 during the drag.
+
+R93 captured 12 SpringBoard main-thread samples in synchronous Metal function specialization during the first drag. Function specialization happens before the driver looks up the render pipeline. To record the native lookup and result digests, use `--record-air-variants` with `--gesture-test` and the four-client `--pipeline-cache`. Save the overlapping logs locally. This training boot is excluded from scores.
+
+For replay, pass the same UI packet and `--air-variant-log LOG` once per capture from that training boot. The builder selects up to 36 expensive specializations (2 MiB total), matching stage, length and SHA-256 to shader bytes already in the verified SpringBoard seed. It copies the matched functions directly into the helper image for Metal's existing v2 cache. Keep the logs and cache private. New or unmapped requests still go through the native compiler.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
