@@ -901,6 +901,22 @@ The builder validates all four streams before seeding each process's own
 file. The driver still compiles unrecognized keys on demand. Keep these
 device-specific shader inputs under `local/`.
 
+The R60 training boot used the normal Today layout. The first packet
+contained 208 / 108 / 13 / 8 records. After the drag and both panels it
+contained 208 / 122 / 73 / 8 (411 total, 5,626,153 bytes). WidgetRenderer
+built 60 new pipelines during the drag, taking 133.49 ms in aggregate.
+SpringBoard built seven in 57.01 ms. These times can overlap. The
+diagnostic texture readbacks observed 48 times during each of the
+R52, R55, R57 and R59 drags were absent. This was a cache collection
+run, excluded from the score table.
+
+R61 starts replay at the most recently added records in SpringBoard
+and WidgetRenderer. If a foreground request is building a pipeline, the
+replay worker moves to the next one. It checks the original module and
+graph keys before reuse. Other clients keep the native order. When
+booting with a four-client packet, the periodic exporter runs only if
+`--collect-ui-pipelines` was also requested.
+
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
 * `modem`: `image/tmel_peach_20.elf`, plus `amss20.bin`, `phy_ucode20.elf`,
