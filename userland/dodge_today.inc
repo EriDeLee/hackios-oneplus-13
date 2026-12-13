@@ -1,6 +1,11 @@
 /* 23G90: the left-of-home list discards every icon when the page leaves
  * the viewport, even during one uninterrupted drag. Keep the last screen
  * of cells in SpringBoard's own prefetch set for a short reversal. */
+@protocol DodgeControlIcon <NSObject>
+- (NSUInteger)userVisibilityStatus;
+- (void)setUserVisibilityStatus:(NSUInteger)status;
+@end
+
 @protocol DodgeTodayList <NSObject>
 - (NSInteger)cellVisibility;
 - (NSIndexSet *)visibleGridCellIndexes;
@@ -9,6 +14,9 @@
 - (NSUInteger)iconColumnsForCurrentOrientation;
 - (NSUInteger)iconRowsForCurrentOrientation;
 - (NSUInteger)numberOfDisplayedIconViews;
+- (NSUInteger)contentVisibility;
+- (id<DodgeControlIcon>)displayedIconViewForIcon:(id)icon;
+- (NSUInteger)iconViewUserVisibilityStatusForIcon:(id)icon;
 - (id)model;
 - (BOOL)isEditing;
 @end
@@ -289,6 +297,7 @@ today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
 - (BOOL)isVertical;
 - (BOOL)isEditing;
 - (BOOL)isRotating;
+- (BOOL)isScrolling;
 - (NSUInteger)iconPageCount;
 - (NSUInteger)contentVisibility;
 - (NSInteger)currentPageIndex;
@@ -351,10 +360,31 @@ home_list_active(id<DodgeTodayList> list)
 	    (pages[0] == list || pages[1] == list) && ![list isEditing] && [list model];
 }
 
+/* The current page can already refer to Today when the folder asks
+ * to hide the second Home grid. R68 recorded 39 removals of 19 views.
+ * Bridge only an existing allocation on that registered second grid.
+ * Do not extend either the visible range or the set of eligible lists. */
+static bool can_bridge;
+static bool
+home_boundary(id<DodgeTodayList> list, NSInteger mode)
+{
+	id<DodgeHomePages> root = [home_roots objectForKey:list];
+	if (!can_bridge || !root || !ready || [root isVertical] || [root isEditing] || [root isRotating] ||
+	    [list isEditing] || ![list model] || ![list numberOfDisplayedIconViews]) return false;
+	NSArray *pages = [root iconListViews];
+	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 || pages[1] != list) return false;
+	NSInteger page = [root currentPageIndex], first = [root firstIconPageIndex];
+	if (first < 0 || page < first - 1 || page > first || ![root isScrolling]) return false;
+	if (mode == 2) return [list contentVisibility] == 2;
+	return mode == 0 && [home_grids objectForKey:list] == [list prefetchedGridCellIndexes];
+}
+
 static bool
 home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
-	if (mode < 0 || mode > 2 || !home_list_active(list)) return false;
+	if (mode < 0 || mode > 2) return false;
+	bool boundary = !home_list_active(list);
+	if (boundary && !home_boundary(list, mode)) return false;
 	NSUInteger cols = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
 	if (!cols || cols > 12 || !rows || rows > 12 || cols * rows > 72) return false;
 	NSUInteger count = cols * rows;
@@ -385,11 +415,116 @@ home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *vi
 		if (!home_grids) home_grids = [[NSMapTable weakToStrongObjectsMapTable] retain];
 		[home_grids setObject:pending forKey:list];
 		note_once(HomeGridHeld, "Home adjacent grid prefetched");
+		if (boundary && [list numberOfDisplayedIconViews])
+			note_once(HomeBoundary, "Home held second grid across Today");
 	} else {
 		[home_grids removeObjectForKey:list];
 		if (accepted && held && shown.count) note_once(HomeGridReused, "Home adjacent grid reactivated");
 		if (accepted && mode == 0) note_once(HomeGridUpdate, "Home explicit full grid");
 	}
+	return true;
+}
+
+/* Control Center uses SBIconListView with a different, vertical folder.
+ * Retain at most three already displayed whole pages during a short
+ * round trip. Each hold owns only a native, non-visible set. */
+static NSMapTable *control_grids, *control_models;
+static bool can_hold_controls;
+
+static bool
+control_owns(id<DodgeTodayList> list, NSArray *ticket)
+{
+	return ticket && [list cellVisibility] == 1 && ![list visibleGridCellIndexes].count &&
+	    [list prefetchedGridCellIndexes] == ticket.firstObject;
+}
+
+static void
+forget_control(id list)
+{
+	[control_grids removeObjectForKey:list];
+	[control_models removeObjectForKey:list];
+}
+
+static bool
+control_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
+{
+	NSArray *ticket = [control_grids objectForKey:list];
+	if (ticket && (!control_owns(list, ticket) || [control_models objectForKey:list] != [list model] ||
+	    [list isEditing] || visible.count || prefetch.count || (mode != 0 && mode != 2))) {
+		forget_control(list);
+		return false;
+	}
+	if ((!ticket && mode != 2) || !ready || visible.count || prefetch.count || [list isEditing] ||
+	    ![list model]) return false;
+	NSUInteger columns = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
+	NSUInteger before = [list numberOfDisplayedIconViews];
+	if (profile_grids && before && !ticket) {
+		char line[104];
+		snprintf(line, sizeof(line), "Control grid %lux%lu mode %ld state %lu visible %lu views %lu",
+		    (unsigned long)columns, (unsigned long)rows, (long)[list cellVisibility],
+		    (unsigned long)[list contentVisibility], (unsigned long)[list visibleGridCellIndexes].count,
+		    (unsigned long)before);
+		note_once(ControlShape, line);
+	}
+	if (!columns || !rows || columns > 12 || rows > 12 || columns * rows > 96 ||
+	    !before || before > 32) {
+		if (ticket) forget_control(list);
+		return false;
+	}
+	TodayCellAction apply = (TodayCellAction)original[TodayCells];
+	if (ticket) {
+		NSIndexSet *cells = ticket.firstObject;
+		if (cells.count != columns * rows || [ticket[1] unsignedIntegerValue] != columns) {
+			forget_control(list);
+			return false;
+		}
+		if (mode == 2) return true;
+		forget_control(list);
+		apply(list, cmd, 1, cells, [NSIndexSet indexSet]);
+		if ([list cellVisibility] != 1 || ![[list visibleGridCellIndexes] isEqualToIndexSet:cells] ||
+		    [list prefetchedGridCellIndexes].count) return false;
+		/* setContentVisibility: precedes showAllIcons. The cell diff
+		 * updates image content, but only the former propagates user
+		 * status. Read each status from the now visible native list. */
+		for (id icon in [list visibleIcons]) {
+			id<DodgeControlIcon> view = [list displayedIconViewForIcon:icon];
+			if (![view isKindOfClass:objc_lookUpClass("SBIconView")]) continue;
+			NSUInteger state = [list iconViewUserVisibilityStatusForIcon:icon];
+			if ([view userVisibilityStatus] != state) [view setUserVisibilityStatus:state];
+		}
+		if ([list numberOfDisplayedIconViews] == before)
+			note_once(ControlReused, "Control page reactivated");
+		return true;
+	}
+	if ([list contentVisibility] != 2 || [list prefetchedGridCellIndexes].count || control_grids.count >= 3)
+		return false;
+	NSIndexSet *cells = [list visibleGridCellIndexes];
+	if (cells.count != columns * rows || cells.lastIndex >= cells.count) return false;
+	apply(list, cmd, 1, [NSIndexSet indexSet], cells);
+	NSIndexSet *held = [list prefetchedGridCellIndexes];
+	if ([list cellVisibility] != 1 || [list visibleGridCellIndexes].count ||
+	    ![held isEqualToIndexSet:cells] || before != [list numberOfDisplayedIconViews]) return false;
+	if (!control_grids) {
+		control_grids = [[NSMapTable weakToStrongObjectsMapTable] retain];
+		control_models = [[NSMapTable weakToWeakObjectsMapTable] retain];
+	}
+	ticket = @[held, @(columns)];
+	[control_models setObject:[list model] forKey:list];
+	[control_grids setObject:ticket forKey:list];
+	note_once(ControlHeld, "Control page prefetched");
+	/* Do not capture the list or its controls. A second hide must not
+	 * extend this deadline or retire a later hold of the same cells. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		for (id<DodgeTodayList> page in [[control_grids keyEnumerator] allObjects]) {
+			if ([control_grids objectForKey:page] != ticket) continue;
+			forget_control(page);
+			if (control_owns(page, ticket)) {
+				apply(page, cmd, 2, nil, nil);
+				note_once(ControlExpired, "Control prefetch retired");
+			}
+			break;
+		}
+	});
 	return true;
 }
 
@@ -441,6 +576,9 @@ apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 	id<DodgeToday> owner = [NSThread isMainThread] ? [today_owners objectForKey:list] : nil;
 	if (!owner && [NSThread isMainThread] && home_roots &&
 	    home_grid_cells(list, cmd, mode, visible, prefetch)) return;
+	if (!owner && can_hold_controls && [NSThread isMainThread] &&
+	    object_getClass(list) == objc_lookUpClass("CCUIIconListView") &&
+	    control_cells(list, cmd, mode, visible, prefetch)) return;
 	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) {
 		apply(list, cmd, mode, visible, prefetch);
 		return;
@@ -514,6 +652,14 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 	double start = area ? CACurrentMediaTime() : 0;
 	apply_cells(list, cmd, mode, visible, prefetch);
 	if (area) grid_sample("cells", area, start, mode, count, [list numberOfDisplayedIconViews]);
+	if (area && count && ![list numberOfDisplayedIconViews] && [home_roots objectForKey:list] && can_bridge) {
+		id<DodgeHomePages> root = [home_roots objectForKey:list];
+		char line[110];
+		snprintf(line, sizeof(line), "Home drop %ld page %ld first %ld root %lu list %lu scrolling %d",
+		    count, (long)[root currentPageIndex], (long)[root firstIconPageIndex],
+		    (unsigned long)[root contentVisibility], (unsigned long)[list contentVisibility], (int)[root isScrolling]);
+		note_once(HomeGridDrop, line);
+	}
 }
 
 @protocol DodgeHomeManager <NSObject>
@@ -721,6 +867,14 @@ install_today(void)
 	Class root = objc_lookUpClass("SBRootFolderView");
 	Class controller = objc_lookUpClass("SBRootFolderController");
 	bool view_count = today_method(list, @selector(numberOfDisplayedIconViews), "Q16@0:8");
+	bool inspect_list = view_count && today_method(list, @selector(contentVisibility), "Q16@0:8");
+	can_bridge = inspect_list && today_method(root, @selector(isScrolling), "B16@0:8");
+	Class icon = objc_lookUpClass("SBIconView");
+	can_hold_controls = inspect_list && icon &&
+	    today_method(list, @selector(displayedIconViewForIcon:), "@24@0:8@16") &&
+	    today_method(list, @selector(iconViewUserVisibilityStatusForIcon:), "Q24@0:8@16") &&
+	    today_method(icon, @selector(userVisibilityStatus), "Q16@0:8") &&
+	    today_method(icon, @selector(setUserVisibilityStatus:), "v24@0:8Q16");
 	can_prime_pair = view_count && controller && today_method(controller, @selector(rootFolderView), "@16@0:8") &&
 	    today_method(controller, @selector(isViewLoaded), "B16@0:8");
 	if (!view_count) profile_grids = false;

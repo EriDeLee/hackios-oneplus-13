@@ -50,7 +50,8 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     HomePages, StackLeaving, StackHidden, StackDecision, StackKeep, StackReturning,
     HomeEntering, HomeLeaving, HomePrefetch, HomeReused, HomeSkipped,
     LaunchChild, LaunchChildReady, HomeGridUpdate, HomeGridHeld, HomeGridReused,
-    HomeGridPrimed, HomeStackHeld, HomeStackReused, ProfileContent, ProfileStack, Count };
+    HomeGridPrimed, HomeStackHeld, HomeStackReused, ProfileContent, ProfileStack,
+    HomeBoundary, HomeGridDrop, ControlShape, ControlHeld, ControlReused, ControlExpired, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static bool profile_grids;
