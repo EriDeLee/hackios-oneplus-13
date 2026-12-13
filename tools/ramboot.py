@@ -594,15 +594,15 @@ def fetch_loader_log(loader: RamLoader, out_file: Path | None) -> str:
 def collect_pipelines(loader: RamLoader, folder: Path) -> None:
     """After an orderly return the staged log must be saved before replacing it."""
     if __package__:
-        from .build_images import pipeline_count
+        from .build_images import pipeline_seeds
     else:
-        from build_images import pipeline_count
+        from build_images import pipeline_seeds
     if loader.getvar("product") != "xnuloader" or not loader.getvar("result").startswith("returned "):
         raise RuntimeError("pipeline export requires a returned RAM boot")
     log = folder / "final.log"
-    target = folder / "backboardd.harvest"
-    if target.exists():
-        raise FileExistsError(target)
+    for name in ("backboardd.harvest", "dodge-ui.harvest"):
+        if (folder / name).exists():
+            raise FileExistsError(folder / name)
     data = loader.read_staged(2 << 20)
     if not data.rstrip().endswith(b"== END OF LOG =="):
         raise ValueError("the staged data is not the complete return log")
@@ -614,12 +614,14 @@ def collect_pipelines(loader: RamLoader, folder: Path) -> None:
     print(f"[WinUSB] Saved return log: {log}", flush=True)
     loader.command("oem recording")
     data = loader.read_staged(16 << 20)
-    count = pipeline_count(data)
+    seeds = pipeline_seeds(data)
+    target = folder / ("dodge-ui.harvest" if len(seeds) > 1 else "backboardd.harvest")
     with target.open("xb") as f:
         f.write(data)
     if target.read_bytes() != data:
         raise OSError("pipeline readback failed")
-    print(f"[WinUSB] Saved {count} pipelines: {target}, sha256={hashlib.sha256(data).hexdigest()}")
+    counts = ", ".join(f"{name}: {n}" for name, (_, n) in seeds.items())
+    print(f"[WinUSB] Saved pipelines ({counts}): {target}, sha256={hashlib.sha256(data).hexdigest()}")
 
 
 def main() -> int:

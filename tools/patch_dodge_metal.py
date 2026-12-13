@@ -116,8 +116,8 @@ def fast_submit(driver: Path):
     change(command, "#include <pthread.h>", """#include <pthread.h>
 #include <sys/qos.h>
 
-/* Preserve application-selected handler queues. Only the two system
- * compositors get interactive scheduling for the driver's own workers. */
+/* Preserve application-selected handler queues. Keep the display
+ * compositor ahead of its wallpaper and widget producers. */
 static bool
 dodge_compositor(void)
 {
@@ -131,12 +131,28 @@ dodge_compositor(void)
 \treturn interactive;
 }
 
+static bool
+dodge_ui_producer(void)
+{
+\tstatic dispatch_once_t once;
+\tstatic bool producer;
+\tdispatch_once(&once, ^{
+\t\tconst char *name = getprogname();
+\t\tproducer = name && (!strcmp(name, "WidgetRenderer_Default") ||
+\t\t    !strcmp(name, "MercuryPosterExtension"));
+\t\tif (producer) rw_print("dodge: Metal UI producer completion\\n");
+\t});
+\treturn producer;
+}
+
 static dispatch_queue_t
 dodge_serial(const char *name)
 {
 \tdispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
 \tif (dodge_compositor())
 \t\tattr = dispatch_queue_attr_make_with_qos_class(attr, QOS_CLASS_USER_INTERACTIVE, 0);
+\telse if (dodge_ui_producer())
+\t\tattr = dispatch_queue_attr_make_with_qos_class(attr, QOS_CLASS_USER_INITIATED, 0);
 \treturn dispatch_queue_create(name, attr);
 }""")
     for file, name in ((submit, "eventwait"), (completion, "handlers")):
@@ -144,7 +160,8 @@ dodge_serial(const char *name)
                f'dodge_serial("annibale.metal.{name}")')
     change(completion, '\tpthread_setname_np("annibale.metal.completion");',
            '''\tpthread_setname_np("annibale.metal.completion");
-\tif (dodge_compositor()) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);''')
+\tif (dodge_compositor()) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+\telse if (dodge_ui_producer()) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);''')
     # Drain a FIFO batch under one lock, then finish every item in order
     # outside it. Completion and shared event publication still follow EOP.
     change(completion, '''\t\titem = rw_completion_head;
@@ -172,8 +189,45 @@ dodge_serial(const char *name)
 \t\t\tfree(item);
 \t\t\titem = next;
 \t\t}''')
+    # R52, R55, R57 and R59 each read 48 diagnostic texture samples
+    # during the first drag. Do not run GPU readbacks on a normal boot.
     change(completion, 'if (!wait_failed && probe_budget < 128) {',
-           'if (!wait_failed && probe_budget < 128 && !dodge_compositor()) {')
+           'if (rw_log_verbose && !wait_failed && probe_budget < 128 && !dodge_compositor()) {')
+    change(submit, "if (commit_count <= RW_TRACE_COMMITS) {",
+           "if (rw_log_verbose && commit_count <= RW_TRACE_COMMITS) {")
+    change(submit, "\t\tcommit_progress_us = rw_now_us();\n\n\t\t/* A commit that is slow",
+           "\t\tcommit_progress_us = rw_ticks_us(work_began);\n\n\t\t/* A commit that is slow")
+    change(submit, "\t\t\tbool matched = rw_take_matched_draw(work, commit_count, work_index);",
+           "\t\t\tbool matched = rw_matched_sync() && rw_take_matched_draw(work, commit_count, work_index);")
+    # Leave the 1-second timing aggregates, slow-work reports, completion
+    # timestamps and hang detection active independently of verbose mode.
+    change(command, "rw_work_time(int kind, uint64_t began)\n{",
+           "rw_work_time(int kind, uint64_t began)\n{\n\tif (!rw_log_verbose) return;")
+    change(submit, "\t\tif (window_commits == 64) {", "\t\tif (rw_log_verbose && window_commits == 64) {")
+    change(submit, """\t\tstruct mach_timebase_info tb;
+\t\tuint64_t encode;
+
+\t\tmach_timebase_info(&tb);
+\t\tencode = encode_us;
+\t\tcommits++;
+\t\twindow_commits++;
+\t\twindow_works += [_work count];
+\t\twindow_encode += encode;""", """\t\tif (rw_log_verbose) {
+\t\t\tcommits++;
+\t\t\twindow_commits++;
+\t\t\twindow_works += [_work count];
+\t\t\twindow_encode += encode_us;
+\t\t}""")
+    change(submit, """\t\twindow_flush += (mach_absolute_time() - before) * tb.numer / tb.denom / 1000;
+\t\twindow_flushes++;
+\t\t{
+\t\t\tuint64_t flushed_us = (mach_absolute_time() - before) * tb.numer / tb.denom / 1000;""",
+           """\t\t{
+\t\t\tuint64_t flushed_us = rw_ticks_us(mach_absolute_time() - before);
+\t\t\tif (rw_log_verbose) {
+\t\t\t\twindow_flush += flushed_us;
+\t\t\t\twindow_flushes++;
+\t\t\t}""")
     # Each hint indexes the existing, mutex-protected table. Validate the
     # entire ID before trusting it; a collision takes the normal path.
     change(completion, 'static unsigned rw_completed_commit;',

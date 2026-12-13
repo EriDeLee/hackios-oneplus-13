@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import dodge_usb
 import ramboot
+from build_images import pipeline_seeds
 
 
 class LoaderPipe:
@@ -106,13 +107,17 @@ class NativeUploadTests(unittest.TestCase):
                 patch.object(Path, "write_bytes", side_effect=AssertionError("host file write")):
             return ramboot.main()
 
-    def test_pipeline_collection_preserves_return_log_before_replacing_staged_data(self):
-        log = b"previous boot\n== END OF LOG ==\n"
-        payload = struct.pack("<II", 0x48455243, 128) + bytes(116)
+    @staticmethod
+    def cache(tag=0, shape=64):
+        payload = struct.pack("<II", 0x48455243, shape + 64) + bytes([tag]) * 32 + bytes(20 + shape)
         checksum = 2166136261
         for x in payload:
             checksum = ((checksum ^ x) * 16777619) & 0xffffffff
-        data = b"ANNHARV1" + struct.pack("<II", 64, 0) + payload + struct.pack("<I", checksum)
+        return b"ANNHARV1" + struct.pack("<II", shape, 0) + payload + struct.pack("<I", checksum)
+
+    def test_pipeline_collection_preserves_return_log_before_replacing_staged_data(self):
+        log = b"previous boot\n== END OF LOG ==\n"
+        data = self.cache()
 
         def stage(command):
             self.assertEqual(command, "oem recording")
@@ -138,6 +143,27 @@ class NativeUploadTests(unittest.TestCase):
             ramboot.collect_pipelines(loader, other)
         self.assertEqual((other / "final.log").read_bytes(), log)
         self.assertFalse((other / "backboardd.harvest").exists())
+
+    def test_ui_outbox_keeps_clients_separate_and_rejects_one_bad_record(self):
+        def bundle(*parts):
+            return struct.pack("<8s4I", b"DODGEUI1", *map(len, parts)) + b"".join(parts)
+
+        caches = [self.cache(tag) for tag in range(4)]
+        data = bundle(*caches)
+        loader = Mock()
+        loader.getvar.side_effect = ["xnuloader", "returned 1 0"]
+        loader.read_staged.side_effect = [b"== END OF LOG ==\n", data]
+        ramboot.collect_pipelines(loader, self.folder)
+        self.assertFalse((self.folder / "backboardd.harvest").exists())
+        seeds = pipeline_seeds((self.folder / "dodge-ui.harvest").read_bytes())
+        names = ("backboardd", "SpringBoard", "WidgetRenderer_Default", "MercuryPosterExtension")
+        self.assertEqual(seeds, {name: (caches[i], 1) for i, name in enumerate(names)})
+        damaged = bytearray(data)
+        damaged[24 + len(caches[0]) + 30] ^= 1
+        for bad in (data[:22], data[:-1], data + b"x", bytes(damaged),
+                    bundle(caches[0], b"", *caches[2:]), bundle(*caches[:3], self.cache(3, 80))):
+            with self.assertRaises(ValueError):
+                pipeline_seeds(bad)
 
     def test_complete_stream_and_payload_in_memory(self):
         self.assertEqual(self.run_upload(), 0)

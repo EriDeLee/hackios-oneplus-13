@@ -13,6 +13,7 @@ baseline/
 *.ipsw
 *.dtb
 *.log
+*.harvest
 
 # Apple, vendor firmware & device-specific calibration (never commit)
 ipsw/

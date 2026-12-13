@@ -1668,6 +1668,29 @@ def pipeline_count(data: bytes) -> int:
     return count
 
 
+UI_PIPELINE_CLIENTS = ("backboardd", "SpringBoard", "WidgetRenderer_Default", "MercuryPosterExtension")
+
+
+def pipeline_seeds(data: bytes) -> dict[str, tuple[bytes, int]]:
+    """Read a single native cache or the fixed-order PJZ110 UI outbox."""
+    if not data.startswith(b"DODGEUI1"):
+        return {UI_PIPELINE_CLIENTS[0]: (data, pipeline_count(data))}
+    if not 24 <= len(data) <= 16 << 20:
+        raise ValueError("invalid UI pipeline packet size")
+    lengths = struct.unpack_from("<4I", data, 8)
+    if min(lengths) < 80 or 24 + sum(lengths) != len(data):
+        raise ValueError("invalid UI pipeline packet boundaries")
+    seeds = {}
+    pos = 24
+    for name, length in zip(UI_PIPELINE_CLIENTS, lengths, strict=True):
+        blob = data[pos:pos + length]
+        seeds[name] = (blob, pipeline_count(blob))
+        pos += length
+    if len({blob[8:12] for blob, _ in seeds.values()}) != 1:
+        raise ValueError("inconsistent UI pipeline shapes")
+    return seeds
+
+
 def build_helper_vtree(
     volumes: dict[str, object],
     userland_dist: Path,
@@ -1682,6 +1705,7 @@ def build_helper_vtree(
     speaker_profile: Path | None = None,
     main_camera_module: Path | None = None,
     profile_gpu_passes: bool = False,
+    collect_ui_pipelines: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1710,6 +1734,8 @@ def build_helper_vtree(
         raise ValueError("display/audio requires on-demand jobs")
     if profile_gpu_passes and not gesture_test:
         raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
+    if collect_ui_pipelines and not gesture_test:
+        raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
     audio = display_audio_dir or userland_dist
     with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
     if with_audio:
@@ -1767,16 +1793,18 @@ def build_helper_vtree(
     v_put_bytes(root, "etc/motd", b"Darwin on OnePlus 13 (dodge) Phase 1 RAM-boot\n", mode=0o644)
     skeleton = _generate_var_skel(os_vol, userland_dir)
     if pipeline_cache:
-        data = pipeline_cache.read_bytes()
-        count = pipeline_count(data)
-        name = "db/annibale-pipeharvest/backboardd.harvest"
+        if pipeline_cache.stat().st_size > 16 << 20:
+            raise ValueError("pipeline cache exceeds the loader outbox")
+        seeds = pipeline_seeds(pipeline_cache.read_bytes())
         if b"\t/private/var/db/annibale-pipeharvest\n" not in skeleton:
             raise ValueError("missing prewarm directory in var.skel")
-        skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
+        for client, (data, count) in seeds.items():
+            name = f"db/annibale-pipeharvest/{client}.harvest"
+            skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
+            v_put_bytes(root, f"var/{name}", data, mode=0o600)
+            print(f"[helper] seed {count} {client} pipelines", flush=True)
         if len(skeleton) > 16383:
             raise ValueError("var.skel cannot hold a Metal pipeline seed")
-        v_put_bytes(root, f"var/{name}", data, mode=0o600)
-        print(f"[helper] seed {count} compositor pipelines", flush=True)
     v_put_bytes(root, "etc/var.skel", skeleton, mode=0o644)
 
     sysver = plistlib.loads(os_vol.get("/System/Library/CoreServices/SystemVersion.plist").open().read())
@@ -2023,11 +2051,15 @@ def build_helper_vtree(
         # even with conditional KeepAlive. Run the finite job once.
         job_dicts[label + ".plist"] = job
         v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+    if collect_ui_pipelines and (not cache_tool.is_file() or b"dodge: staged UI pipelines" not in cache_tool.read_bytes()):
+        raise ValueError("UI pipeline export needs an updated dodge-cache helper")
     if cache_tool.is_file():
         v_put_host_file(root, "bin/dodge-cache", cache_tool, mode=0o755)
         label = "org.hakios.dodge.pipeline-cache"
         job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-cache"], "StartInterval": 60,
                "ProcessType": "Background", "StandardErrorPath": "/dev/console"}
+        if collect_ui_pipelines:
+            job["ProgramArguments"].append("--ui")
         job_dicts[label + ".plist"] = job
         v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if camera_bridge and "com.apple.cameracaptured.plist" not in job_dicts:
@@ -2074,7 +2106,9 @@ def main() -> int:
     ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
     ap.add_argument("--dsp-firmware", type=Path, help="Private OxygenOS .402 ADSP files for the resident system disk")
     ap.add_argument("--speaker-profile", type=Path, help="Stock .402 ODM firmware/aw882xx_acf.bin for the helper")
-    ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest from a preceding RAM boot")
+    ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest or dodge-ui.harvest from a preceding RAM boot")
+    ap.add_argument("--collect-ui-pipelines", action="store_true",
+                    help="Export four UI pipeline caches together in a diagnostic gesture boot")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--profile-gpu-passes", action="store_true",
                     help="Measure compositor GPU pass durations in a diagnostic gesture test")
@@ -2090,6 +2124,8 @@ def main() -> int:
         ap.error("--main-camera-module belongs to the helper")
     if args.profile_gpu_passes and not args.gesture_test:
         ap.error("--profile-gpu-passes requires --gesture-test")
+    if args.collect_ui_pipelines and not args.gesture_test:
+        ap.error("--collect-ui-pipelines requires --gesture-test")
     if (args.radio_firmware or args.pipeline_cache or args.gesture_test or args.speaker_profile) and (
             args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
@@ -2126,6 +2162,7 @@ def main() -> int:
                 radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
                 gesture_test=args.gesture_test, speaker_profile=args.speaker_profile,
                 main_camera_module=args.main_camera_module, profile_gpu_passes=args.profile_gpu_passes,
+                collect_ui_pipelines=args.collect_ui_pipelines,
             )
             write_apfs_from_vtree(
                 mkapfs,
