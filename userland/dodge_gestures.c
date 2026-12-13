@@ -65,6 +65,7 @@ swipe(int x0, int y0, int x1, int y1, unsigned samples)
 
 static unsigned completed_buffers;
 extern int dodge_media_session(int active);
+extern unsigned dodge_media_level(void);
 
 static void
 playback_done(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer)
@@ -114,12 +115,21 @@ play_queue(void)
 	note("audio-start", (unsigned)status);
 	bool ok = false;
 	if (!status) {
+		usleep(500000);
+		unsigned before = dodge_media_level();
+		note("level-before", before);
+		bool lower = before >= 625;
+		ok = before <= 10000 && button(lower ? ANNIBALE_BUTTON_VOLUME_DOWN : ANNIBALE_BUTTON_VOLUME_UP);
+		usleep(520000);
+		note("level-changed", dodge_media_level());
+		if (ok) ok = button(lower ? ANNIBALE_BUTTON_VOLUME_UP : ANNIBALE_BUTTON_VOLUME_DOWN);
+		usleep(450000);
+		note("level-after", dodge_media_level());
 		usleep(650000);
-		ok = button(ANNIBALE_BUTTON_VOLUME_DOWN);
-		usleep(640000);
-		if (ok) ok = button(ANNIBALE_BUTTON_VOLUME_UP);
-		usleep(750000);
+		unsigned complete = __atomic_load_n(&completed_buffers, __ATOMIC_ACQUIRE);
+		note("audio-played", complete);
 		status = AudioQueueStop(queue, true);
+		ok = ok && complete == 8;
 	}
 	unsigned completed = __atomic_load_n(&completed_buffers, __ATOMIC_ACQUIRE);
 	OSStatus disposed = AudioQueueDispose(queue, true);
