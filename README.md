@@ -886,6 +886,21 @@ down from 24.82 ms on R74. The normal-layout R78 drag presented
 turn and startup stalls remain part of the score. R78 also finished
 `desk-48` and the separate, unscored Control Center visual check.
 
+In the R79 diagnostic boot, seven hidden Today widgets had no scene.
+The native background prewarm call created none. The first entry
+still took 28.55 ms to update content. Notification Center spent
+67.36 of its initial 91.82 ms of preparation in `viewWillAppear:`.
+Control Center's first presentation took 117.83 ms. R80 removes the
+ineffective prewarm call.
+
+R80 tests a narrower Gallium framebuffer for the window server.
+It keeps both original Metal attachments and their references.
+An untouched private FP16 target can stay out of the tile layout
+when a clear only names BGRA8 or when the shader and blend state
+prove that only BGRA8 is used. A later use of the second attachment
+takes the normal framebuffer barrier and rebinds both. The pass then
+stays wide until the logical attachments change.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
