@@ -1,91 +1,78 @@
 /* 23G90 UIKit / SystemStatusUI. Use UIKit types for the ABI, but do not
  * make the early progress process load UIKit to resolve class symbols. */
-@protocol DodgeRegions <NSObject>
-- (id)regions;
-- (UIView *)contentView;
+@protocol DodgeAxis <NSObject>
+- (NSInteger)alignment;
+- (id)dynamicHidingDelegate;
 @end
 
-static char moved_layer_key, moved_delta_key, keyboard_key, adjusting_key;
+@protocol DodgeProvider <NSObject>
+- (UILayoutGuide *)mainRegionsLayoutGuide;
+@end
 
-static void
-restore_trailing(UIView *bar)
+@protocol DodgeAnchor <NSObject>
+- (NSLayoutXAxisAnchor *)trailingAnchor;
+@end
+
+static char keyboard_key, adjusting_key;
+
+/* 23G90 DynamicSplit uses alignment 3 for the clock and 4 for the
+ * trailing group. SquishyLayout pins a new guide to both ends of the
+ * actual items, then centers that guide in the region. Replace just the
+ * last equality before activation. The full-width main guide ends at
+ * the screen edge. Adding Wi-Fi must grow the group toward the hole. */
+typedef NSArray *(*AxisLayout)(id, SEL, NSArray *, id, id, NSInteger);
+
+static NSArray *
+status_constraints(unsigned slot, id<DodgeAxis> layout, SEL cmd, NSArray *items,
+    id guides, id container, NSInteger axis)
 {
-	CALayer *target = objc_getAssociatedObject(bar, &moved_layer_key);
-	if (!target) return;
-	CGFloat previous = [objc_getAssociatedObject(bar, &moved_delta_key) doubleValue];
-	if (CATransform3DEqualToTransform(target.transform, CATransform3DMakeTranslation(previous, 0, 0))) {
-		[CATransaction begin];
-		[CATransaction setDisableActions:YES];
-		target.transform = CATransform3DIdentity;
-		[CATransaction commit];
+	NSArray *native = ((AxisLayout)original[slot])(layout, cmd, items, guides, container, axis);
+	if (axis != 0 || !container || !items.count || ![native isKindOfClass:[NSArray class]] ||
+	    ![layout respondsToSelector:@selector(alignment)] || [layout alignment] != 4 ||
+	    ![layout respondsToSelector:@selector(dynamicHidingDelegate)]) return native;
+	id<DodgeProvider> provider = [layout dynamicHidingDelegate];
+	Class split = objc_lookUpClass(slot == SystemBattery ? "STUIStatusBarVisualProvider_DynamicSplit" :
+	    "_UIStatusBarVisualProvider_DynamicSplit");
+	if (!split || ![provider isKindOfClass:split] ||
+	    ![provider respondsToSelector:@selector(mainRegionsLayoutGuide)]) return native;
+	UILayoutGuide *main = [provider mainRegionsLayoutGuide];
+	if (!main || !main.owningView) return native;
+	CGFloat width = CGRectGetWidth(main.owningView.bounds);
+	if (width > 0 && width != 360) return native;
+	NSUInteger center = NSNotFound;
+	id<DodgeAnchor> group = nil;
+	for (NSUInteger i = 0; i < native.count; i++) {
+		NSLayoutConstraint *rule = native[i];
+		if (rule.firstAttribute != NSLayoutAttributeCenterX || rule.secondAttribute != NSLayoutAttributeCenterX ||
+		    rule.secondItem != container || rule.relation != NSLayoutRelationEqual || rule.multiplier != 1 ||
+		    rule.active) continue;
+		if (center != NSNotFound) return native;
+		center = i;
+		group = rule.firstItem;
 	}
-	objc_setAssociatedObject(bar, &moved_layer_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	objc_setAssociatedObject(bar, &moved_delta_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	if (![group respondsToSelector:@selector(trailingAnchor)]) return native;
+	bool leading = false, trailing = false;
+	for (NSLayoutConstraint *rule in native) {
+		if (rule.firstItem != group || rule.relation != NSLayoutRelationEqual || rule.multiplier != 1 ||
+		    rule.firstAttribute != rule.secondAttribute) continue;
+		if (rule.firstAttribute == NSLayoutAttributeLeading) leading = true;
+		if (rule.firstAttribute == NSLayoutAttributeTrailing) trailing = true;
+	}
+	if (!leading || !trailing) return native;
+	NSLayoutConstraint *edge = [[group trailingAnchor] constraintEqualToAnchor:main.trailingAnchor constant:-20];
+	edge.priority = [(NSLayoutConstraint *)native[center] priority];
+	NSMutableArray *updated = [NSMutableArray arrayWithArray:native];
+	updated[center] = edge;
+	note_once(slot, "trailing region right anchor 20 pt");
+	return updated;
 }
 
-static UIView *
-find_battery(UIView *view, unsigned depth)
-{
-	if (!view || !depth || view.hidden || view.alpha < 0.01) return nil;
-	const char *cls = object_getClassName(view);
-	if (!strcmp(cls, "STUIStatusBarBatteryView") || !strcmp(cls, "_UIStatusBarBatteryView") ||
-	    !strcmp(cls, "STUIStatusBarStaticBatteryView") || !strcmp(cls, "_UIStatusBarStaticBatteryView") ||
-	    !strcmp(cls, "_UIBatteryView")) return view;
-	for (UIView *child in view.subviews) {
-		UIView *battery = find_battery(child, depth - 1);
-		if (battery) return battery;
-	}
-	return nil;
-}
-
-/* R34 measured 20 pt before the clock but 49.75 after the battery.
- * Measure the actual trailing group on every layout: adding Wi-Fi or
- * changing the battery style must not push an indicator off the panel. */
-static void
-place_trailing(UIView *bar, unsigned slot)
-{
-	UIView *battery = find_battery(bar, 12);
-	if (!battery) return;
-	CGRect icon = [bar convertRect:battery.bounds fromView:battery];
-	CGFloat right = CGRectGetMaxX(icon);
-	if (!(right >= 280 && right <= 340 && CGRectGetWidth(icon) >= 12 && CGRectGetWidth(icon) <= 48)) return;
-	id regions = [bar respondsToSelector:@selector(regions)] ? [(id<DodgeRegions>)bar regions] : nil;
-	if ([regions isKindOfClass:[NSDictionary class]]) regions = [regions allValues];
-	if (![regions isKindOfClass:[NSArray class]]) regions = nil;
-	UIView *group = nil;
-	for (id<DodgeRegions> region in regions) {
-		if (![region respondsToSelector:@selector(contentView)]) continue;
-		UIView *view = [region contentView];
-		if (!view || view == bar || view == battery || ![battery isDescendantOfView:view]) continue;
-		if (CGRectGetMinX([bar convertRect:view.bounds fromView:view]) >= 190) group = view;
-	}
-	/* A region may be backed by a layout guide, with no content view.
-	 * In that case use the largest trailing-only ancestor of the icon. */
-	if (!group) {
-		for (UIView *v = battery.superview; v && v != bar; v = v.superview) {
-			CGRect frame = [bar convertRect:v.bounds fromView:v];
-			if (CGRectGetMinX(frame) < 190) break;
-			if (CGRectGetWidth(frame) >= CGRectGetWidth(icon)) group = v;
-		}
-	}
-	if (!group || !CATransform3DIsIdentity(group.layer.transform)) return;
-	CGFloat dx = floor((CGRectGetWidth(bar.bounds) - 20 - right) * 4) / 4;
-	if (dx < 0.5 || dx > 40) return;
-	/* Other visible items in the group can extend beyond the battery. */
-	for (UIView *child in group.subviews) {
-		if (child.hidden || child.alpha < 0.01) continue;
-		CGRect rect = [bar convertRect:child.bounds fromView:child];
-		if (CGRectGetMaxX(rect) > right && CGRectGetWidth(rect) < CGRectGetWidth(group.bounds))
-			dx = MIN(dx, CGRectGetWidth(bar.bounds) - 16 - CGRectGetMaxX(rect));
-	}
-	if (dx < 0.5) return;
-	group.layer.transform = CATransform3DMakeTranslation(dx, 0, 0);
-	objc_setAssociatedObject(bar, &moved_layer_key, group.layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	objc_setAssociatedObject(bar, &moved_delta_key, @(dx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	char text[96];
-	snprintf(text, sizeof(text), "trailing region right %.2f shift %.2f pt", (double)right, (double)dx);
-	note_once(slot, text);
-}
+#define AXIS_ENTRY(fn, slot) \
+	static NSArray *fn(id layout, SEL cmd, NSArray *items, id guides, id container, NSInteger axis) \
+	{ return status_constraints(slot, layout, cmd, items, guides, container, axis); }
+AXIS_ENTRY(system_constraints, SystemBattery)
+AXIS_ENTRY(app_constraints, AppBattery)
+#undef AXIS_ENTRY
 
 /* OBDevice's screen-class switch has no case for this 4x panel. Ask
  * the same framework for the width-specific template instead. */

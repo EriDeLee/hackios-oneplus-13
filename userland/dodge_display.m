@@ -45,7 +45,7 @@ typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 
 enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
     IslandScene, IslandHidden, SystemLayout, AppLayout, SystemBattery, AppBattery,
-    ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, Count };
+    ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, JoinReady, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static unsigned shift = 10;
@@ -92,7 +92,6 @@ static Class app_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
 static void
 layout_bar(unsigned slot, UIView *bar, SEL cmd)
 {
-	restore_trailing(bar);
 	((void (*)(id, SEL))original[slot])(bar, cmd);
 	if (springboard && !ready) return;
 	CALayer *layer = [bar layer];
@@ -104,7 +103,6 @@ layout_bar(unsigned slot, UIView *bar, SEL cmd)
 	if (!CATransform3DIsIdentity(current) && !CATransform3DEqualToTransform(current, offset)) return;
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
-	if (portrait) place_trailing(bar, slot == SystemLayout ? SystemBattery : AppBattery);
 	CATransform3D next = portrait ? offset : CATransform3DIdentity;
 	if (!CATransform3DEqualToTransform(current, next)) layer.sublayerTransform = next;
 	[CATransaction commit];
@@ -222,8 +220,12 @@ image_added(const struct mach_header *header, intptr_t slide)
 		return;
 	}
 	const char *bar = "visualProviderSubclassForScreen:visualProviderInfo:";
+	const char *axis = "constraintsForDisplayItems:layoutGuides:inContainerItem:axis:";
+	const char *axis_type = "@48@0:8@16@24@32q40";
 	install(AppBar, "_UIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)app_bar);
 	install(AppLayout, "_UIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)app_layout);
+	install(AppBattery, "_UIStatusBarRegionAxisSquishyLayout", false, axis, axis_type, (IMP)app_constraints);
+	install(SystemBattery, "STUIStatusBarRegionAxisSquishyLayout", false, axis, axis_type, (IMP)system_constraints);
 	install(ScreenTemplate, "OBDevice", false, "templateType", "Q16@0:8", (IMP)screen_template);
 	if (preferences) {
 		install(JoinInsets, "OBBaseWelcomeController", false, "insetsForTemplateType:",
@@ -231,6 +233,8 @@ image_added(const struct mach_header *header, intptr_t slide)
 		install(JoinHeader, "WFOtherNetworkViewController", false, "viewDidLoad", "v16@0:8", (IMP)join_header);
 		install(JoinLayout, "OBTableWelcomeController", false, "viewDidLayoutSubviews", "v16@0:8", (IMP)join_layout);
 		install(JoinKeyboard, "WFOtherNetworkViewController", false, "keyboardShown:", "v24@0:8@16", (IMP)join_keyboard);
+		if (original[ScreenTemplate] && original[JoinInsets] && original[JoinHeader] &&
+		    original[JoinLayout] && original[JoinKeyboard]) note_once(JoinReady, "Wi-Fi sheet adapters ready");
 	}
 	if (!springboard) return;
 	install(SystemBar, "STUIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)system_bar);

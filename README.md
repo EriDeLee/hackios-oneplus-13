@@ -216,12 +216,15 @@ portrait status row down 10 points on the 360-point layout. Check
 `aperture suppressed after workspace`.
 
 In R34 Settings, the clock started 20 points from the left edge and the
-battery ended 49.75 points from the right. R35 targets a 20-point margin
-by moving the battery group after layout. Check `trailing region right`
-in both SpringBoard and Preferences, then compare the visible margins.
-For an unknown screen class, ProgressUI uses the compact D5x artwork and
-OnBoardingKit selects its 360-point template. In the Wi-Fi sheet, check
-the title margins and both input rows with the keyboard open.
+battery ended 49.75 points from the right. On R35, the battery still had
+a 49.75-point margin in Settings and Bluetooth. The next trial replaces
+the group's centering constraint with a 20-point trailing margin. Check
+`trailing region right anchor` and measure both edges in Settings.
+
+R35 used the compact ProgressUI class with the D5x artwork at boot.
+Backboardd no longer reported `Unsupported screen class -1`. For the Wi-Fi
+sheet, check the 360-point OnBoardingKit template, header margins and both
+input rows with the keyboard open.
 
 R13 delivered both volume keys to backboardd but lacked the audio service
 and plug-in. The new helper installs `AnnibaleAudio.driver` at the target

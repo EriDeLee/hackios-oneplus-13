@@ -220,7 +220,7 @@ run(const char *name)
 	if (!strcmp(name, "bluetooth-pane")) return tap(120, 400);
 	if (!strcmp(name, "playback")) return playback();
 	if (!strcmp(name, "pcm-check")) return pcm_check();
-	if (!strcmp(name, "back")) return swipe(12, 31000, 49000, 31000, 65);
+	if (!strcmp(name, "back")) return tap(37, 60);
 	if (!strcmp(name, "volume-down")) return button(ANNIBALE_BUTTON_VOLUME_DOWN);
 	if (!strcmp(name, "volume-up")) return button(ANNIBALE_BUTTON_VOLUME_UP);
 	if (!strcmp(name, "home")) return swipe(32768, 65100, 32768, 27000, 60);
