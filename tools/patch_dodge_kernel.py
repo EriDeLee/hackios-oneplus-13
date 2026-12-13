@@ -317,9 +317,26 @@ dodgeTargetBand(uint64_t size)
 /* Display-only counters, protected by gGPULock. */
 static struct {
 \tuint32_t hits, made, rounded, exact_retry;
-\tuint32_t hit_band[8], new_band[8], redirected, low_budget;
+\tuint32_t hit_band[8], new_band[8], redirected, low_budget, ordinary;
 \tuint64_t extra, slowest, making, allocated, peak_budget;
 } dodgeTargets;
+
+/* A static stock of sizes can displace the active working set. R85
+ * requested just two bands on the Home drag but preserved launch-time
+ * scratch sizes until expiry. Only protect a recently requested band
+ * during a real multi-size sweep, local to this client. */
+static bool
+dodgeTargetSweep(const uint64_t *last, unsigned victimBand, uint64_t now)
+{
+\tuint64_t age;
+\tnanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &age);
+\tunsigned recent = 0;
+\tfor (unsigned i = 0; i < 7; i++) {
+\t\tif (last[i] && last[i] <= now && now - last[i] <= age) recent++;
+\t\telse if (i == victimBand) return false;
+\t}
+\treturn victimBand < 7 && recent >= 4;
+}
 
 /* Prefer evicting a redundant capacity, oldest first. Keep up to
  * two of the largest members per band while there is room. The seven
@@ -364,8 +381,9 @@ dodgeTargetReport(void)
 \t    (unsigned long long)(dodgeTargets.peak_budget >> 20));
 \tconst uint32_t *h = dodgeTargets.hit_band, *m = dodgeTargets.new_band;
 \tIOLog("dodge: target bands hits %u/%u/%u/%u/%u/%u/%u/%u new %u/%u/%u/%u/%u/%u/%u/%u "
-\t    "redirected %u low budget %u\\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-\t    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], dodgeTargets.redirected, dodgeTargets.low_budget);
+\t    "redirected %u low budget %u ordinary age %u\\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+\t    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], dodgeTargets.redirected, dodgeTargets.low_budget,
+\t    dodgeTargets.ordinary);
 \tdodgeTargets = {};
 }""",
     )
@@ -382,17 +400,25 @@ dodgeTargetReport(void)
 \t\t\t\tdodgeTargets.low_budget++;
 \t\t\t} else if (victim && victim->flags == flags && dodgeTargetBand(victim->size) < 7 &&
 \t\t\t    dodgeTargetBand(size) < 7) {
-\t\t\t\tgpu_kept *extra = dodgeRedundantTarget(fKept, flags, budget);
-\t\t\t\tif (extra && extra != victim) {
-\t\t\t\t\tvictim = extra;
-\t\t\t\t\tdodgeTargets.redirected++;
+\t\t\t\tif (dodgeTargetSweep(fDodgeDemand, dodgeTargetBand(victim->size), mach_absolute_time())) {
+\t\t\t\t\tgpu_kept *extra = dodgeRedundantTarget(fKept, flags, budget);
+\t\t\t\t\tif (extra && extra != victim) {
+\t\t\t\t\t\tvictim = extra;
+\t\t\t\t\t\tdodgeTargets.redirected++;
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\tdodgeTargets.ordinary++;
 \t\t\t\t}
 \t\t\t}
 \t\t}""")
     replace_once(
         memory,
         "\tstruct gpu_kept * found = NULL;\n\tuint64_t old;",
-        """\t/* A reap can evict the matching idle target we are about to use.
+        """\tif (fDodgeDisplayClient && size >= DODGE_LARGE_TARGET) {
+\t\tunsigned band = dodgeTargetBand(size);
+\t\tif (band < 7) fDodgeDemand[band] = mach_absolute_time();
+\t}
+\t/* A reap can evict the matching idle target we are about to use.
 \t * Keep the normal expiry, best-fit selection and flag checks below. */
 \tif (size >= DODGE_LARGE_TARGET && fLeftCount && platform_is_dodge()) {
 \t\tbool cached = false;
@@ -522,12 +548,14 @@ def patch_runtime_diagnostics(xfiles: Path, repo_root: Path) -> None:
         iokit / "AnnibaleGPU.cpp", "\tuint64_t                fBufferBytes;",
         """\tuint64_t                fBufferBytes;
 \tuint32_t                fDodgePeakBand;
+\tuint64_t                fDodgeDemand[7];
 \tbool                    fDodgeDisplayClient;
 \tvoid noteDodgePeak(void);""",
     )
     replace_once(iokit / "AnnibaleGPU.cpp", "\tfPid = proc_selfpid();",
                  """\tfPid = proc_selfpid();
 \tfDodgePeakBand = 1;
+\tbzero(fDodgeDemand, sizeof(fDodgeDemand));
 \tchar clientName[32] = {};
 \tproc_selfname(clientName, sizeof(clientName));
 \tfDodgeDisplayClient = platform_is_dodge() && !strcmp(clientName, "backboardd");""")

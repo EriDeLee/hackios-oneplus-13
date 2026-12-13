@@ -818,6 +818,40 @@ static bool launch_attempted;
 static NSHashTable *home_managers;
 static unsigned visibility_generation;
 
+/* The panel is created hidden before Home. Let its existing tree finish
+ * any pending layout during the same one-time idle opportunity as Home.
+ * Do not load another panel, attach views or begin presentation. */
+@protocol DodgePanel <NSObject>
+- (NSUInteger)presentationState;
+- (BOOL)isActive;
+- (UIView *)viewIfLoaded;
+@end
+
+static NSHashTable *loaded_panels;
+
+static void
+control_loaded(id panel, SEL cmd)
+{
+	((TodayAction)original[ControlLoaded])(panel, cmd);
+	if (![NSThread isMainThread] || launch_attempted) return;
+	if (!loaded_panels) loaded_panels = [[NSHashTable weakObjectsHashTable] retain];
+	[loaded_panels addObject:panel];
+}
+
+static void
+prime_hidden_panel(void)
+{
+	if (loaded_panels.count != 1) return;
+	id<DodgePanel> panel = [loaded_panels anyObject];
+	UIView *root = [panel viewIfLoaded];
+	if (!root || !root.hidden || [panel isActive] || [panel presentationState] ||
+	    root.bounds.size.width != 360 || root.bounds.size.height != 792) return;
+	double start = CACurrentMediaTime();
+	[root layoutIfNeeded];
+	note_once(ControlLayout, "Control hidden layout checked");
+	if (profile_grids) grid_sample("hidden", "control", start, 0, 0, 0);
+}
+
 /* R73: covering Home with Notification Center retired the adjacent
  * grid. Wait for a settled foreground Home, coalescing short reveals.
  * Only restore the hidden second grid, never replay the Today boot. */
@@ -876,6 +910,7 @@ prime_home(id<DodgeHomeManager> manager, id root)
 		return;
 	}
 	prime_home_pair(root, false);
+	prime_hidden_panel();
 	id<DodgeToday> today = [manager leadingTodayViewController];
 	if (![today isKindOfClass:objc_lookUpClass("SBHTodayViewController")] ||
 	    [today location] != 1 || [today isEditing] || ![today listModel]) {
@@ -1014,7 +1049,7 @@ profile_pages(id pages, SEL cmd)
 	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
-static unsigned panel_depth;
+#include "dodge_panel_times.inc"
 
 static id
 profile_panel(id panel, SEL cmd, BOOL animated, BOOL interactive)
@@ -1024,20 +1059,22 @@ profile_panel(id panel, SEL cmd, BOOL animated, BOOL interactive)
 	if (![NSThread isMainThread]) return begin(panel, cmd, animated, interactive);
 	double start = CACurrentMediaTime();
 	id result;
-	panel_depth++;
+	PanelTimes local = {0}, *previous = panel_times;
+	panel_times = &local;
 	@try {
 		result = begin(panel, cmd, animated, interactive);
 	} @finally {
-		panel_depth--;
+		panel_times = previous;
 	}
 	grid_sample("begin", "control", start, interactive, 0, 0);
+	if (interactive && !previous) report_panel(&local, start);
 	return result;
 }
 
 static void
 profile_animation(id runner, SEL cmd, id batch, id done)
 {
-	double start = [NSThread isMainThread] && panel_depth ? CACurrentMediaTime() : 0;
+	double start = [NSThread isMainThread] && panel_times ? CACurrentMediaTime() : 0;
 	((void (*)(id, SEL, id, id))original[ProfileAnimation])(runner, cmd, batch, done);
 	if (start) grid_sample("animation", "control", start, 0, 0, 0);
 }
@@ -1045,7 +1082,7 @@ profile_animation(id runner, SEL cmd, id batch, id done)
 static void
 profile_panel_state(id panel, SEL cmd, NSUInteger state)
 {
-	double start = [NSThread isMainThread] && panel_depth ? CACurrentMediaTime() : 0;
+	double start = [NSThread isMainThread] && panel_times ? CACurrentMediaTime() : 0;
 	((void (*)(id, SEL, NSUInteger))original[ProfilePanelState])(panel, cmd, state);
 	if (start) grid_sample("state", "control", start, state, 0, 0);
 }
@@ -1069,9 +1106,21 @@ profile_cover_setup(id manager, SEL cmd)
 static void
 profile_appearance(id controller, SEL cmd, BOOL animated)
 {
-	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
-	((StackAppearance)original[ProfileAppearance])(controller, cmd, animated);
-	if (start) grid_sample("appearance", "cover", start, animated, 0, 0);
+	StackAppearance appear = (StackAppearance)original[ProfileAppearance];
+	if (![NSThread isMainThread]) {
+		appear(controller, cmd, animated);
+		return;
+	}
+	PanelTimes local = {.cover = true}, *previous = panel_times;
+	double start = CACurrentMediaTime();
+	panel_times = &local;
+	@try {
+		appear(controller, cmd, animated);
+	} @finally {
+		panel_times = previous;
+	}
+	grid_sample("appearance", "cover", start, animated, 0, 0);
+	if (!previous) report_panel(&local, start);
 }
 
 static void
@@ -1123,7 +1172,15 @@ home_pages(id<DodgeHomePages> folder, SEL cmd)
 static void
 install_today(void)
 {
+	if (!original[ControlLoaded]) {
+		Class panel = objc_lookUpClass("CCUIMainViewController");
+		if (panel && today_method(panel, @selector(presentationState), "Q16@0:8") &&
+		    today_method(panel, @selector(isActive), "B16@0:8") &&
+		    today_method(panel, @selector(viewIfLoaded), "@16@0:8"))
+			install(ControlLoaded, "CCUIMainViewController", false, "viewDidLoad", "v16@0:8", (IMP)control_loaded);
+	}
 	if (profile_grids) {
+		install_panel_times();
 		install(ProfilePanel, "CCUIMainViewController", false, "_beginPresentationAnimated:interactive:",
 		    "@24@0:8B16B20", (IMP)profile_panel);
 		install(ProfileActive, "CCUIMainViewController", false, "_becomeActive", "v16@0:8", (IMP)profile_active);
