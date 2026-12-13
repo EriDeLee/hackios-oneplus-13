@@ -10,6 +10,52 @@ def change(file: Path, old: str, new: str):
     file.write_text(source.replace(old, new), encoding="utf-8")
 
 
+def compact_stitching(driver: Path):
+    """Leave graph validation enabled; walk object properties only for verbose diagnostics."""
+    stitch = driver / "annibalemetal_stitch.inc"
+    # R80: 3,144 recursive property prints during the original drag.
+    # rw_print takes the stream lock and flushes it once per line.
+    change(stitch, "if (rw_stitch_dumps >= RW_STITCH_DUMPS) {",
+           "if (!rw_log_verbose || rw_stitch_dumps >= RW_STITCH_DUMPS) {")
+    change(stitch, 'rw_print("stitch: a library of %lu stitched function(s), the first %s\\n",',
+           'if (rw_log_verbose) rw_print("stitch: a library of %lu stitched function(s), the first %s\\n",')
+    change(driver / "annibalemetal_device.inc", "\trw_stitch_dump_linked(descriptor);",
+           "\tif (rw_log_verbose) rw_stitch_dump_linked(descriptor);")
+    # Both the v2 lookup and its legacy fallback require exactly 64
+    # lowercase hexadecimal digits. No change to hash or key inputs.
+    change(stitch, "#include <CommonCrypto/CommonDigest.h>", """#include <CommonCrypto/CommonDigest.h>
+
+static void
+dodge_air_hex(char *hex, const unsigned char *digest)
+{
+\tstatic const char digits[] = "0123456789abcdef";
+\tfor (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+\t\thex[2 * i] = digits[digest[i] >> 4];
+\t\thex[2 * i + 1] = digits[digest[i] & 15];
+\t}
+\thex[CC_SHA256_DIGEST_LENGTH * 2] = '\\0';
+}""")
+    change(stitch, """\t\tfor (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+\t\t\tsnprintf(&hex[i * 2], 3, "%02x", digest[i]);""", "\t\tdodge_air_hex(hex, digest);")
+    change(stitch, """\tfor (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+\t\tsnprintf(&hex[i * 2], 3, "%02x", digest[i]);
+\t}
+\thex[CC_SHA256_DIGEST_LENGTH * 2] = '\\0';""", "\tdodge_air_hex(hex, digest);")
+    change(stitch, "\tNSMutableArray *all = [NSMutableArray array];\n\tunsigned n = 0;",
+           """\tif (!linked) return 0;
+\tNSArray *functions = [linked functions], *privateFunctions = [linked privateFunctions];
+\tif (![functions count] && ![privateFunctions count]) return 0;
+\tNSMutableArray *all = [NSMutableArray arrayWithCapacity:[functions count] + [privateFunctions count]];
+\tunsigned n = 0;""")
+    change(stitch, """\tif ([linked functions] != nil) {
+\t\t[all addObjectsFromArray:[linked functions]];
+\t}
+\tif ([linked privateFunctions] != nil) {
+\t\t[all addObjectsFromArray:[linked privateFunctions]];
+\t}""", """\tif (functions) [all addObjectsFromArray:functions];
+\tif (privateFunctions) [all addObjectsFromArray:privateFunctions];""")
+
+
 def index_render_cache(driver: Path):
     cache = driver / "annibalemetal_pipecache.inc"
     index = Path(__file__).resolve().parents[1] / "userland/dodge_pipe_index.inc"
@@ -487,9 +533,11 @@ def bind_used_colors(air: Path):
     clear = air / "air_metal_clear.inc"
     change(private, "   struct pipe_framebuffer_state fb;", """   struct pipe_framebuffer_state fb;
    bool dodge_single_bound;""")
-    change(private, "   bool software;", "   bool software, dodge_window_server;")
+    change(private, "   bool software;", "   bool software, dodge_window_server, dodge_layout_profile;")
     change(air / "air_metal.c", "   device->software = software;", """   device->software = software;
-   device->dodge_window_server = !software && getprogname() && !strcmp(getprogname(), "backboardd");""")
+   device->dodge_window_server = !software && getprogname() && !strcmp(getprogname(), "backboardd");
+   const char *layout_trace = device->dodge_window_server ? getenv("ANNIBALE_PASS_TIMES") : NULL;
+   device->dodge_layout_profile = layout_trace && !strcmp(layout_trace, "1");""")
     change(air / "air_metal_reflect_vertex.inc", "   bool dodge_unused_second;",
            "   bool dodge_unused_second, dodge_primary_output;")
     change(air / "air_metal_render_create.inc", "   out.vertex_attribute_count = render->vstate.count;",
@@ -522,7 +570,11 @@ dodge_primary_layout(struct rwa_device *device, const struct rwa_draw *draw,
        (draw->resolve && (draw->resolve[0] || draw->resolve[1])) ||
        (draw->discard & 0x200u) || !draw->color[0] || !draw->color[1]) return false;
    const struct rwa_texture *second = draw->color[1];
-   if (!second->dodge_needs_zero || second->imported || second->storage_owner ||
+   /* A cached full-size attachment has already been initialized. It is
+    * still unused by a proven primary-only draw. Widening takes the
+    * ordinary barrier and preserves its prior contents, not a new clear. */
+   if ((!second->dodge_needs_zero && (fb->width != 1440 || fb->height != 3168)) ||
+       !second->has_res_templ || second->imported || second->storage_owner ||
        second->chroma || second->backing || second->device != device ||
        draw->color[0]->device != device || draw->color[0]->res == second->res ||
        fb->cbufs[0].format != PIPE_FORMAT_B8G8R8A8_UNORM ||
@@ -542,8 +594,27 @@ dodge_primary_layout(struct rwa_device *device, const struct rwa_draw *draw,
 /* Render-pass clears run without a pipeline or shader bindings. */""")
     change(clear, "   state_framebuffer(device, &fb);",
            "   state_framebuffer(device, &fb, mask == 1 && dodge_primary_layout(device, draw, &fb));")
-    change(draw, "   state_framebuffer(device, &fb);", """   state_framebuffer(device, &fb, render->dodge_primary_output && fragment_cso == render->fs_cso &&
-                     dodge_primary_layout(device, draw, &fb));""")
+    change(draw, "   state_framebuffer(device, &fb);", r"""   bool primary_shader = render->dodge_primary_output && fragment_cso == render->fs_cso;
+   bool primary_layout = primary_shader && dodge_primary_layout(device, draw, &fb);
+   state_framebuffer(device, &fb, primary_layout);
+   if (device->dodge_layout_profile && fb.width == 1440 && fb.height == 3168 && fb.nr_cbufs == 2) {
+      static unsigned total, masked, shader, eligible, bound, used, fp16, shared, views;
+      masked += render->dodge_unused_second;
+      shader += primary_shader;
+      eligible += primary_layout;
+      bound += device->bound.dodge_single_bound;
+      if (draw->color[1]) {
+         used += !draw->color[1]->dodge_needs_zero;
+         fp16 += fb.cbufs[1].format == PIPE_FORMAT_R16G16B16A16_FLOAT;
+         shared += draw->color[1]->imported;
+         views += draw->color[1]->storage_owner != NULL;
+      }
+      if (++total == 8192) {
+         printf("dodge: AIR native 8192 masked %u shader %u eligible %u bound %u initialized %u fp16 %u imported %u views %u\n",
+                masked, shader, eligible, bound, used, fp16, shared, views);
+         total = masked = shader = eligible = bound = used = fp16 = shared = views = 0;
+      }
+   }""")
     change(state, "state_framebuffer(struct rwa_device *device, const struct pipe_framebuffer_state *fb)",
            "state_framebuffer(struct rwa_device *device, const struct pipe_framebuffer_state *fb, bool primary)")
     # A later draw can use the second target. Take the same barrier and
@@ -850,6 +921,7 @@ def motion_profile(rate: Path):
 
 
 def patch(driver: Path) -> None:
+    compact_stitching(driver)
     file = driver / "annibalemetal_commandbuffer_submit.inc"
     text = file.read_text(encoding="utf-8")
     first = text.index("\tfor (AnnibaleMetalWork *mark in _work)")
