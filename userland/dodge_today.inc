@@ -5,6 +5,7 @@
 - (NSInteger)cellVisibility;
 - (NSIndexSet *)visibleGridCellIndexes;
 - (NSIndexSet *)prefetchedGridCellIndexes;
+- (NSArray *)visibleIcons;
 @end
 
 @protocol DodgeToday <NSObject>
@@ -18,12 +19,22 @@ typedef void (*TodayAction)(id, SEL);
 typedef void (*TodayUpdateAction)(id, SEL, id);
 typedef void (*TodayCellAction)(id, SEL, NSInteger, NSIndexSet *, NSIndexSet *);
 static char today_key;
-static id<DodgeTodayList> today_list;
+static NSMapTable *today_owners;
 
 static bool
 home_sidebar(id<DodgeToday> controller)
 {
 	return ready && [controller location] == 1 && [controller isViewLoaded] && ![controller isEditing];
+}
+
+/* Row removal can come from the folder's visibility pass, outside the
+ * Today controller's stack. Keep neither the controller nor its list alive. */
+static void
+remember_today(id<DodgeToday> controller, id<DodgeTodayList> list)
+{
+	if (!list || !home_sidebar(controller) || [controller rootIconListView] != list) return;
+	if (!today_owners) today_owners = [[NSMapTable weakToWeakObjectsMapTable] retain];
+	if ([today_owners objectForKey:list] != controller) [today_owners setObject:controller forKey:list];
 }
 
 static void
@@ -32,20 +43,11 @@ today_cleanup(id<DodgeToday> controller, SEL cmd)
 	TodayAction clean = (TodayAction)original[TodayCleanup];
 	/* Location 1 is left of Home. Cover Sheet has a different owner (2).
 	 * Never load a view just to optimize its disappearance. */
-	if (![NSThread isMainThread] || !home_sidebar(controller)) {
-		clean(controller, cmd);
-		return;
+	if ([NSThread isMainThread] && home_sidebar(controller)) {
+		remember_today(controller, [controller rootIconListView]);
+		note_once(TodayCleanup, "Today home list cleanup");
 	}
-	id<DodgeTodayList> saved = today_list;
-	today_list = [controller rootIconListView];
-	if (today_list) note_once(TodayCleanup, "Today home list cleanup");
-	@try {
-		/* Includes cancelling touch assertions, ending child appearances,
-		 * suspending row updates, and finally the list's hideAllIcons. */
-		clean(controller, cmd);
-	} @finally {
-		today_list = saved;
-	}
+	clean(controller, cmd);
 }
 
 /* The visible rectangle can become empty before viewDidDisappear.
@@ -54,24 +56,16 @@ static void
 today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
 {
 	TodayUpdateAction update = (TodayUpdateAction)original[TodayUpdate];
-	if (![NSThread isMainThread] || !home_sidebar(controller) || [controller rootIconListView] != list) {
-		update(controller, cmd, list);
-		return;
-	}
-	id<DodgeTodayList> saved = today_list;
-	today_list = list;
-	@try {
-		update(controller, cmd, list);
-	} @finally {
-		today_list = saved;
-	}
+	if ([NSThread isMainThread]) remember_today(controller, list);
+	update(controller, cmd, list);
 }
 
 static void
 today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
 	TodayCellAction apply = (TodayCellAction)original[TodayCells];
-	if (![NSThread isMainThread] || list != today_list) {
+	id<DodgeToday> owner = [NSThread isMainThread] ? [today_owners objectForKey:list] : nil;
+	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) {
 		apply(list, cmd, mode, visible, prefetch);
 		return;
 	}
@@ -90,12 +84,21 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 	}
 	NSIndexSet *cells = [list visibleGridCellIndexes];
 	NSIndexSet *pending = [list prefetchedGridCellIndexes];
+	static bool counted;
+	if (!counted && (cells.count || pending.count)) {
+		counted = true;
+		char line[96];
+		snprintf(line, sizeof(line), "Today release mode %ld old %ld visible %lu pending %lu",
+		    (long)mode, (long)[list cellVisibility], (unsigned long)cells.count, (unsigned long)pending.count);
+		note_once(TodayUpdate, line);
+	}
 	if (ticket && !cells.count && pending == ticket.firstObject && [list cellVisibility] == 1) {
 		/* The later cleanup is the same disappearance. Don't extend it. */
 		apply(list, cmd, 1, [NSIndexSet indexSet], pending);
 		return;
 	}
-	if (![cells isKindOfClass:[NSIndexSet class]] || !cells.count || cells.count > 256 || pending.count) {
+	if (![cells isKindOfClass:[NSIndexSet class]] || !cells.count || pending.count ||
+	    (cells.count > 256 && (cells.count > 4096 || [list visibleIcons].count > 24))) {
 		apply(list, cmd, mode, visible, prefetch);
 		return;
 	}
@@ -136,6 +139,7 @@ install_today(void)
 	    !today_method(today, @selector(isViewLoaded), "B16@0:8") ||
 	    !today_method(today, @selector(isEditing), "B16@0:8") ||
 	    !today_method(list, @selector(cellVisibility), "q16@0:8") ||
+	    !today_method(list, @selector(visibleIcons), "@16@0:8") ||
 	    !today_method(list, @selector(visibleGridCellIndexes), "@16@0:8") ||
 	    !today_method(list, @selector(prefetchedGridCellIndexes), "@16@0:8")) return;
 	install(TodayCells, "SBIconListView", false, "setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:",

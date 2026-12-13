@@ -267,14 +267,14 @@ dodgeKeptBudget(bool displayClient)
 {
 \tif (!platform_is_dodge()) return GPU_KEPT_BYTES;
 \tuint64_t available = (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE;
-\t/* R10 frequently alternates 35.7 and 27.6 MiB render targets.
-\t * Allow a second pair only in backboardd while at least 1 GiB
-\t * is available. No pages are allocated just to fill the pool. */
-\t/* Leave the lower thresholds alone. R13: 153-159 MiB kept with
-\t * misses costing up to 67 ms. Two additional native blur targets
-\t * fit only while more than 1.5 GiB of actual VM remains available. */
-\tif (displayClient && available >= (1536ull << 20)) return 232ull << 20;
-\tif (displayClient && available >= (1024ull << 20)) return 160ull << 20;
+\t/* R47: 279 byte-cap evictions in five seconds of Notification
+\t * Center while backboardd was on the 160 MiB tier. Reuse at most
+\t * half the headroom above 1 GiB, in 16 MiB steps, up to the
+\t * original per-client limit. No speculative allocations. */
+\tif (displayClient && available >= (1024ull << 20)) {
+\t\tuint64_t steps = (available - (1024ull << 20)) >> 25;
+\t\treturn steps >= 6 ? GPU_KEPT_BYTES : (160ull << 20) + (steps << 24);
+\t}
 \tif (available < (384ull << 20)) return 0;
 \treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
 }
@@ -288,14 +288,16 @@ dodgeTargetCapacity(uint64_t bytes, bool displayClient)
 {
 \tif (!displayClient || !gGPUKeep || bytes < DODGE_LARGE_TARGET ||
 \t    bytes > (36ull << 20) || dodgeKeptBudget(true) < (160ull << 20)) return bytes;
-\tuint64_t step = bytes < (16ull << 20) ? 512ull << 10 : 1ull << 20;
+\t/* Full native floating-point attachments vary around 35 MiB. */
+\tuint64_t step = bytes < (16ull << 20) ? 512ull << 10 :
+\t    bytes < (32ull << 20) ? 1ull << 20 : 2ull << 20;
 \treturn (bytes + step - 1) & ~(step - 1);
 }
 
 /* Display-only counters, protected by gGPULock. */
 static struct {
 \tuint32_t hits, made, rounded, exact_retry;
-\tuint64_t extra, slowest;
+\tuint64_t extra, slowest, making, allocated;
 } dodgeTargets;
 
 static void
@@ -308,6 +310,10 @@ dodgeTargetReport(void)
 \t    "%llu KiB padding allocated, slowest %llu us\\n", dodgeTargets.hits, dodgeTargets.made,
 \t    dodgeTargets.rounded, dodgeTargets.exact_retry, (unsigned long long)(dodgeTargets.extra >> 10),
 \t    (unsigned long long)(ns / 1000));
+\tabsolutetime_to_nanoseconds(dodgeTargets.making, &ns);
+\tIOLog("dodge: target churn %llu MiB created in %llu us, reuse budget %llu MiB\\n",
+\t    (unsigned long long)(dodgeTargets.allocated >> 20), (unsigned long long)(ns / 1000),
+\t    (unsigned long long)(dodgeKeptBudget(true) >> 20));
 \tdodgeTargets = {};
 }""",
     )
@@ -421,6 +427,8 @@ dodgeTargetReport(void)
 \t\t\tdodgeTargets.rounded += size != requested;
 \t\t\tdodgeTargets.exact_retry += size != capacity;
 \t\t\tdodgeTargets.extra += size - requested;
+\t\t\tdodgeTargets.making += cost;
+\t\t\tdodgeTargets.allocated += size;
 \t\t\tif (cost > dodgeTargets.slowest) dodgeTargets.slowest = cost;
 \t\t}""")
     submit = memory.with_name("AnnibaleGPUSubmit.inc")
