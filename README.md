@@ -599,6 +599,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R61 (builds 69 + 71, normal layout) | 30.63 | 14.38 | 84 | 182.15 ms |
 | R62 (builds 69 + 72) | 28.13 | 12.58 | 84 | 190.40 ms |
 | R63 (display 73) | 33.36 | 17.76 | 89 | 99.38 ms |
+| R65 (display 74, R48 layout) | 29.14 | 11.62 | 79 | 173.83 ms |
+| R66 (display 75, normal layout) | 33.11 | 17.32 | 99 | 91.07 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -762,6 +764,26 @@ the longest position update interval starting at the resting page
 offset on 22 of 24 outbound and all 24 return gestures. Median intervals
 were 28.30 and 44.72 ms respectively. R64 is not a scored run.
 
+R65 intercepted a full hide of the adjacent Home page. It confirmed
+prefetch but not reuse. R66 tracks both root lists beyond the initial
+visibility callback. It splits each grid into the visible cells and the
+remaining prefetched cells, including when the original request shows
+the entire page. The allocated set can then stay constant as the page
+enters or leaves the viewport. R66 logged both prefetch and reactivation.
+
+| `desk-48` after the drag | 1% Low (samples) | 0.1% Low | Max interval | Max down to first completion | Contact FPS | Contacts with a gap ≥22 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| R63 | 20.93 (21) | 18.93 | 57.96 ms | 24.76 ms | 107.90 | 47/48 |
+| R65 | 20.91 (21) | 17.15 | 59.03 ms | 53.54 ms | 107.14 | 48/48 |
+| R66 | 33.22 (22) | 30.18 | 33.14 ms | 55.24 ms | 114.79 | 37/48 |
+
+The R66 tail averaged 14.12 ms before SwapEnd, down from 31.82 ms
+on R63. All 24 return swipes still had a gap of at least 22 ms.
+R66's drag had 4,494 presentations. Its first two gaps over 50 ms
+started 48.76 and 1,000.67 ms after touch-down. On R66 the hidden
+Today stack received a request to prepare a child, but there was no
+confirmation of an attached child at startup. R65 had no such request.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -805,6 +827,8 @@ direct transfers.
 | R61 | — | — | 112.17 | 0 |
 | R62 | — | — | 113.07 | 0 |
 | R63 | — | — | 112.59 | 1 |
+| R65 (R48 layout) | — | — | 111.56 | 1 |
+| R66 | — | — | 113.02 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
