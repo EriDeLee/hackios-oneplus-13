@@ -606,6 +606,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R71 (display 77, normal layout) | 31.40 | 10.41 | 93 | 182.10 ms |
 | R72 (graphics 78, normal layout) | 36.94 | 17.69 | 93 | 107.61 ms |
 | R74 (graphics 79, normal layout) | 37.36 | 18.87 | 97 | 91.06 ms |
+| R77 (display 81, R48 layout) | 44.30 | 18.17 | 94 | 82.73 ms |
+| R78 (display 81, normal layout) | 42.33 | 16.33 | 89 | 99.32 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -638,6 +640,7 @@ drag, with a return to the first home page between scenes.
 | R70 Notification Center | 19.12 (10) | 4.83 (1) | 206.97 ms | 74.89 ms | 62.35 |
 | R72 Notification Center | 36.28 (11) | 26.82 (2) | 41.40 ms | 253.84 ms | 63.17 |
 | R74 Notification Center | 18.84 (11) | 6.36 (2) | 240.02 ms | 72.64 ms | 62.99 |
+| R77 Notification Center | 28.74 (10) | 20.13 (1) | 49.67 ms | 243.73 ms | 61.02 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -646,6 +649,7 @@ drag, with a return to the first home page between scenes.
 | R70 Control Center | 14.60 (13) | 10.84 (2) | 92.27 ms | 219.29 ms | 74.52 |
 | R72 Control Center | 14.66 (13) | 10.07 (2) | 107.58 ms | 226.35 ms | 76.43 |
 | R74 Control Center | 14.12 (13) | 6.53 (2) | 215.14 ms | 104.85 ms | 76.61 |
+| R77 Control Center | 13.20 (13) | 6.53 (2) | 215.20 ms | 108.90 ms | 76.19 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -789,6 +793,7 @@ enters or leaves the viewport. R66 logged both prefetch and reactivation.
 | R66 | 33.22 (22) | 30.18 | 33.14 ms | 55.24 ms | 114.79 | 37/48 |
 | R67 | 37.90 (22) | 30.20 | 33.12 ms | 43.83 ms | 115.55 | 28/48 |
 | R71 | 35.84 (22) | 24.37 | 56.83 ms | 23.40 ms | 115.11 | 30/48 |
+| R78 | 35.71 (22) | 23.94 | 59.05 ms | 39.69 ms | 115.24 | 26/48 |
 
 The R66 tail averaged 14.12 ms before SwapEnd, down from 31.82 ms
 on R63. All 24 return swipes still had a gap of at least 22 ms.
@@ -863,6 +868,24 @@ Control Center logs matched a complete single capture for all 1,288
 presentations and 404 in-contact stage records of 12 ms or longer.
 The subsequent `desk-six` recorded 27.87 FPS 1% Low on three samples.
 
+R75 kept both previously loaded Home grids while resting on Today
+and restored the hidden neighbor when Home settled after an overlay.
+On returning from Today, the 16-view and 19-view updates took 17.03
+and 5.93 ms, down from 51.24 and 32.03 ms in the R69 trace. The first
+Control Center presentation took 119.20 ms on the main thread. The
+module activation walk took 0.74 ms of that. R75 and R76 were diagnostic
+boots, excluded from the score tables.
+
+R76 used the widget host's synchronous batch for each existing scene.
+Across the 39 later Today entries, median content update time fell from
+10.77 to 5.62 ms. The first entry still took 31.12 ms and used no
+batches. R77 and R78 both confirmed batching without tracing. The
+median longest interval on the 38 repeat turns was 16.58 ms on each,
+down from 24.82 ms on R74. The normal-layout R78 drag presented
+4,594 frames in 40.001 s, but the worst second fell to 89. The first
+turn and startup stalls remain part of the score. R78 also finished
+`desk-48` and the separate, unscored Control Center visual check.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -913,6 +936,8 @@ direct transfers.
 | R71 | — | — | 115.59 | 0 |
 | R72 | — | — | 114.76 | 0 |
 | R74 | — | — | 114.67 | 0 |
+| R77 (R48 layout) | — | — | 115.94 | 0 |
+| R78 | — | — | 114.84 | 1 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
