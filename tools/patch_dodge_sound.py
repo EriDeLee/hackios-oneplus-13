@@ -32,6 +32,77 @@ uint32_t dodge_speaker_monitor(bool);
 void dodge_speaker_stop(void);
 void dodge_speaker_quiesce(void);""")
     change(amp, "static uint32_t probe_level;", "")
+    # R33: one unacknowledged SYSST read immediately after AMPPD
+    # release stopped the sink. Distinguish NACK after an idle STOP
+    # from a busy bus, an unreadable control or an actual fault word.
+    change(amp, """register_read(uint8_t address, uint8_t reg, uint16_t *value)
+{
+\tbool answered;""", """register_read_once(uint8_t address, uint8_t reg, uint16_t *value, bool *nack)
+{
+\tbool answered;
+\tif (nack) *nack = false;""")
+    change(amp, """\ti2c_stop();
+\tbus_give_back();
+\treturn answered;
+}
+
+static bool
+register_write(""", """\ti2c_stop();
+\tif (nack && !answered) *nack = level(PIN_SCL) && level(PIN_SDA);
+\tbus_give_back();
+\treturn answered;
+}
+
+static bool
+register_read(uint8_t address, uint8_t reg, uint16_t *value)
+{
+\treturn register_read_once(address, reg, value, NULL);
+}
+
+static bool
+register_write(""")
+    change(amp, """bool
+dodge_speaker_start(void)
+{""", """/* Only during the muted startup poll. A valid status, including any
+ * reported fault, is final. Never repeat a write or a read-clear IRQ. */
+static bool
+dodge_muted_status(struct amplifier *a, uint16_t *status, bool *retried)
+{
+\tbool nack;
+\tif (register_read_once(a->address, AW_SYSST, status, &nack)) return true;
+\tif (!nack || *retried || leaving || broken || !a->prepared || !a->started) return false;
+\t*retried = true;
+\tspin_us(100);
+\tuint16_t control = 0;
+\tif (!register_read(a->address, AW_SYSCTRL, &control) || control != 0xf340) return false;
+\tbool ok = register_read(a->address, AW_SYSST, status);
+\tsay("speaker: muted status retry slot %u answered %u\\n", a->device, (unsigned)ok);
+\treturn ok;
+}
+
+bool
+dodge_speaker_start(void)
+{""")
+    change(amp, """\t\t\tif ((status & SYSST_PLL_CHECK) == SYSST_PLL_CHECK) {""",
+           """\t\t\tif (status & (SYSST_FAULTS & ~SYSST_NOCLKS)) {
+\t\t\t\tpower_down_now("fault before amplifier enable");
+\t\t\t\treturn false;
+\t\t\t}
+\t\t\tif ((status & SYSST_PLL_CHECK) == SYSST_PLL_CHECK) {""")
+    change(amp, """\t\twait_ms(1);
+\t\tfor (tries = 0; tries < STATUS_TRIES; tries++) {""",
+           """\t\twait_ms(1);
+\t\tbool retried = false;
+\t\tfor (tries = 0; tries < STATUS_TRIES; tries++) {""")
+    change(amp, """\t\t\tif (faulty(a, &status)) {
+\t\t\t\tbreak;
+\t\t\t}
+\t\t\tif ((status & SYSST_CHECK) == SYSST_CHECK) {""", """\t\t\tif (!dodge_muted_status(a, &status, &retried)) {
+\t\t\t\tpower_down_now("muted status unavailable");
+\t\t\t\treturn false;
+\t\t\t}
+\t\t\tif (status & SYSST_FAULTS) break;
+\t\t\tif ((status & SYSST_CHECK) == SYSST_CHECK) {""")
     # 5D0D overlay 5: sound-channel 0 at 34, 1 at 35.
     change(amp, '0x35, .device = 0, .where = "0x35, slot 0"', '0x34, .device = 0, .where = "0x34, slot 0"')
     change(amp, '0x34, .device = 1, .where = "0x34, slot 1"', '0x35, .device = 1, .where = "0x35, slot 1"')
@@ -53,6 +124,11 @@ void dodge_speaker_quiesce(void);""")
            "\t\t\t\treturn false;")
     change(amp, "\tif (!get(a, AW_SYSST, status)) {\n\t\treturn true;",
            "\tif (!get(a, AW_SYSST, status)) {\n\t\t*status = 0xffff;\n\t\treturn true;")
+    change(amp, """\t\tsay("speaker: the amplifier %s: 0x04 <- %#06x, reads %#06x\\n", a->where, value, after);
+\t\ta->started = false;""", """\t\tsay("speaker: the amplifier %s: 0x04 <- %#06x, reads %#06x\\n", a->where, value, after);
+\t\tuint16_t down = SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE;
+\t\ta->started = after == 0xffff || (after & down) != down;
+\t\tif (a->started) say("speaker: slot %u shutdown not confirmed\\n", a->device);""")
     change(amp, "\t\tif (faulty(a, &status)) {\n\t\t\tsay(\"speaker: the amplifier %s: status %#06x\\n\", a->where, status);",
            """\t\tif (faulty(a, &status)) {
 \t\t\tif (!status) { power_down_now("unreadable amplifier"); return false; }
@@ -195,6 +271,17 @@ reach_amp_power(bool on)
 """ + feeder, encoding="utf8")
     change(reach, "\t\t\tannibale_audio_amp_set_volume(vol_below, vol_muted);",
            "\t\t\tif (!platform_is_dodge()) annibale_audio_amp_set_volume(vol_below, vol_muted);")
+    # Both startup sites follow the same terminal path. Once power
+    # is refused, never send a queued sound period or retry power-up.
+    for indent in ("\t" * 5, "\t" * 4):
+        anchor = "\n" + indent + "\tamp_retry_cooldown = 50;"
+        change(reach, anchor, f"""
+{indent}\tif (platform_is_dodge()) {{
+{indent}\t\t__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+{indent}\t\tsay("amplifier startup failed; playback stopped\\n");
+{indent}\t\tthread_terminate(current_thread());
+{indent}\t\treturn;
+{indent}\t}}""" + anchor)
     change(reach, "\tbool report_drain = false;", "\tbool report_drain = false;\n\tuint32_t monitored = 0;")
     change(reach, "\t\tif (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {",
            """\t\tif (platform_is_dodge() && !annibale_adsp_gpr_ready())
