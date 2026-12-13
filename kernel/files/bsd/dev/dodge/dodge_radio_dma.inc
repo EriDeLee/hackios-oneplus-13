@@ -5,6 +5,7 @@
  * Called under annibale_apps_smmu_lock, before enabling bus mastering.
  */
 static uint64_t dodge_radio_pages[66][512] __attribute__((aligned(4096)));
+extern void FlushPoC_DcacheRegion(vm_offset_t, size_t);
 
 static bool
 dodge_radio_sync(vm_offset_t base, uint32_t offset)
@@ -67,15 +68,26 @@ dodge_radio_map(vm_offset_t parf)
 			    (dodge_radio_physical + off) | (3ull << 53) | 0xe43u;
 		}
 	}
+	FlushPoC_DcacheRegion((vm_offset_t)dodge_radio_pages, sizeof(dodge_radio_pages));
 	__builtin_arm_dsb(0xf);
-	wr(smmu + SMMU_CBA2R(bank), 1);
-	if ((rd(smmu + SMMU_CBA2R(bank)) & 0xffff) != 1) return false;
-	wr(smmu + SMMU_CBAR(bank), 0x1f300);
-	if ((rd(smmu + SMMU_CBAR(bank)) & ~255u) != 0x1f300) return false;
 	vm_offset_t cb = smmu + ((2u << ((id1 >> 28) & 7u)) + bank) * 4096;
-	if (rd(cb) & 1u) return false;
+	uint32_t ctl = rd(cb), fsr = rd(cb + 0x58);
+	printf("dodge: Peach CB%u initial ctl %#x fsr %#x\n", bank, ctl, fsr);
+	if ((ctl & ~0xe0u) || fsr || rd(smmu + SMMU_SMR(slot))) return false;
 	wr(cb, 0);
-	if (rd(cb) || rd(cb + 0x58)) return false;
+	if (rd(cb) & ~0xe0u) return false;
+	wr(smmu + SMMU_CBA2R(bank), 1);
+	uint32_t va64 = rd(smmu + SMMU_CBA2R(bank));
+	if ((va64 & 0xffff) != 1) {
+		printf("dodge: Peach CB%u A2R %#x\n", bank, va64);
+		return false;
+	}
+	wr(smmu + SMMU_CBAR(bank), 0x1f300);
+	uint32_t attr = rd(smmu + SMMU_CBAR(bank));
+	printf("dodge: Peach CB%u attributes %#x/%#x ctl %#x\n", bank, attr, va64, rd(cb));
+	/* BPSHCFG can read as zero on Sun. Only S1 translation, with the
+	 * same memory attribute as the nonsecure display handoff, is valid. */
+	if ((attr != 0x1f300 && attr != 0x1f000) || (rd(cb) & 1u) || rd(cb + 0x58)) return false;
 	wr(cb + 0x10, 0x38011);
 	wr(cb + 0x30, 0x803519);
 	wr(cb + 0x38, 0xf404ff44);
@@ -83,15 +95,20 @@ dodge_radio_map(vm_offset_t parf)
 	*(volatile uint64_t *)(cb + 0x20) = root | ((uint64_t)bank << 48);
 	*(volatile uint64_t *)(cb + 0x28) = (uint64_t)bank << 48;
 	__builtin_arm_dsb(0xf);
+	printf("dodge: Peach CB%u TCR %#x/%#x MAIR %#x root verified %u\n", bank,
+	    rd(cb + 0x30), rd(cb + 0x10), rd(cb + 0x38),
+	    (unsigned)(*(volatile uint64_t *)(cb + 0x20) == (root | ((uint64_t)bank << 48))));
 	if (*(volatile uint64_t *)(cb + 0x20) != (root | ((uint64_t)bank << 48)) ||
 	    (rd(cb + 0x10) & 0x17) != 0x11 || rd(cb + 0x30) != 0x803519 ||
 	    rd(cb + 0x38) != 0xf404ff44) return false;
 	wr(cb, 0x1127);
 	wr(cb + 0x610, bank);
 	if (!(rd(cb) & 1) || !dodge_radio_sync(cb, 0x7f0) || rd(smmu + SMMU_SMR(slot))) return false;
-	wr(smmu + SMMU_S2CR(slot), 0x300u | bank);
+	wr(smmu + SMMU_S2CR(slot), bank);
 	if ((rd(smmu + SMMU_S2CR(slot)) & 0x300ffu) != bank) return false;
 	wr(smmu + SMMU_SMR(slot), SMR_VALID | 0x1401u);
+	printf("dodge: Peach stream %u match %#x route %#x ctl %#x\n", slot,
+	    rd(smmu + SMMU_SMR(slot)), rd(smmu + SMMU_S2CR(slot)), rd(cb));
 	if (rd(smmu + SMMU_SMR(slot)) != (SMR_VALID | 0x1401u) || !dodge_radio_sync(smmu, 0x70)) return false;
 	if (rd(parf + PARF_BDF_TO_SID_CFG) & 1) sid_table(parf);
 	if ((rd(parf + PARF_BDF_TO_SID_CFG) & 1) ||

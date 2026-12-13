@@ -7,8 +7,8 @@ struct dodge_cam_board {
 	vm_offset_t core, owner, obs, out[2];
 	uint32_t apid[DCAM_COUNT], gpio[3], io[3];
 	uint8_t saved[2][6];
-	uint32_t ahb, cfg, cmd, clock;
-	bool pins, mclk, branch, b14_vote_only;
+	uint32_t ahb, cfg, cmd, clock, sleep_clock;
+	bool pins, mclk, branch, sleep_owned, b14_vote_only;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
 static const uint32_t dc_pins[] = {90, 115, 116};
@@ -172,19 +172,34 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		b->ahb = reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR);
 		if (b->ahb == UINT32_MAX) return DCAM_DENIED;
 		b->branch = true;
-		return cbcr_enable(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, false) ? DCAM_HELD : DCAM_PARTIAL;
+		if (!cbcr_enable(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, true)) return DCAM_PARTIAL;
+		/* Sun's CAM_BIST_MCLK_CC_SLEEP_CLK is a critical branch. */
+		b->sleep_clock = reg_rd(mclkcc_base, 0x40f8);
+		if (b->sleep_clock == UINT32_MAX) return DCAM_PARTIAL;
+		if (!(b->sleep_clock & 1)) {
+			b->sleep_owned = true;
+			if (!cbcr_enable(mclkcc_base, 0x40f8, true)) return DCAM_PARTIAL;
+		}
+		return DCAM_HELD;
 	}
 	if (key == DCAM_MCLK) {
 		b->cmd = reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR);
 		b->cfg = reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR);
 		b->clock = reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR);
-		if ((b->cmd & 3) || b->cfg == UINT32_MAX || (b->clock & 1) || req->hz != 19200000)
+		printf("dodge: camera MCLK1 prior cmd %#x cfg %#x branch %#x sleep %#x\n",
+		    b->cmd, b->cfg, b->clock, b->sleep_clock);
+		if ((b->cmd & 1) || b->cfg == UINT32_MAX || (b->clock & 1) || req->hz != 19200000 ||
+		    ((b->cmd & 2) && (b->cfg & CAM_RCG_FIELDS) != 1))
 			return DCAM_DENIED;
 		b->mclk = true;
 		tlmm_config_pin(90, 1, 0, 1, false, false);
-		return (reg_rd(tlmm_base, 90 * 4096) & 0x3c) == 4 &&
-		    cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, (b->cfg & ~CAM_RCG_FIELDS) | 1, 2) &&
-		    cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true) ? DCAM_HELD : DCAM_PARTIAL;
+		bool ok = (reg_rd(tlmm_base, 90 * 4096) & 0x3c) == 4 &&
+		    ((b->cmd & 2) || cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR,
+		    (b->cfg & ~CAM_RCG_FIELDS) | 1, 2)) && cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);
+		printf("dodge: camera MCLK1 pin %#x cmd %#x cfg %#x branch %#x ready %u\n",
+		    reg_rd(tlmm_base, 90 * 4096), reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR),
+		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR), reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR), (unsigned)ok);
+		return ok ? DCAM_HELD : DCAM_PARTIAL;
 	}
 	if (key == DCAM_CCI) {
 		for (unsigned i = 1; i <= 2; i++) {
@@ -217,10 +232,20 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 			return annibale_cmd_db_lookup(req->rpmh, NULL, NULL) == 0x41800 &&
 			    annibale_rpmh_regulator(req->rpmh, 0, false, ANNIBALE_RPMH_MODE_NONE);
 		}
-		uint32_t mv = key == DCAM_VAF ? 2800 : req->uv / 1000;
-		bool ok = annibale_rpmh_regulator(req->rpmh, mv, false, ANNIBALE_RPMH_MODE_LPM);
-		uint8_t en = 0;
-		return ok && dc_read(b, key, 0x46, &en) && !(en & 128);
+		/* Only withdraw enable first. RPMh completion and the change at
+		 * the PMIC need not be simultaneous. Restore idle voltage after off. */
+		bool ok = annibale_rpmh_regulator(req->rpmh, 0, false, ANNIBALE_RPMH_MODE_NONE);
+		uint8_t en = 0xff, status = 0xff;
+		for (unsigned i = 0; ok && i < 250; i++) {
+			if (!dc_read(b, key, 0x46, &en) || !dc_read(b, key, 8, &status)) break;
+			if (!((en | status) & 128)) {
+				return annibale_rpmh_regulator(req->rpmh, key == DCAM_VAF ? 2800 : req->uv / 1000,
+				    false, ANNIBALE_RPMH_MODE_LPM);
+			}
+			delay_for_interval(40, NSEC_PER_USEC);
+		}
+		printf("dodge: camera release %u ack %u enable %#x status %#x\n", key, (unsigned)ok, en, status);
+		return false;
 	}
 	if (key == DCAM_RESET_HIGH || key == DCAM_VANA) return dc_gpio(b, key == DCAM_VANA, 0x44, 0);
 	if (key == DCAM_PINS && b->pins) {
@@ -238,12 +263,17 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 	}
 	if (key == DCAM_MCLK && b->mclk) {
 		reg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, b->clock);
-		bool ok = cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, b->cfg, b->cmd);
+		bool ok = (b->cmd & 2) || cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, b->cfg, b->cmd);
 		return dc_restore_pin(b, 0) && ok && !(reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & 1);
 	}
 	if (key == DCAM_TITAN && b->branch) {
+		bool ok = true;
+		if (b->sleep_owned) {
+			reg_wr(mclkcc_base, 0x40f8, b->sleep_clock);
+			ok = !(reg_rd(mclkcc_base, 0x40f8) & 1u);
+		}
 		reg_wr(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, b->ahb);
-		return !((reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) ^ b->ahb) & 1);
+		return ok && !((reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) ^ b->ahb) & 1);
 	}
 	return false;
 }

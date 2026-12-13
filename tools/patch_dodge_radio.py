@@ -170,6 +170,24 @@ def patch_radio(kdir: Path, repo: Path):
     change(pci, "void mhi_pcie_msi_init(uint64_t msi_phys);",
            "void mhi_pcie_msi_init(uint64_t msi_phys);\nextern void annibale_bt_ios_ended(void);")
     bt = kdir / "xnu/files/iokit/Kernel/AnnibaleBT.cpp"
+    change(bt, 'if (bt_publish(bt, platform, "bluetooth") == NULL)',
+           'if (bt_publish(bt, platform, "marconi-bt") == NULL)')
+    change(bt, "published IOKit service 'bluetooth'", "published IOKit service 'marconi-bt'")
+    platform = bt.with_name("GenericARMPE.cpp")
+    change(platform, "static void\npublishWifiAddress(void)",
+           'extern "C" bool annibale_wifi_radio_address(uint8_t *);\nstatic void\npublishWifiAddress(void)')
+    change(platform, "\tstatic const uint8_t address[6] = { 0x02, 0x72, 0x77, 0x00, 0x00, 0x01 };",
+           "\tuint8_t address[6] = { 0x02, 0x72, 0x77, 0x00, 0x00, 0x01 };")
+    change(platform, '\tif (chosen != NULL && chosen->getProperty("mac-address-wifi0") == NULL) {',
+           """\tif (chosen && annibale_wifi_radio_address(address)) {
+\t\tuint8_t bt[6];
+\t\tmemcpy(bt, address, sizeof(bt));
+\t\tbt[5] ^= 1;
+\t\tchosen->setProperty("mac-address-bluetooth0", bt, sizeof(bt));
+\t\tchosen->setProperty("mac-address-wifi0", address, sizeof(address));
+\t\tIOLog("dodge: published Peach and Ganges addresses in /chosen\\n");
+\t}
+\tif (chosen != NULL && chosen->getProperty("mac-address-wifi0") == NULL) {""")
     change(bt, "static void\nbt_default_address(uint8_t out[6])\n{",
            """extern "C" bool annibale_wifi_radio_address(uint8_t *);
 static void
@@ -250,6 +268,13 @@ bt_default_address(uint8_t out[6])
     change(fw, "\tif (image == NULL || disk_size == 0 || disk_size > MAX_SEGMENTS * SEGMENT) {",
            "\tif (which != 2 || image == NULL || disk_size != 6840384 || memcmp(image, \"\\177ELF\", 4)) {")
     change(fw, "#define WINDOW_REG                0x310c", "#define WINDOW_REG                0x3278")
+    change(fw, """\twr(parf + PARF_BDF_TO_SID_CFG, before & ~1u);
+\twr(parf + PARF_BDF_TO_SID_TABLE + 4 * CARD_SID_SLOT, 0x100u << 16 | 1u << 8);""",
+           """\twr(parf + PARF_BDF_TO_SID_TABLE + 4 * CARD_SID_SLOT, 0x01000100u);
+\tfor (uint32_t i = 0; i < 256; i++) {
+\t\tif (rd(parf + PARF_BDF_TO_SID_TABLE + 4 * i) != (i == CARD_SID_SLOT ? 0x01000100u : 0u)) return;
+\t}
+\twr(parf + PARF_BDF_TO_SID_CFG, before & ~1u);""")
     change(fw, "\tsoc_version = card_rd(TCSR_SOC_HW_VERSION);",
            """\t/* HMT's version window is not available on a cold Peach.
 \t * Bind the live MHI identity to the already sized v2 BARs. */

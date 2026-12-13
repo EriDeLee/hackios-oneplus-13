@@ -1,8 +1,7 @@
 /*
  * PJZ110 / Sun, .402 qcom,handoff-smrs = <0x800 2>. Use only an exclusive,
- * already translating nonsecure display context. The boot table belongs to
- * EFI: never dereference or edit it. Replace TTBR0 only with the engine idle
- * in verified one-shot mode, keeping its ASID, attributes and granule.
+ * nonsecure display context. Never edit EFI tables. Preserve a translating
+ * handoff, or temporarily enable R21's empty CB3 during one-shot transfers.
  * Shadow mappings: identity splash plus three read-only IOSurface windows.
  * Neither an IOVA nor a high DDR address is a loader screenshot address.
  */
@@ -26,7 +25,7 @@ static struct {
 	IOBufferMemoryDescriptor *tables, *memory[DD_SLOTS];
 	uint64_t *page[DD_TABLES];
 	uint32_t size[DD_SLOTS];
-	bool armed, switched, failed, onscreen, pending, stalled;
+	bool armed, switched, failed, onscreen, pending, stalled, cold;
 	unsigned slot;
 	uint32_t stride, before, swap;
 	MiniIOSurface *source;
@@ -55,7 +54,7 @@ dd_invalidate(void)
 {
 	vm_offset_t b = dodge_scan.regs + dodge_scan.cb;
 	__builtin_arm_dsb(0xf);
-	*(volatile uint32_t *)(b + 0x610) = (uint32_t)(dodge_scan.boot >> 48);
+	*(volatile uint32_t *)(b + 0x610) = (uint32_t)(dodge_scan.root >> 48);
 	__builtin_arm_dsb(0xf);
 	*(volatile uint32_t *)(b + 0x7f0) = 0;
 	__builtin_arm_dsb(0xf);
@@ -117,6 +116,25 @@ dd_identify(void)
 	uint32_t ctl = dd_read(cb), tcr = dd_read(cb + 0x30), tcr2 = dd_read(cb + 0x10);
 	uint32_t mair = dd_read(cb + 0x38);
 	IOLog("dodge: display domain CB%u ctl %#x tcr %#x/%#x mair %#x\n", bank, ctl, tcr, tcr2, mair);
+	dodge_scan.boot = dd_ttbr();
+	if (!(ctl & 1)) {
+		/* An exclusive S1 domain exists but EFI left translation off.
+		 * Do not borrow an initialized context, even a disabled one. */
+		if (id0 != 0x4c017e84 || id1 != 0x60000053 || id2 != 0x5111 || bank != 3 ||
+		    dodge_scan.smr != 0x80020800 || dodge_scan.s2cr != 3 ||
+		    dd_read(0x1000 + bank * 4) != 0x1f000 || ctl != 0xe0 || tcr || tcr2 != 0x60 || mair ||
+		    dodge_scan.boot || dd_read(cb + 0x28) || dd_read(cb + 0x2c) || dd_read(cb + 0x3c) ||
+		    dd_read(cb + 0x58) || !dd_route()) {
+			IOLog("dodge: display inactive domain occupied root %u second %u upper %#x fault %#x\n",
+			    (unsigned)!!dodge_scan.boot, (unsigned)!!(dd_read(cb + 0x28) | dd_read(cb + 0x2c)),
+			    dd_read(cb + 0x3c), dd_read(cb + 0x58));
+			return false;
+		}
+		dodge_scan.cold = true;
+		dodge_scan.attr = 4;
+		dodge_scan.nc = 0;
+		return true;
+	}
 	/* AArch64 L1 root, 32..39 bit input, 36..48 bit output, ASID from TTBR0.
 	 * Both mappings are below 4 GB. Keep the secure stream (0x801) separate. */
 	if (!(ctl & 1) || (tcr & 0x40c080) || (tcr & 63) < 25 || (tcr & 63) > 32 ||
@@ -130,7 +148,6 @@ dd_identify(void)
 	if (cached == 8 || normal == 8) return false;
 	dodge_scan.attr = cached << 2;
 	dodge_scan.nc = normal << 2;
-	dodge_scan.boot = dd_ttbr();
 	return (dodge_scan.boot & 0x0000fffffffff000ull) && !(dodge_scan.boot & 1);
 }
 
@@ -156,7 +173,7 @@ dd_build(void)
 		table[n] = base + n * (DD_PAGE / sizeof(*base));
 		uint64_t pa = kvtophys((vm_offset_t)table[n]);
 		if (!pa || pa >= (1ull << 36) || (pa & 4095) || !pmap_valid_address(pa)) return false;
-		if (!n) dodge_scan.root = pa | (dodge_scan.boot & 0xffff000000000000ull);
+		if (!n) dodge_scan.root = pa | (dodge_scan.cold ? (3ull << 48) : (dodge_scan.boot & 0xffff000000000000ull));
 		else if (n <= 2) table[0][n == 1 ? 3 : 1] = pa | 3;
 		else if (n < 3 + DD_SPLASH) table[1][((FLIP_SPLASH_PHYS >> 21) & 511) + n - 3] = pa | 3;
 		else table[2][n - 3 - DD_SPLASH] = pa | 3;
@@ -176,11 +193,56 @@ dd_quiet(void)
 }
 
 static bool
+dd_cold_switch(bool enable)
+{
+	const uint32_t cb = dodge_scan.cb;
+	const vm_offset_t b = dodge_scan.regs + cb;
+	auto write = [b](uint32_t off, uint32_t value) {
+		*(volatile uint32_t *)(b + off) = value;
+		__builtin_arm_dsb(0xf);
+	};
+	if (enable) {
+		if (dd_read(cb) != 0xe0 || dd_read(cb + 0x10) != 0x60 || dd_read(cb + 0x30) ||
+		    dd_read(cb + 0x38) || dd_read(cb + 0x58) || dd_read(cb + 0x28) ||
+		    dd_read(cb + 0x2c) || dd_read(cb + 0x3c)) return false;
+		/* AArch64, 36-bit input and output, 4 KiB L1, TTBR1 disabled. */
+		write(0x10, 0x38071);
+		write(0x30, 0x80351c);
+		write(0x38, 0xf404ff44);
+		*(volatile uint64_t *)(b + 0x20) = dodge_scan.root;
+		__builtin_arm_dsb(0xf);
+		if (dd_ttbr() == dodge_scan.root && (dd_read(cb + 0x10) & 0x17) == 0x11 &&
+		    dd_read(cb + 0x30) == 0x80351c && dd_read(cb + 0x38) == 0xf404ff44 &&
+		    dd_invalidate() && dd_route() && dd_quiet()) {
+			write(0, 0x1127);
+			dodge_scan.switched = (dd_read(cb) & 1) != 0;
+			if (dodge_scan.switched) return !dd_read(cb + 0x58);
+		}
+		IOLog("dodge: display cold setup rejected ctl %#x tcr %#x/%#x mair %#x root %u\n",
+		    dd_read(cb), dd_read(cb + 0x30), dd_read(cb + 0x10), dd_read(cb + 0x38),
+		    (unsigned)(dd_ttbr() == dodge_scan.root));
+	} else {
+		write(0, 0xe0);
+		if (dd_read(cb) & 1) return false;
+		dodge_scan.switched = false;
+		if (!dd_invalidate()) return false;
+	}
+	*(volatile uint64_t *)(b + 0x20) = 0;
+	write(0x38, 0);
+	write(0x30, 0);
+	write(0x10, 0x60);
+	if (dd_ttbr() || dd_read(cb) != 0xe0 || dd_read(cb + 0x30) || dd_read(cb + 0x38) ||
+	    dd_read(cb + 0x10) != 0x60) dodge_scan.stalled = true;
+	return !enable && !dodge_scan.stalled;
+}
+
+static bool
 dd_switch(bool enable)
 {
 	if (dodge_scan.switched == enable) return !dodge_scan.stalled;
 	if (dodge_scan.stalled || !dd_quiet() || !dd_route() ||
 	    dd_ttbr() != (enable ? dodge_scan.boot : dodge_scan.root)) return false;
+	if (dodge_scan.cold) return dd_cold_switch(enable);
 	uint64_t desired = enable ? dodge_scan.root : dodge_scan.boot;
 	__builtin_arm_dsb(0xf);
 	*(volatile uint64_t *)(dodge_scan.regs + dodge_scan.cb + 0x20) = desired;

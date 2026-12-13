@@ -361,6 +361,16 @@ jobs:
           brew list --versions >> dist-logs/toolchain.txt
           df -h "$GITHUB_WORKSPACE"
 
+      - name: Check out the OnePlus 13 PMIC GLINK transport
+        if: matrix.part == 'kernel'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: wuxianlin/hakios_devices_dodge
+          ref: a13be6fe2fc40fbb902229fea040fef010f9b9d7
+          path: dodge-reference
+          sparse-checkout: drivers/power
+          persist-credentials: false
+
       - name: Cache Wi-Fi source archives
         if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
@@ -391,7 +401,7 @@ jobs:
                 "HOST_GM4=$(brew --prefix m4)/bin/m4"
                 "UNIFDEF=$(command -v unifdef)")
           {
-            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_kernel.py" "$PWD"
+            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_kernel.py" "$PWD" --power-source "$GITHUB_WORKSPACE/dodge-reference/drivers/power"
             bash xnu26/apply.sh
             git -C xnu-src/xnu-12377.121.6 diff --check -- osfmk/kern/zalloc.c bsd/kern/ubc_subr.c
             bash xnu26/deps-macos.sh --stage1
@@ -446,6 +456,7 @@ jobs:
             grep -aq "dodge: isolated inherited MX/CX on TCS0" "$kernel"
             grep -aq "dodge: Peach physical" "$kernel"
             grep -aq "dodge: RAM boot UTC" "$kernel"
+            grep -aq "dodge: .402 ADSP PMIC reader started" "$kernel"
             grep -aq "dodge: Ganges peripheral rate sent before HCI" "$kernel"
             grep -aq "AA569 frame retirement" "$kernel"
             grep -aq "dodge: direct stopped" "$kernel"

@@ -30,6 +30,7 @@ import shutil
 import sys
 from pathlib import Path
 from patch_dodge_radio import patch_radio
+from patch_dodge_power import patch_power
 
 
 def replace_once(path: Path, old: str, new: str) -> None:
@@ -1222,8 +1223,8 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: patch_dodge_kernel.py <upstream-kernel-dir>", file=sys.stderr)
+    if len(sys.argv) != 2 and not (len(sys.argv) == 4 and sys.argv[2] == "--power-source"):
+        print("usage: patch_dodge_kernel.py <upstream-kernel-dir> [--power-source DIR]", file=sys.stderr)
         return 2
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -2070,6 +2071,8 @@ annibale_camera_init(void)
 \t\treturn;
 \t}""")
     patch_radio(kdir, repo_root)
+    if len(sys.argv) == 4:
+        patch_power(kdir, Path(sys.argv[3]))
     platform = iokit / "GenericARMPE.cpp"
     replace_once(platform, "static long gBootEpoch;", 'extern "C" bool platform_is_dodge(void);\nstatic long gBootEpoch;')
     replace_once(platform, "\tif (epoch != 0) {", """\t/* USB tests have no mounted persist partition. Firmware RTC reports
