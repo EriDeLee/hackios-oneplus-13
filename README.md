@@ -217,14 +217,16 @@ portrait status row down 10 points on the 360-point layout. Check
 
 In R34 Settings, the clock started 20 points from the left edge and the
 battery ended 49.75 points from the right. On R35, the battery still had
-a 49.75-point margin in Settings and Bluetooth. The next trial replaces
-the group's centering constraint with a 20-point trailing margin. Check
-`trailing region right anchor` and measure both edges in Settings.
+a 49.75-point margin in Settings and Bluetooth. On R36 the visible right
+margin fell to 21 points on the home screen but stayed at 49.75 points
+in Settings. R37 also adjusts existing constraints on reused status bars.
+Check `trailing region right anchor` and `reused trailing region aligned`
+and measure both edges in Settings.
 
 R35 used the compact ProgressUI class with the D5x artwork at boot.
-Backboardd no longer reported `Unsupported screen class -1`. For the Wi-Fi
-sheet, check the 360-point OnBoardingKit template, header margins and both
-input rows with the keyboard open.
+Backboardd no longer reported `Unsupported screen class -1`. On R35 and
+R36, Preferences reported the 360-point OnBoardingKit template, nonzero
+header margins, centered text and both rows above the keyboard.
 
 R13 delivered both volume keys to backboardd but lacked the audio service
 and plug-in. The new helper installs `AnnibaleAudio.driver` at the target
@@ -634,8 +636,28 @@ frames.
 `802.1X control port active` means the radio has associated;
 `native 802.1X result 0` means the driver has authorized data traffic.
 Check the lease and load a web page before reporting Internet access.
-The [offline tests](tools/test_dodge_wifi.c) cover mode matching,
-frame routing, cancellation and key handoff. Live login remains unverified.
+On R35 and R36 the AP accepted both modes at 5785 MHz. The open network
+exchanged frames, but Settings showed a link-local `169.254` address and
+no captive login sheet on R36. Both enterprise attempts ended with
+`ECANCELED` (89) before key installation. On R35 the transmit queue
+accepted three more frames (54 bytes), but the station's send count
+stayed at 46.
+
+R37 uses the same local address for the early `en0` interface and the
+station. It also removes two surplus bytes from the native Wi-Fi frame.
+For `en0 DHCP`, look for TX 1 (discover), RX 2 (offer), TX 3 (request)
+and RX 5 (acknowledgment). Confirm the address and router in Settings.
+`en0 EAP TX` records the driver's result after it takes a queued frame.
+
+In one R36 log, 94-channel sweeps took a median 5.138 s before association
+(5 samples) and 9.833 s while connected (8 samples). Four consecutive
+sweeps after authentication ended took 20.53 s. R38 limits discovery to
+the 2.4 and 5 GHz bands the station can join. It visits non-radar channels
+first, reuses recent results and lets a pending join interrupt a scan.
+During the first six seconds of a connection, Settings can use cached
+results while the radio stays on the AP's channel for DHCP. Directed,
+timed and passive requests still go to firmware. The [offline tests](tools/test_dodge_wifi.c)
+cover scan scheduling, frame routing, DHCP stages and native EAP handoff.
 
 ### Battery on the RAM profile
 
