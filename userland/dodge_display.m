@@ -46,7 +46,7 @@ typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
     IslandScene, IslandHidden, SystemLayout, AppLayout, SystemBattery, AppBattery,
     ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, JoinReady,
-    SystemReused, AppReused, Count };
+    SystemReused, AppReused, TodayCleanup, TodayHide, TodayExpired, TodayReused, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static unsigned shift = 10;
@@ -103,11 +103,13 @@ layout_bar(unsigned slot, UIView *bar, SEL cmd)
 	if (portrait) align_existing_region((UIView<DodgeStatus> *)bar, slot == SystemLayout ? SystemReused : AppReused);
 	CATransform3D current = layer.sublayerTransform;
 	if (!CATransform3DIsIdentity(current) && !CATransform3DEqualToTransform(current, offset)) return;
-	[CATransaction begin];
-	[CATransaction setDisableActions:YES];
 	CATransform3D next = portrait ? offset : CATransform3DIdentity;
-	if (!CATransform3DEqualToTransform(current, next)) layer.sublayerTransform = next;
-	[CATransaction commit];
+	if (!CATransform3DEqualToTransform(current, next)) {
+		[CATransaction begin];
+		[CATransaction setDisableActions:YES];
+		layer.sublayerTransform = next;
+		[CATransaction commit];
+	}
 	if (portrait) note_once(slot, slot == SystemLayout ? "system single hole 76x160" : "app single hole 76x160");
 }
 
@@ -210,6 +212,8 @@ install(unsigned slot, const char *name, bool class_method, const char *selector
 	method_setImplementation(method, replacement);
 }
 
+#include "dodge_today.inc"
+
 static void
 image_added(const struct mach_header *header, intptr_t slide)
 {
@@ -241,6 +245,7 @@ image_added(const struct mach_header *header, intptr_t slide)
 		    original[JoinLayout] && original[JoinKeyboard]) note_once(JoinReady, "Wi-Fi sheet adapters ready");
 	}
 	if (!springboard) return;
+	install_today();
 	install(IslandScene, "SBSystemApertureController", false, "createHighLevelWindowSceneWithDisplayConfiguration:",
 	    "v24@0:8@16", (IMP)single_hole_scene);
 	const char *layer = "makeIconLayerWithInfo:traitCollection:context:options:";
