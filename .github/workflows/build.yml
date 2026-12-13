@@ -1,10 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-display' }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-only' }} · ${{ github.ref_name }}
 
 on:
   push:
     branches: [main]
-    paths: ['tools/patch_dodge_wifi.py']
+    paths: ['kernel/files/bsd/dev/dodge/dodge_scan.h']
   workflow_dispatch:
     inputs:
       image:
@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R37 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R38 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -255,7 +255,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(github.event_name == 'push' && '["kernel","display-audio"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (github.event_name == 'push' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -502,6 +502,8 @@ jobs:
               grep -aq "dodge: en0 DHCP TX stage" "$kernel"
               grep -aq "dodge: en0 DHCP RX stage" "$kernel"
               grep -aq "dodge: en0 EAP TX type" "$kernel"
+              grep -aq "dodge: Peach recent results" "$kernel"
+              grep -aq "dodge: Peach scan yielded to connection control" "$kernel"
             fi
             grep -aq "dodge: AA569 fixed demand verified" "$kernel"
             grep -aq "dodge: AA569 automatic fallback measured" "$kernel"

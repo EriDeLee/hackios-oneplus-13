@@ -11,6 +11,7 @@ int memcmp(const void *, const void *, size_t);
 void *memset(void *, int, size_t);
 #endif
 #include "../kernel/files/bsd/dev/dodge/dodge_wifi.h"
+#include "../kernel/files/bsd/dev/dodge/dodge_scan.h"
 
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 
@@ -52,6 +53,28 @@ networks(void)
 	eap[14] = 1;
 	eap[7] = 2;
 	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, eap, sizeof(eap)));
+	return 0;
+}
+
+static int
+scan_schedule(void)
+{
+	const uint64_t second = 1000000000ull;
+	struct dodge_scan_history history = { 0 };
+	CHECK(dodge_scan_channel(2412) == 1 && dodge_scan_channel(2484) == 14);
+	CHECK(dodge_scan_channel(5745) == 149 && dodge_scan_channel(5785) == 157);
+	CHECK(!dodge_scan_channel(5935) && !dodge_scan_channel(5975));
+	CHECK(dodge_scan_action(&history, 5785, false, true, true, false, 0, false, second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, false, second) == DODGE_SKIP);
+	history.last_list = history.seen[157] = second;
+	CHECK(dodge_scan_action(&history, 5785, false, true, true, false, 0, true, 2 * second) == DODGE_REUSE);
+	CHECK(dodge_scan_action(&history, 5745, false, true, true, false, 0, true, 2 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5785, false, false, false, false, 0, true, 2 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, false, 2 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 4 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5745, false, true, true, true, second, true, 6 * second) == DODGE_REUSE);
+	CHECK(dodge_scan_action(&history, 5745, false, false, false, true, second, true, 6 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5745, false, true, true, true, second, true, 7 * second) == DODGE_VISIT);
 	return 0;
 }
 
@@ -131,11 +154,15 @@ frames(void)
 enum { ENOTCONN = 57, EALREADY = 37, ETIMEDOUT = 60, ECANCELED = 89, ECONNRESET = 54 };
 enum { SUCCESS, TIMEOUT, LOST, LEAVE, REPLACE, OFF, DETACH, KEY_FAILURE, CLEAR };
 static unsigned scenario, accepted, left, event_count, tick, failed;
-static int events[3];
+static int events[4];
+enum { ASKED_SCANS_MOST = 8 };
+static struct annibale_sta_scan asked_scans[ASKED_SCANS_MOST];
+static unsigned asked_scans_head, asked_scans_count, heard_count;
 static const struct annibale_sta_ops *sta_ops;
 static bool sta_on, asked_leave, asked_join, asked_power, asked_power_on;
 typedef void *event_t;
 #define NSEC_PER_SEC 1
+#define delay_for_interval(n, unit) ((void)0)
 #define THREAD_UNINT 0
 #define LCK_SLEEP_DEFAULT 0
 #define lck_mtx_lock(p) ((void)0)
@@ -150,7 +177,7 @@ static void drive(void);
 static void
 annibale_apple80211_event(enum annibale_sta_event event, int status)
 {
-	if (event_count >= 3) failed++;
+	if (event_count >= 4) failed++;
 	else events[event_count++] = event * 1000 + status;
 }
 #include "../kernel/files/bsd/dev/dodge/dodge_eap.inc"
@@ -198,6 +225,15 @@ sessions(void)
 			CHECK(result && events[2] == ANNIBALE_STA_LINK * 1000 + result);
 		}
 	}
+	scenario = SUCCESS;
+	tick = event_count = accepted = left = 0;
+	asked_scans_head = ASKED_SCANS_MOST - 1;
+	asked_scans_count = 2;
+	heard_count = 10;
+	asked_scans[0].ssid_length = 1;
+	CHECK(!dodge_eap_associated(&ops));
+	CHECK(!failed && event_count == 4 && events[2] == ANNIBALE_STA_SCAN_DONE * 1000 &&
+	    events[3] == ANNIBALE_STA_RSN_DONE * 1000 && asked_scans_count == 1 && asked_scans_head == 0);
 	return 0;
 }
 
@@ -205,6 +241,7 @@ int
 main(void)
 {
 	int result = networks();
+	if (!result) result = scan_schedule();
 	if (!result) result = lease();
 	if (!result) result = frames();
 	if (!result) result = sessions();

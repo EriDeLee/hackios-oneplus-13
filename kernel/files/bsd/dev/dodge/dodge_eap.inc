@@ -71,6 +71,21 @@ dodge_eap_associated(const struct annibale_sta_ops *ops)
 			error = ETIMEDOUT;
 			break;
 		}
+		/* Keep Settings responsive while iOS is talking to the AP.
+		 * No off-channel hardware work here. A named, timed or passive
+		 * request stays in order for the station worker after EAP. */
+		if (asked_scans_count && heard_count) {
+			const struct annibale_sta_scan *scan = &asked_scans[asked_scans_head];
+			if (!scan->ssid_length && !scan->passive && !scan->dwell_ms) {
+				asked_scans_head = (asked_scans_head + 1) % ASKED_SCANS_MOST;
+				asked_scans_count--;
+				lck_mtx_unlock(&sta_lock);
+				delay_for_interval(25, NSEC_PER_MSEC);
+				annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, 0);
+				lck_mtx_lock(&sta_lock);
+				continue;
+			}
+		}
 		(void)lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT, deadline);
 	}
 	if (!active || !dodge_eap_current() || sta_ops != ops) {

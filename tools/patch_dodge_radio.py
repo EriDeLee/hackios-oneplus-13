@@ -2,7 +2,7 @@
 from pathlib import Path
 import shutil
 import sys
-from patch_dodge_wifi import patch_peach, patch_station
+from patch_dodge_wifi import patch_dwell, patch_peach, patch_station
 
 
 def change(file: Path, old: str, new: str):
@@ -703,4 +703,5 @@ def patch_qmi(kdir: Path):
 if __name__ == "__main__":
     kernel = Path(sys.argv[1])
     patch_wifi(kernel)
+    patch_dwell(kernel, change)
     patch_qmi(kernel)

@@ -97,7 +97,25 @@ def patch_worker(sta, header, change):
            '''uint64_t annibale_sta_eap_generation(void);
 int      annibale_sta_eap_key(uint64_t generation, const uint8_t *msk);
 int      annibale_sta_ask_leave(void);''')
-    change(sta, 'static void\nheard_one(', '#include "dodge_eap.inc"\n\nstatic void\nheard_one(')
+    change(header, '#ifdef KERNEL\n/* ---- the station side ---- */',
+           'bool lx_os_scan_pending_control(void);\n\n#ifdef KERNEL\n/* ---- the station side ---- */')
+    change(sta, 'static void\nheard_one(', '''#include "dodge_eap.inc"
+
+bool
+lx_os_scan_pending_control(void)
+{
+\tlck_mtx_lock(&sta_lock);
+\tbool pending = !sta_ops || !sta_on || asked_leave || asked_join;
+\tlck_mtx_unlock(&sta_lock);
+\treturn pending;
+}
+
+static void
+heard_one(''')
+    # Leave pending acknowledgements in order: join takes priority over
+    # scans, which can then use the results while en0 starts DHCP.
+    change(sta, '\tasked_join = true;\n\tasked_scans_count = 0;\n\tasked_leave = false;',
+           '\tasked_join = true;\n\tasked_leave = false;')
     change(sta, '\t\t\tjoin = asked_join_what;', '\t\t\tjoin = asked_join_what;\n\t\t\tdodge_eap.lost = false;')
     change(sta, '\tannibale_apple80211_event(ANNIBALE_STA_LINK, error != 0 ? error : ECONNRESET);',
            '''\tlck_mtx_lock(&sta_lock);
@@ -111,7 +129,7 @@ int      annibale_sta_ask_leave(void);''')
 \t\t\terror = ops->join(&join);
 \t\t\tbool reported = enterprise && error == EINPROGRESS && ops->authorize;
 \t\t\tif (reported) error = dodge_eap_associated(ops);
-\t\t\tfor (unsigned r = 0; !enterprise && r < 2 && error != 0 && error != ENOTSUP &&
+\t\t\tfor (unsigned r = 0; !enterprise && r < 2 && (error == ETIMEDOUT || error == EBUSY) &&
 \t\t\t    sta_wait_for_join_retry(ops); r++) {''')
     # The system owns enterprise reauthentication. No native EAP result,
     # open SSID or campus autojoin policy goes into wifi.standing.
@@ -211,6 +229,86 @@ def patch_frames(rx, header, change):
 \t\tlx_os_wakeup(&radio->handshake);
 \t\tlx_os_unlock();
 \t\tif (was_up) {''')
+
+
+def patch_scans(src, change):
+    rx = src / 'lx_80211.c'
+    header = src / 'lx_80211.h'
+    join = src / 'lx_join.c'
+    change(header, '#include "dodge_wifi.h"', '#include "dodge_wifi.h"\n#include "dodge_scan.h"')
+    change(header, '\tunsigned port_users;', '\tunsigned port_users;\n\tstruct dodge_scan_history scans;')
+    change(join, 'if (!(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {',
+           '''if (dodge_scan_channel(has->channels[i].center_freq) &&
+\t\t\t    !(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {''')
+    change(join, 'attempt < 3 && !target->found', 'attempt < 2 && !target->found')
+    change(join, 'in three scans', 'in two scans')
+    change(join, '\t\tlx_scan(radio, name, name_length, false, NULL);',
+           '''\t\tif (lx_scan(radio, name, name_length, false, NULL) == ECANCELED) break;''')
+    change(rx, '\tradio->vif_memory = NULL;',
+           '''\tradio->vif_memory = NULL;
+\tbzero(&radio->scans, sizeof(radio->scans));
+\tradio->heard_count = 0;''')
+    change(rx, '\tint channels = 0, ret;', '''\tint channels = 0, ret;
+\tbool ordinary = what && !name_length && !quiet && !what->dwell_ms;
+\tbool broad = ordinary && !what->frequency_count;
+\tbool reused = false, cancelled = false;
+\tuint64_t now = lx_os_nanoseconds();''')
+    change(rx, '\t\t\t\trequest->req.channels[request->req.n_channels++] = &has->channels[i];',
+           '''\t\t\t\tenum dodge_scan_action action = dodge_scan_action(&radio->scans,
+\t\t\t\t    has->channels[i].center_freq, (has->channels[i].flags & IEEE80211_CHAN_RADAR) != 0,
+\t\t\t\t    ordinary, broad, radio->joined, radio->joined_at, radio->heard_count != 0, now);
+\t\t\t\tif (action == DODGE_REUSE) reused = true;
+\t\t\t\tif (action == DODGE_VISIT)
+\t\t\t\t\trequest->req.channels[request->req.n_channels++] = &has->channels[i];''')
+    change(rx, '\tif (request->req.n_channels == 0) {\n\t\tkfree(request);',
+           '''\tif (request->req.n_channels == 0) {
+\t\tkfree(request);
+\t\tif (reused) {
+\t\t\t/* Give the asynchronous request time to return before SCAN_DONE. */
+\t\t\tlx_pause_ms(25);
+\t\t\tradio->frames = 0;
+\t\t\tlx_tell("dodge: Peach recent results, %u access points\\n", radio->heard_count);
+\t\t\treturn 0;
+\t\t}''')
+    # A foreground join should not wait for the rest of a 10-second
+    # firmware scan. Cancel through ath12k, with neither lock held on entry.
+    change(rx, '\t\t\tlx_os_sleep(&radio->scan, 100 * 1000000ull);',
+           '''\t\t\tlx_os_sleep(&radio->scan, 40 * 1000000ull);
+\t\t\tif (radio->scan == 1 && radio->ops->cancel_hw_scan && (what || radio->selecting)) {
+\t\t\t\tlx_os_unlock();
+\t\t\t\tbool pending = lx_os_scan_pending_control();
+\t\t\t\tlx_os_lock();
+\t\t\t\tif (pending && radio->scan == 1) { cancelled = true; break; }
+\t\t\t}''')
+    change(rx, '\t\tsay_heard(radio);\n\t\tif (radio->scan == 1',
+           '\t\tif (radio->scan != 1) say_heard(radio);\n\t\tif (radio->scan == 1')
+    change(rx, '\tkfree(request);\n\treturn (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);',
+           '''\tif (!ret && !cancelled && radio->scan == 2 && ordinary) {
+\t\tnow = lx_os_nanoseconds();
+\t\tfor (unsigned i = 0; i < request->req.n_channels; i++) {
+\t\t\tunsigned index = dodge_scan_channel(request->req.channels[i]->center_freq);
+\t\t\tif (index) radio->scans.seen[index] = now;
+\t\t}
+\t\tif (broad) radio->scans.last_list = now;
+\t}
+\tkfree(request);
+\tif (cancelled) {
+\t\tlx_tell("dodge: Peach scan yielded to connection control\\n");
+\t\treturn ECANCELED;
+\t}
+\treturn (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);''')
+
+
+def patch_dwell(kdir, change):
+    mac = kdir / 'xnu-deps/build/ath12k/src/ath12k/mac.c'
+    # Linux 7.0.14 does not use req->duration here. Keep passive/DFS
+    # listening, per-request timings and directed discovery at stock dwell.
+    anchor = '\tath12k_wmi_start_scan_init(ar, arg);\n\targ->vdev_id = arvif->vdev_id;\n\targ->scan_id = ATH12K_SCAN_ID;\n\n\tif (req->ie_len)'
+    change(mac, anchor, anchor.replace('\n\n\tif (req->ie_len)', '''
+\tif (req->n_ssids == 1 && !req->ssids[0].ssid_len && !req->duration)
+\t\targ->dwell_time_active = 25;
+
+\tif (req->ie_len)'''))
 
 
 def patch_join(join, change):
@@ -408,6 +506,8 @@ def patch_peach(kdir: Path, change):
     files = Path(__file__).resolve().parents[1] / "kernel/files/bsd/dev/dodge"
     src = kdir / "wifi/lx/src"
     shutil.copy2(files / "dodge_wifi.h", src)
+    shutil.copy2(files / "dodge_scan.h", src)
     shutil.copy2(files / "dodge_peach_port.inc", src)
     patch_frames(src / "lx_80211.c", src / "lx_80211.h", change)
     patch_join(src / "lx_join.c", change)
+    patch_scans(src, change)
