@@ -121,7 +121,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     protect_frame_source: bool = False, adaptive_refresh: bool = False, scanout: str | None = None,
                     hold_surfaces: bool = False, direct_display: bool = False,
                     radio_mac: str | None = None, camera_id: bool = False,
-                    battery_dsp: bool = False, boot_utc: int | None = None) -> str:
+                    battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -130,6 +130,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     protect_frame_source = protect_frame_source or hold_surfaces
     if direct_display and not adaptive_refresh:
         raise ValueError("--direct-display requires --adaptive-refresh")
+    if speakers and not battery_dsp:
+        raise ValueError("--speakers requires the shared --battery-dsp transport")
     if (radio_mac is not None or camera_id or battery_dsp or boot_utc is not None) and (
             window != EXTENDED_WINDOW or not display_buffering):
         raise ValueError("board peripherals require the 16 GiB native display profile")
@@ -164,6 +166,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += f" {RADIO_ARGS} wifi_mac={radio_mac.lower()}"
         if battery_dsp:
             cmdline += " " + BATTERY_ARGS
+        if speakers:
+            cmdline += " dodge_sound=1"
         if boot_utc is not None:
             if not 1700000000 <= boot_utc < 4102444800:
                 raise ValueError("--boot-utc requires Unix seconds in the supported RTC range")
@@ -315,6 +319,10 @@ def encode_xnup_payload(
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
     refresh = [arg for arg in args if arg.startswith("dodge_adaptive_refresh=")]
     direct = [arg for arg in args if arg.startswith("dodge_direct=")]
+    if any(a.startswith("dodge_sound=") for a in args) and (
+            "dodge_sound=1" not in args or "batt_dsp=4" not in args or
+            b"OnePlus LPASS read-only PCM" not in kernel or b"OnePlus 13 stereo ready" not in kernel):
+        raise ValueError("OnePlus stereo requires the PJZ110 speaker kernel and PMIC transport")
     if any(a.startswith(("batt_dsp=", "batt_dsp_wait=")) for a in args):
         if (window != EXTENDED_WINDOW or BATTERY_MARKER not in kernel or
                 not {*BATTERY_ARGS.split(), "rootdev=md0", "bootcpu=5", "cpus=4", "adreno8=23",
@@ -628,6 +636,7 @@ def main() -> int:
         parser.add_argument("--battery-dsp", action="store_true",
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
+        parser.add_argument("--speakers", action="store_true", help="Use the shared .402 DSP and AW88230 pair")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -641,7 +650,7 @@ def main() -> int:
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
-             args.radio_mac is not None or args.camera_id or args.battery_dsp or args.boot_utc is not None or
+             args.radio_mac is not None or args.camera_id or args.battery_dsp or args.speakers or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
             ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
@@ -659,7 +668,7 @@ def main() -> int:
                 gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
                 adaptive_refresh=args.adaptive_refresh, direct_display=args.direct_display,
                 radio_mac=args.radio_mac, camera_id=args.camera_id,
-                battery_dsp=args.battery_dsp, boot_utc=args.boot_utc,
+                battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers,
             )
 
     if args.cmd == "build-payload":

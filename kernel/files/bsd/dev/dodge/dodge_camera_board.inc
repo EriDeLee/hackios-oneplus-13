@@ -7,7 +7,7 @@ struct dodge_cam_board {
 	vm_offset_t core, owner, obs, out[2];
 	uint32_t apid[DCAM_COUNT], gpio[3], io[3];
 	uint8_t saved[2][6];
-	uint32_t ahb, xo, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
+	uint32_t ahb, xo, cam_ahb, vote, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
 	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
@@ -172,9 +172,15 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		 * indication: this branch can idle between MMIO accesses. */
 		b->ahb = reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR);
 		b->xo = reg_rd(gcc_base, GCC_CAMERA_XO_CBCR);
-		if (b->ahb == UINT32_MAX || b->xo == UINT32_MAX) return DCAM_DENIED;
+		b->cam_ahb = reg_rd(gcc_base, GCC_CAMERA_AHB_CBCR);
+		b->vote = reg_rd(gcc_base, GCC_APSS_VOTE_1);
+		if (b->ahb == UINT32_MAX || b->xo == UINT32_MAX ||
+		    b->cam_ahb == UINT32_MAX || b->vote == UINT32_MAX) return DCAM_DENIED;
 		b->branch = true;
-		bool enabled = cbcr_enable(gcc_base, GCC_CAMERA_XO_CBCR, true) &&
+		reg_wr(gcc_base, GCC_APSS_VOTE_1, b->vote | GCC_VOTE1_CAMERA_BITS);
+		bool enabled = (reg_rd(gcc_base, GCC_APSS_VOTE_1) & GCC_VOTE1_CAMERA_BITS) == GCC_VOTE1_CAMERA_BITS &&
+		    cbcr_enable(gcc_base, GCC_CAMERA_AHB_CBCR, false) &&
+		    cbcr_enable(gcc_base, GCC_CAMERA_XO_CBCR, true) &&
 		    cbcr_enable(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, false);
 		printf("dodge: camera clocks XO %#x AHB %#x ready %u\n", reg_rd(gcc_base, GCC_CAMERA_XO_CBCR),
 		    reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR), (unsigned)enabled);
@@ -290,7 +296,13 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 		    b->sleep_cfg, b->sleep_cmd) && ok;
 		reg_wr(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, b->ahb);
 		reg_wr(gcc_base, GCC_CAMERA_XO_CBCR, b->xo);
+		reg_wr(gcc_base, GCC_CAMERA_AHB_CBCR, b->cam_ahb);
+		uint32_t votes = reg_rd(gcc_base, GCC_APSS_VOTE_1);
+		if (votes == UINT32_MAX) return false;
+		reg_wr(gcc_base, GCC_APSS_VOTE_1, (votes & ~GCC_VOTE1_CAMERA_BITS) | (b->vote & GCC_VOTE1_CAMERA_BITS));
 		return ok && !((reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) ^ b->ahb) & 1) &&
+		    !((reg_rd(gcc_base, GCC_APSS_VOTE_1) ^ b->vote) & GCC_VOTE1_CAMERA_BITS) &&
+		    !((reg_rd(gcc_base, GCC_CAMERA_AHB_CBCR) ^ b->cam_ahb) & 1) &&
 		    !((reg_rd(gcc_base, GCC_CAMERA_XO_CBCR) ^ b->xo) & 1);
 	}
 	return false;

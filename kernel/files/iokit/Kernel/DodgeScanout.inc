@@ -369,7 +369,12 @@ dd_complete(uint32_t addr, uint32_t stride, bool sleep)
 			return dd_route() && dd_ttbr() == dodge_scan.root;
 		}
 		uint32_t line = flip_rd(dodge_write_line);
-		if (sleep && slept < 18 && (!line || line < 2700 || line == flip.rows)) {
+		/* R23: the final 1 ms wake often landed after the 8.33 ms
+		 * boundary. Sleep during the bulk transfer, poll just its tail.
+		 * Keep the longer timeout for a delayed start after LTPO idle. */
+		uint64_t elapsed = sleep ? micros(mach_absolute_time() - dodge_scan.began) : 0;
+		if (sleep && slept < 18 && (elapsed < 6200 || elapsed > 9600) &&
+		    (!line || line < 2350 || line == flip.rows)) {
 			IOSleep(1);
 			slept++;
 		} else IODelay(25);

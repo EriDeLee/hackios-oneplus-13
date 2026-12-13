@@ -155,6 +155,90 @@ def bluetooth(file: Path):
 \t\tannibale_bt_ios_serve(addr);""")
 
 
+def peach_transport(fw: Path):
+    # Unlike WCN7850, Peach takes only the remainder via BHIe. The
+    # first 512 KiB has already been accepted through BHI at that point.
+    change(fw, "entries = mhi_bhie_table(table, 4096 / sizeof(MhiBhieEntry), seg_pa, size, SEGMENT);",
+           """if (size != 6840384 || segments != 14) return false;
+\tentries = mhi_bhie_table(table, 4096 / sizeof(MhiBhieEntry), seg_pa + 1, size - SEGMENT, SEGMENT);
+\tif (entries != segments - 1) return false;
+\tprintf("dodge: Peach bootstrap %u, BHIe %u bytes in %u vectors\\n", SEGMENT, size - SEGMENT, entries);""")
+    change(fw, "#define CHANNELS                128u", "#define CHANNELS                72u")
+    change(fw, "#define EVENT_RINGS             2u",
+           "#define EVENT_RINGS             4u\n#define HOST_RINGS              3u")
+    change(fw, "#define IPCR_ELEMENTS           16u", "#define IPCR_ELEMENTS           64u")
+    change(fw, "ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT };",
+           "ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT, 32 * ELEMENT, 0 };")
+    change(fw, "static void\ncontexts(uint64_t pa)", """static bool
+peach_caps(void)
+{
+\tuint32_t at = rd(bar + 0x24), seen[32], count = 0, bw = 0, notify = 0;
+\twhile (at) {
+\t\tif ((at & 3) || count == 32 || !((at >= 0x1c8 && at <= 0x2f8) ||
+\t\t    (at >= 0x720 && at <= 0xff8))) return false;
+\t\tfor (unsigned i = 0; i < count; i++) if (seen[i] == at) return false;
+\t\tseen[count++] = at;
+\t\tuint32_t cap = rd(bar + at);
+\t\tif (cap == UINT32_MAX) return false;
+\t\tif ((cap >> 24) == 3) { if (bw) return false; bw = at + 4; }
+\t\tif ((cap >> 24) == 6) { if (notify) return false; notify = at + 4; }
+\t\tat = (cap >> 12) & 0xfff;
+\t}
+\tprintf("dodge: Peach MHI caps %u BW %#x notify %#x\\n", count, bw, notify);
+\tif (bw && rd(bar + bw)) return false;
+\tif (notify) wr(bar + notify, 0x8000007c);
+\treturn true;
+}
+
+static bool
+contexts(uint64_t pa)""")
+    change(fw, "\tfor (uint32_t i = 0; i < EVENT_RINGS; i++) {",
+           """\t/* IPCR is disabled until mission mode. Event 3 is offloaded:
+\t * leave its entire context zero and never ring its doorbell. */
+\tif (rd(bar + 0x18) != 0x300 || rd(bar + 0x20) != 0x700) return false;
+\tbzero(ctx_va, 32u << 10);
+\tfor (unsigned i = 20; i <= 21; i++) {
+\t\tW32(i * CTX, 2u << 8);
+\t\tW32(i * CTX + 4, i - 19);
+\t\tW32(i * CTX + 8, 1);
+\t}
+\tfor (uint32_t i = 0; i < HOST_RINGS; i++) {""")
+    change(fw, "W32(at, i == 0 ? 0 : 1u << 16);", "W32(at, 0);")
+    change(fw, "W32(at + 8, i + 1);", "W32(at + 8, i == 1 ? 2u : 1u);")
+    text = fw.read_text(encoding="utf8")
+    a = text.index("\twr(bar + 0x58, (uint32_t)pa);")
+    b = text.index("\n}", a)
+    text = text[:a] + """\t/* Stock CNSS aperture. Only the verified EFI pages behind the
+\t * private SMMU route are accessible within these address limits. */
+\twr(bar + 0x5c, 0); wr(bar + 0x58, (uint32_t)pa);
+\twr(bar + 0x64, 0); wr(bar + 0x60, (uint32_t)(pa + ev_off));
+\twr(bar + 0x6c, 0); wr(bar + 0x68, (uint32_t)(pa + cmd_off));
+\twr(bar + 0x84, 0); wr(bar + 0x80, 0x18000000);
+\twr(bar + 0x8c, 0); wr(bar + 0x88, 0xb0000000);
+\twr(bar + 0x9c, 0); wr(bar + 0x98, 0x18000000);
+\twr(bar + 0xa4, 0); wr(bar + 0xa0, 0xb0000000);
+\twr(bar + 0x10, (rd(bar + 0x10) & 0xffffu) | EVENT_RINGS << 16);
+\tif (!peach_caps()) return false;
+\tmhi_pcie_wake();
+\terdb = rd(bar + 0x20);
+\tif (erdb != 0x700) return false;
+\tfor (uint32_t i = 0; i < HOST_RINGS; i++) {
+\t\twr(bar + erdb + 8 * i + 4, 0);
+\t\twr(bar + erdb + 8 * i, (uint32_t)(ev_base[i] + ev_len[i] - ELEMENT));
+\t}
+\treturn true;""" + text[b:]
+    if text.count("r < EVENT_RINGS; r++") != 2:
+        raise ValueError("unexpected MHI event processing")
+    text = text.replace("r < EVENT_RINGS; r++", "r < HOST_RINGS; r++")
+    fw.write_text(text, encoding="utf8")
+    change(fw, "\tcontexts(ctx_pa);\n\tmhi_pcie_pause", "\tmhi_pcie_pause")
+    change(fw, "\t\t\tcontexts(ctx_pa);", "\t\t\tif (!contexts(ctx_pa)) return false;")
+    change(fw, "unsigned moved = events(0) + events(1);", "unsigned moved = events(0) + events(1) + events(2);")
+    change(fw, "\t\tev_local[r] = device;", """\t\tif (device < ev_pa[r] || device >= ev_pa[r] + ev_len[r] ||
+\t\t    ((device - ev_pa[r]) & (ELEMENT - 1))) return false;
+\t\tev_local[r] = device;""")
+
+
 def patch_radio(kdir: Path, repo: Path):
     dev = kdir / "xnu/files/bsd/dev"
     mhi = dev / "mhi"
@@ -314,6 +398,7 @@ bt_default_address(uint8_t out[6])
     change(fw, 'static uint32_t smmu_streams, smmu_bank, smmu_cb;', 'static uint32_t smmu_streams;')
     change(fw, '\tsmmu_bank = banks - 1;\n\tsmmu_cb = (pages + smmu_bank) * 0x1000;\n', '')
     change(fw, "static void\ncard_power_up(void)", "static void __attribute__((unused))\ncard_power_up(void)")
+    peach_transport(fw)
 
 
 def patch_wifi(kdir: Path):
