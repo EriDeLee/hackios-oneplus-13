@@ -608,6 +608,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R74 (graphics 79, normal layout) | 37.36 | 18.87 | 97 | 91.06 ms |
 | R77 (display 81, R48 layout) | 44.30 | 18.17 | 94 | 82.73 ms |
 | R78 (display 81, normal layout) | 42.33 | 16.33 | 89 | 99.32 ms |
+| R80 (graphics 83, normal layout) | 43.95 | 14.38 | 98 | 140.71 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -641,6 +642,7 @@ drag, with a return to the first home page between scenes.
 | R72 Notification Center | 36.28 (11) | 26.82 (2) | 41.40 ms | 253.84 ms | 63.17 |
 | R74 Notification Center | 18.84 (11) | 6.36 (2) | 240.02 ms | 72.64 ms | 62.99 |
 | R77 Notification Center | 28.74 (10) | 20.13 (1) | 49.67 ms | 243.73 ms | 61.02 |
+| R80 Notification Center | 34.70 (10) | 30.19 (1) | 33.12 ms | 257.27 ms | 61.33 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -650,6 +652,7 @@ drag, with a return to the first home page between scenes.
 | R72 Control Center | 14.66 (13) | 10.07 (2) | 107.58 ms | 226.35 ms | 76.43 |
 | R74 Control Center | 14.12 (13) | 6.53 (2) | 215.14 ms | 104.85 ms | 76.61 |
 | R77 Control Center | 13.20 (13) | 6.53 (2) | 215.20 ms | 108.90 ms | 76.19 |
+| R80 Control Center | 13.29 (13) | 6.36 (2) | 215.26 ms | 105.89 ms | 76.43 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -901,6 +904,20 @@ prove that only BGRA8 is used. A later use of the second attachment
 takes the normal framebuffer barrier and rebinds both. The pass then
 stays wide until the logical attachments change.
 
+The R80 drag produced 4,598 presentations. Its worst gap began at
+6.37 s, including 126.28 ms before SwapEnd. Of the slowest 46 intervals,
+45 had complete stage data. During the drag the driver also logged
+3,144 lines describing linked shader graphs. These dumps now require
+`ANNIBALE_METAL_LOG_VERBOSE=1`.
+
+The R81 GPU profile logged 25,312 full-size six-tile passes with both
+targets in Control Center, versus one two-tile pass with one target.
+The samples showing primary-only bindings were mostly for smaller
+textures. In Notification Center, ten full display windows averaged
+13.20 ms of GPU wait. R82 tests the same shader and attachment checks
+on already initialized full-size private targets. `--profile-gpu-passes`
+adds counts of eligible and physically narrowed native draws.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -953,6 +970,7 @@ direct transfers.
 | R74 | — | — | 114.67 | 0 |
 | R77 (R48 layout) | — | — | 115.94 | 0 |
 | R78 | — | — | 114.84 | 1 |
+| R80 | — | — | 115.38 | 1 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
