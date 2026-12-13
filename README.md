@@ -604,6 +604,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R67 (display 76) | 27.82 | 12.05 | 93 | 157.29 ms |
 | R70 (display 77, R48 layout) | 31.86 | 11.62 | 95 | 157.33 ms |
 | R71 (display 77, normal layout) | 31.40 | 10.41 | 93 | 182.10 ms |
+| R72 (graphics 78, normal layout) | 36.94 | 17.69 | 93 | 107.61 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -634,12 +635,14 @@ drag, with a return to the first home page between scenes.
 | R61 Notification Center | 31.33 (11) | 26.83 (2) | 41.40 ms | 248.43 ms | 63.23 |
 | R62 Notification Center | 20.95 (11) | 7.79 (2) | 215.21 ms | 72.97 ms | 63.05 |
 | R70 Notification Center | 19.12 (10) | 4.83 (1) | 206.97 ms | 74.89 ms | 62.35 |
+| R72 Notification Center | 36.28 (11) | 26.82 (2) | 41.40 ms | 253.84 ms | 63.17 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
 | R61 Control Center | 13.57 (12) | 7.08 (2) | 198.63 ms | 100.05 ms | 70.36 |
 | R62 Control Center | 13.58 (12) | 10.98 (2) | 91.06 ms | 188.74 ms | 69.89 |
 | R70 Control Center | 14.60 (13) | 10.84 (2) | 92.27 ms | 219.29 ms | 74.52 |
+| R72 Control Center | 14.66 (13) | 10.07 (2) | 107.58 ms | 226.35 ms | 76.43 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -822,6 +825,31 @@ was deliberately cancelled after the fifth contact to inspect the
 settled connectivity page. That sequence is excluded. The loader's
 snapshot is an idle copy and can be stale during continuous motion.
 
+R72 folded initialization of eligible private color textures into the
+first full render pass. This lets the GPU clear tiles before drawing
+instead of submitting a separate blit and waiting for idle. Earlier
+sampling, mapping, copying or creating a view still requires the original
+clear. The device reported first-pass clears in both backboardd and
+SpringBoard. The drag produced 4,562 frames in 40.001 s. The largest gap
+began at 376.58 ms, before the first turn. Both the single capture and
+the joined logs produced identical transfer times and stage records
+after trimming an exact copy of a later stage spliced into the boot prefix.
+
+The first R72 notification pull took 253.84 ms to produce a frame,
+including 240.26 ms before SwapEnd. That delay preceded the first
+in-contact interval, so the better 1% Low does not reflect it. Of 185
+recorded notification gaps of at least 22 ms, 184 included a GPU wait
+over 15 ms. Control Center's first frame took 226.35 ms, including
+207.16 ms before SwapEnd. Its 13 slowest intervals averaged 48.76 ms
+before SwapEnd. `desk-six` after the panels scored 18.94 FPS 1% Low.
+
+R73 ran both profilers, starting with Control Center. The 23 recorded
+returns to its 12-control page retained all 12 views and took a median
+0.62 ms. Of the 64 sampled first-pass clear reports across the boot,
+61 included a zero clear of just the second target. The next experiment
+leaves initialization pending if neither the current clear nor the draw
+touches that target. Every subsequent use is checked again.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -870,6 +898,7 @@ direct transfers.
 | R67 | — | — | 112.85 | 0 |
 | R70 (R48 layout) | — | — | 114.20 | 1 |
 | R71 | — | — | 115.59 | 0 |
+| R72 | — | — | 114.76 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s

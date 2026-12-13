@@ -107,6 +107,20 @@ class TimingTests(unittest.TestCase):
         lines.append("dodge: stages 3 40000 122000 123000 148000 150000 160000 159000")
         self.assertEqual(tail_stages(touches, slow_frames(lines, touches))["gpu_wait_mean_ms"], 25)
 
+    def test_spliced_future_stage_requires_exact_copy_after_overlap(self):
+        anchor = "dodge: shown 410 1 2 2 10000 8000"
+        stage = "dodge: stages 3 18000 20000 21000 27000 28000 43000 41000"
+        first = ["boot prefix" + stage, anchor]
+        second = [anchor, stage, "dodge: shown 411 3 3 1 43000"]
+        touches = [Touch(0, 50000, (10000, 18000, 43000))]
+        joined = join_snapshots([first, second])
+        self.assertEqual(joined, ["boot prefix", *second])
+        self.assertEqual(list(slow_frames(joined, touches))[0]["interval_us"], 25000)
+        for bad in ([anchor, stage.replace("21000", "22000")], [anchor, stage, stage]):
+            with self.assertRaises(ValueError):
+                list(slow_frames(join_snapshots([first, bad]), touches))
+        self.assertEqual(join_snapshots([first, [anchor]]), first)
+
     def test_first_completion_cuts_off_idle_and_work_before_down(self):
         touches = [Touch(100_000, 120_000, (108_000,)), Touch(200_000, 250_000, ()),
                    Touch(400_000, 800_000, (686_210, 702_880))]

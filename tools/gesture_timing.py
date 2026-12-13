@@ -41,6 +41,7 @@ def join_snapshots(snapshots):
     IDs, absolute time and deltas, then let capture validate continuity.
     """
     merged = []
+    prefix_stages = None
     for lines in snapshots:
         if not merged:
             merged = list(lines)
@@ -55,9 +56,28 @@ def join_snapshots(snapshots):
                    if (match := TRANSFER.search(line)) and match[1] == anchor]
         if len(overlap) != 1:
             raise ValueError("ambiguous or missing snapshot overlap")
+        # R72: the newest stage record appeared spliced onto a line in
+        # the loader's boot prefix, before the first transfer of the run.
+        # Its completion postdated the snapshot's *last* transfer. Only
+        # trim that misplaced suffix if an overlapping capture supplies
+        # the exact same eight fields in the tail after the anchor.
+        if prefix_stages is None:
+            last_us = sum(map(int, anchor.split()[4:]))
+            prefix_stages = {}
+            for i, line in enumerate(merged[:position]):
+                stage = STAGES.search(line)
+                if stage and stage.start() and int(stage[1].split()[6]) > last_us:
+                    prefix_stages.setdefault(stage[1], (i, stage.start()))
+        tail = lines[overlap[0] + 1:]
+        if prefix_stages:
+            for line in tail:
+                stage = STAGES.search(line)
+                if stage and stage[1] in prefix_stages:
+                    i, start = prefix_stages.pop(stage[1])
+                    merged[i] = merged[i][:start]
         # The trailer of a live read can end halfway through a contact
         # record. Use only its fully captured copy from the next snapshot.
-        merged[position + 1:] = lines[overlap[0] + 1:]
+        merged[position + 1:] = tail
     return merged
 
 
