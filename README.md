@@ -596,6 +596,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R55 (build 66) | 16.85 | 9.14 | 81 | 190.42 ms |
 | R57 (build 67) | 19.10 | 11.18 | 77 | 165.55 ms |
 | R59 (builds 67 + 68, R48 layout) | 32.79 | 15.83 | 91 | 124.18 ms |
+| R61 (builds 69 + 71, normal layout) | 30.63 | 14.38 | 84 | 182.15 ms |
+| R62 (builds 69 + 72) | 28.13 | 12.58 | 84 | 190.40 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -623,9 +625,13 @@ drag, with a return to the first home page between scenes.
 | R52 Notification Center | 32.31 (10) | 30.16 (1) | 33.15 ms | 286.21 ms | 60.79 |
 | R55 Notification Center | 19.89 (11) | 6.90 (2) | 240.05 ms | 77.14 ms | 62.46 |
 | R57 Notification Center | 19.55 (10) | 4.17 (1) | 239.99 ms | 72.89 ms | 61.50 |
+| R61 Notification Center | 31.33 (11) | 26.83 (2) | 41.40 ms | 248.43 ms | 63.23 |
+| R62 Notification Center | 20.95 (11) | 7.79 (2) | 215.21 ms | 72.97 ms | 63.05 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
+| R61 Control Center | 13.57 (12) | 7.08 (2) | 198.63 ms | 100.05 ms | 70.36 |
+| R62 Control Center | 13.58 (12) | 10.98 (2) | 91.06 ms | 188.74 ms | 69.89 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -710,9 +716,34 @@ one-second turn, take the largest interval starting between 50 ms
 before and 100 ms after the turn. Across all 39 turns, 39 reached
 40 ms on R48, 39 on R57 and one on R59. The median of the 38 repeat
 turns was 70.34, 49.65 and 24.85 ms respectively. The full scores
-include the first turn. R59 is a result for the R48 layout only;
-the adapter still needs a run with R57's widgets. At 42% reported
-charge the helper closed before `desk-48`.
+include the first turn. R59 is a result for the R48 layout only.
+At 42% reported charge the helper closed before `desk-48`.
+
+R61 restored the R57 widget arrangement and confirmed child reuse.
+The median longest gap on the 38 repeat turns fell from 49.65 ms on
+R57 to 25.38 ms. Three of 39 turns reached 40 ms. The first reversal
+still took 182.15 ms, with 163.81 ms before SwapEnd. The 40.001 s
+drag produced 4,461 confirmed frames (111.52 FPS); the slowest 45
+intervals averaged 32.65 ms. `desk-six` after both panels recorded
+21.13 FPS 1% Low on three intervals. No swaps were lost in the
+complete five-second windows. The first notification pull took
+248.43 ms to produce a completion; 228.36 ms of that preceded SwapEnd.
+GPU wait exceeded 15 ms in 181 of 185 notification intervals at least
+22 ms long. It exceeded 15 ms in none of 82 such Control Center gaps.
+
+R62 tracks the color indices used by the compiled IR3 framebuffer fetch
+instructions. The A830 can omit an attachment's tile load only if all
+draws mask its writes, no shader fetches it and no clear or resolve uses
+it. Indirect or unclassified reads keep both loads. In the 208 compositor
+pipelines tested individually, 64 more pipelines qualified than with the
+earlier check. A real pass can contain many pipelines. The device confirmed
+the FP16 skip with a fetch from target zero; there was no confirmation of a
+target-zero skip. Across the ten complete windows of each panel test,
+mean GPU wait went from 13.00 to 12.81 ms in Notification Center and
+4.77 to 4.42 ms in Control Center. This did not improve the drag tail.
+The largest drag gap spent 166.10 ms before SwapEnd. A first notification
+completion at 34 ms was followed by a 215.21 ms gap. The subsequent
+`desk-six` measured 13.35 FPS 1% Low on three samples.
 
 #### Frame stages and longer tests
 
@@ -754,6 +785,8 @@ direct transfers.
 | R55 | — | — | 105.94 | 0 |
 | R57 | — | — | 109.59 | 0 |
 | R59 (R48 layout) | — | — | 112.91 | 0 |
+| R61 | — | — | 112.17 | 0 |
+| R62 | — | — | 113.07 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
@@ -916,6 +949,11 @@ replay worker moves to the next one. It checks the original module and
 graph keys before reuse. Other clients keep the native order. When
 booting with a four-client packet, the periodic exporter runs only if
 `--collect-ui-pipelines` was also requested.
+On R61 the compositor replayed 206 entries and found two already
+cached; SpringBoard replayed 14 and found 108; WidgetRenderer replayed
+72 and found one. The wallpaper extension found all eight cached. No
+new render pipeline builds were recorded in SpringBoard or WidgetRenderer
+during the drag.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
