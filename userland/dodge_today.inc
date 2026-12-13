@@ -31,6 +31,7 @@ static id<DodgeTodayList> today_transition;
 static id today_departing;
 static NSHashTable *launch_list;
 static SEL today_grid;
+static NSHashTable *launch_stacks;
 
 static bool
 home_sidebar(id<DodgeToday> controller)
@@ -116,6 +117,14 @@ stack_hidden(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 	} @finally {
 		today_departing = previous;
 	}
+	if ([launch_stacks containsObject:stack]) {
+		id child = [stack childViewControllers].firstObject;
+		if (child) {
+			if (!today_children) today_children = [[NSMapTable weakToWeakObjectsMapTable] retain];
+			[today_children setObject:child forKey:stack];
+			note_once(LaunchChildReady, "Today hidden stack has child");
+		}
+	}
 	note_once(StackHidden, "Today stack completed disappearance");
 }
 
@@ -147,9 +156,21 @@ stack_keep(id<DodgeWidgetStack> stack, SEL cmd)
 	 * before the list released its cells. Accept it only inside that
 	 * very stack's disappearance, never change its visibility status. */
 	bool departing = today_departing == stack && status == 2;
-	if (!child || !hosted || (status != 1 && !departing)) return NO;
+	if (!hosted || (status != 1 && !departing)) return NO;
 	if (!early && today_transition != list && (!ticket || [list cellVisibility] != 1 ||
 	    cells.count || pending != ticket.firstObject)) return NO;
+	if (!child) {
+		/* R63 prefetched the icon views, but the first hidden layout
+		 * had zero children. Let that layout prepare the active child
+		 * while the native widget host still reports hidden status 1. */
+		if (status != 1 || ticket.count != 2 || [launch_list anyObject] != list ||
+		    cells.count || pending != ticket.firstObject || [launch_stacks containsObject:stack] ||
+		    launch_stacks.count >= 8) return NO;
+		if (!launch_stacks) launch_stacks = [[NSHashTable weakObjectsHashTable] retain];
+		[launch_stacks addObject:stack];
+		note_once(LaunchChild, "Today requested hidden stack child");
+		return YES;
+	}
 	if (!today_children) today_children = [[NSMapTable weakToWeakObjectsMapTable] retain];
 	[today_children setObject:child forKey:stack];
 	note_once(StackKeep, departing ? "Today stack kept for reversal during transition" :
@@ -166,6 +187,7 @@ stack_returning(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 			note_once(StackReturning, "Today stack reused existing child");
 		[today_children removeObjectForKey:stack];
 		[today_stacks removeObjectForKey:stack];
+		[launch_stacks removeObject:stack];
 	}
 	((StackAppearance)original[StackReturning])(stack, cmd, animated);
 }
@@ -193,11 +215,99 @@ today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
 	update(controller, cmd, list);
 }
 
+@protocol DodgeHomePages <NSObject>
+- (BOOL)isVertical;
+- (BOOL)isEditing;
+- (BOOL)isRotating;
+- (NSUInteger)iconPageCount;
+- (NSUInteger)contentVisibility;
+- (NSInteger)currentPageIndex;
+- (NSInteger)firstIconPageIndex;
+- (NSArray *)iconListViews;
+@end
+
+/* 23G90 uses numberOfInitialPagesToPreferVisible only after intersection
+ * with the viewport. Once settled it still calls hideAllIcons on the
+ * adjacent list. Keep its allocation in the native non-visible set. */
+static id<DodgeHomePages> updating_home;
+static NSMapTable *home_grids;
+
+static void
+home_grid_update(id<DodgeHomePages> root, SEL cmd, BOOL layout)
+{
+	typedef void (*Update)(id, SEL, BOOL);
+	Update update = (Update)original[HomeGridUpdate];
+	if (![NSThread isMainThread]) {
+		update(root, cmd, layout);
+		return;
+	}
+	id<DodgeHomePages> previous = updating_home;
+	updating_home = nil;
+	@try {
+		if (ready && ![root isEditing] && ![root isVertical] && ![root isRotating] &&
+		    [root iconPageCount] >= 2) {
+			NSUInteger state = [root contentVisibility];
+			NSInteger page = [root currentPageIndex], first = [root firstIconPageIndex];
+			if ((state == 0 || state == 3) && first >= 0 && page >= first && page - first < 2)
+				updating_home = root;
+		}
+		update(root, cmd, layout);
+	} @finally {
+		updating_home = previous;
+	}
+}
+
+static bool
+home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
+{
+	NSIndexSet *ticket = [home_grids objectForKey:list];
+	if (mode != 2 || visible.count || prefetch.count || !updating_home) {
+		if (ticket) {
+			if ((mode == 0 || visible.count) && [list prefetchedGridCellIndexes] == ticket)
+				note_once(HomeGridReused, "Home adjacent grid reactivated");
+			[home_grids removeObjectForKey:list];
+		}
+		return false;
+	}
+	/* The model count can advance before the backing view array. */
+	NSArray *pages = [updating_home iconListViews];
+	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 || (pages[0] != list && pages[1] != list) ||
+	    [list isEditing] || ![list model]) return false;
+	NSIndexSet *pending = [list prefetchedGridCellIndexes];
+	if (pending.count && pending != ticket) return false;
+	NSUInteger cols = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
+	if (!cols || cols > 12 || !rows || rows > 12 || cols * rows > 72) return false;
+	NSIndexSet *grid = ticket && ticket.count == cols * rows ? ticket :
+	    [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, cols * rows)];
+	((TodayCellAction)original[TodayCells])(list, cmd, 1, [NSIndexSet indexSet], grid);
+	pending = [list prefetchedGridCellIndexes];
+	if ([list cellVisibility] == 1 && ![list visibleGridCellIndexes].count && [pending isEqualToIndexSet:grid]) {
+		if (!home_grids) home_grids = [[NSMapTable weakToWeakObjectsMapTable] retain];
+		[home_grids setObject:pending forKey:list];
+		note_once(HomeGridHeld, "Home adjacent grid prefetched");
+	}
+	return true;
+}
+
+static void
+release_home_grids(void)
+{
+	for (id<DodgeTodayList> list in [[home_grids keyEnumerator] allObjects]) {
+		NSIndexSet *ticket = [home_grids objectForKey:list];
+		[home_grids removeObjectForKey:list];
+		if (ticket && [list cellVisibility] == 1 && ![list visibleGridCellIndexes].count &&
+		    [list prefetchedGridCellIndexes] == ticket)
+			((TodayCellAction)original[TodayCells])(list, today_grid, 2, nil, nil);
+	}
+}
+
 static void
 today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
 	TodayCellAction apply = (TodayCellAction)original[TodayCells];
 	id<DodgeToday> owner = [NSThread isMainThread] ? [today_owners objectForKey:list] : nil;
+	if (!owner && [NSThread isMainThread] && (updating_home || home_grids) &&
+	    home_grid_cells(list, cmd, mode, visible, prefetch)) return;
 	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) {
 		apply(list, cmd, mode, visible, prefetch);
 		return;
@@ -372,6 +482,7 @@ home_leaving(id<DodgeHomeManager> manager, SEL cmd, id root)
 	if ([NSThread isMainThread] && [manager rootFolderController] == root) {
 		home_generation++;
 		release_launch_rows();
+		release_home_grids();
 	}
 }
 
@@ -382,12 +493,6 @@ today_method(Class cls, SEL sel, const char *encoding)
 	const char *type = method ? method_getTypeEncoding(method) : NULL;
 	return type && !strcmp(type, encoding);
 }
-
-@protocol DodgeHomePages <NSObject>
-- (BOOL)isVertical;
-- (BOOL)isEditing;
-- (NSUInteger)iconPageCount;
-@end
 
 /* Let the native root folder retain the first two icon grids. Its own
  * contentVisibility and page type checks still decide what can be shown.
@@ -469,4 +574,12 @@ install_today(void)
 	if (original[HomeLeaving])
 		install(HomeEntering, "SBHIconManager", false, "rootFolderControllerViewWillAppear:",
 		    "v24@0:8@16", (IMP)home_entering);
+	Class root = objc_lookUpClass("SBRootFolderView");
+	if (original[HomePages] && original[HomeLeaving] && today_method(root, @selector(isRotating), "B16@0:8") &&
+	    today_method(root, @selector(contentVisibility), "Q16@0:8") &&
+	    today_method(root, @selector(firstIconPageIndex), "q16@0:8") &&
+	    today_method(root, @selector(currentPageIndex), "q16@0:8") &&
+	    today_method(root, @selector(iconListViews), "@16@0:8"))
+		install(HomeGridUpdate, "SBRootFolderView", false, "updateIconListIndexAndVisibility:",
+		    "v20@0:8B16", (IMP)home_grid_update);
 }

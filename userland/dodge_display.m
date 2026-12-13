@@ -48,7 +48,8 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, JoinReady,
     SystemReused, AppReused, TodayCleanup, TodayUpdate, TodayCells, TodayExpired, TodayReused,
     HomePages, StackLeaving, StackHidden, StackDecision, StackKeep, StackReturning,
-    HomeEntering, HomeLeaving, HomePrefetch, HomeReused, HomeSkipped, Count };
+    HomeEntering, HomeLeaving, HomePrefetch, HomeReused, HomeSkipped,
+    LaunchChild, LaunchChildReady, HomeGridUpdate, HomeGridHeld, HomeGridReused, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static unsigned shift = 10;

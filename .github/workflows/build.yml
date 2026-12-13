@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R63 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R65 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -577,6 +577,9 @@ jobs:
             grep -aq 'Today stack reused existing child' "dist-out/$display"
             grep -aq 'Today launch prefetched' "dist-out/$display"
             grep -aq 'Today launch rows reactivated' "dist-out/$display"
+            grep -aq 'Today requested hidden stack child' "dist-out/$display"
+            grep -aq 'Home adjacent grid prefetched' "dist-out/$display"
+            grep -aq 'Home adjacent grid reactivated' "dist-out/$display"
             grep -aq 'Wi-Fi sheet adapters ready' "dist-out/$display"
             grep -aq 'Wi-Fi header margins active' "dist-out/$display"
             grep -aq 'Wi-Fi rows above keyboard' "dist-out/$display"
