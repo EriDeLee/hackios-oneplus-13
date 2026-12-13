@@ -134,12 +134,17 @@ stack_keep(id<DodgeWidgetStack> stack, SEL cmd)
 		    (unsigned long)status, (int)hosted, child != nil, (int)early, ticket != nil);
 		note_once(StackDecision, line);
 	}
-	if (!child || !hosted || status != 1) return NO;
+	/* R57: the disappearing layout still had status 2 (transition)
+	 * before the list released its cells. Accept it only inside that
+	 * very stack's disappearance, never change its visibility status. */
+	bool departing = today_departing == stack && status == 2;
+	if (!child || !hosted || (status != 1 && !departing)) return NO;
 	if (!early && today_transition != list && (!ticket || [list cellVisibility] != 1 ||
 	    cells.count || pending != ticket.firstObject)) return NO;
 	if (!today_children) today_children = [[NSMapTable weakToWeakObjectsMapTable] retain];
 	[today_children setObject:child forKey:stack];
-	note_once(StackKeep, "Today stack kept for reversal");
+	note_once(StackKeep, departing ? "Today stack kept for reversal during transition" :
+	    "Today stack kept for reversal");
 	return YES;
 }
 
