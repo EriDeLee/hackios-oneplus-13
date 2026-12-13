@@ -66,7 +66,8 @@ int main(int argc, char **argv)
 	if ((argc != 1 && !ui) || sysctlbyname("kern.bootargs", args, &size, NULL, 0) ||
 	    size >= sizeof(args) || !strstr(args, "outbox_mb=16") || strstr(args, "rec_") ||
 	    (ui && !strstr(args, "dodge_gestures=1"))) return 0;
-	struct ui_header header = { .magic = "DODGEUI1" };
+	struct ui_header header = {0};
+	memcpy(header.magic, "DODGEUI1", sizeof(header.magic));
 	int files[4] = {-1, -1, -1, -1};
 	unsigned counts[4] = {0};
 	const unsigned slots = ui ? 4 : 1;
