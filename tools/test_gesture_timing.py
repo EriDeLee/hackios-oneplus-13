@@ -1,6 +1,6 @@
 import unittest
 
-from gesture_timing import Touch, capture, first_stages, join_snapshots, slow_frames, summary, tail_stages
+from gesture_timing import Touch, capture, first_stages, join_snapshots, meets_110, slow_frames, summary, tail_stages
 
 
 class TimingTests(unittest.TestCase):
@@ -117,3 +117,17 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(list(slow_frames(lines, touches)))
         with self.assertRaises(ValueError):
             list(first_stages([lines[1].replace("346920", "410000")], touches))
+
+    def test_ten_minute_rate_requires_both_unrounded_tail_and_continuity(self):
+        frames = tuple(range(0, 600_000_001, 8333))
+        self.assertTrue(meets_110([Touch(0, 600_000_000, frames)]))
+        self.assertFalse(meets_110([Touch(0, 599_999_999, frames)]))
+        # Missing the opening 120 ms hurts the first second but not the interval statistic.
+        self.assertFalse(meets_110([Touch(0, 600_000_000, frames[15:])]))
+        # A slowest interval of 9091 us rounds to 110.00. A <110 rate still fails.
+        stream = tuple(t for i in range(70_000) if (t := i * 8800 + (i // 90) * 291) <= 600_000_000)
+        sample = [Touch(0, 600_000_000, stream)]
+        result = summary(sample)
+        self.assertEqual(result["low_1_fps"], 110.00)
+        self.assertGreaterEqual(result["worst_second_fps"], 110)
+        self.assertFalse(meets_110(sample))

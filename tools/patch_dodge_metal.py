@@ -339,44 +339,21 @@ def patch_freedreno(fd: Path):
    batch->subpass->num_draws++;
    if (batch->framebuffer.nr_cbufs == 2 && !cbuf_written(ctx, 1))
       batch->dodge_masked_draws++;""")
-    # On this chip each native two-attachment pass takes six bins. For
-    # the single-output UI case, expand Mesa's five-draw bypass threshold.
-    # The ordinary sysmem path still applies all draws, barriers and blend
-    # state, including destination reads. Never bypass framebuffer fetch.
-    gmem = fd / "freedreno_gmem.c"
-    change(gmem, "void\nfd_gmem_render_tiles(struct fd_batch *batch)", """static bool
-dodge_native_sysmem(struct fd_batch *batch)
-{
-   const struct pipe_framebuffer_state *fb = &batch->framebuffer;
-   if (batch->ctx->screen->gen != 8 || batch->nondraw || batch->tessellation ||
-       batch->num_draws <= 5 || batch->num_draws > 48 || batch->cleared ||
-       batch->gmem_reason || fd_patch_num_elements(&batch->fb_read_patches) ||
-       batch->dodge_masked_draws != batch->num_draws ||
-       batch->resolve != PIPE_CLEAR_COLOR0 || !(batch->restore & PIPE_CLEAR_COLOR0) ||
-       fb->width != 1440 || fb->height != 3168 || fb->nr_cbufs != 2 ||
-       fb->samples != 1 || fb->zsbuf.texture ||
-       fb->cbufs[0].texture == fb->cbufs[1].texture ||
-       fb->cbufs[1].format != PIPE_FORMAT_R16G16B16A16_FLOAT)
-      return false;
-   for (unsigned i = 0; i < 2; i++) {
-      const struct pipe_surface *s = &fb->cbufs[i];
-      if (!s->texture || s->nr_samples || s->texture->nr_samples > 1 ||
-          s->first_layer != s->last_layer)
-         return false;
-   }
-   return true;
-}
+    # R55's expanded sysmem path increased GPU wait on the Today turn.
+    # Keep the standard tuner. Elide an identical vertex fetch descriptor
+    # only when the driver already tracks this resource in this draw batch.
+    change(fd / "freedreno_state.c", """   struct fd_vertexbuf_stateobj *so = &ctx->vtx.vertexbuf;
+   int i;""", """   struct fd_vertexbuf_stateobj *so = &ctx->vtx.vertexbuf;
+   unsigned i;
 
-void
-fd_gmem_render_tiles(struct fd_batch *batch)""")
-    change(gmem, "      if (fd_autotune_use_bypass(&ctx->autotune, batch) && !FD_DBG(GMEM)) {",
-           """      if (!FD_DBG(GMEM) && dodge_native_sysmem(batch)) {
-         static unsigned reported;
-         if (!__atomic_load_n(&reported, __ATOMIC_RELAXED) &&
-             !__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
-            printf("dodge: native single-output sysmem %u draws\\n", batch->num_draws);
-         sysmem = true;
-      } else if (fd_autotune_use_bypass(&ctx->autotune, batch) && !FD_DBG(GMEM)) {""")
+   if (ctx->screen->gen == 8 && vb && count == 1 && so->enabled_mask == 1 &&
+       !vb[0].is_user_buffer && vb[0].buffer.resource &&
+       vb[0].buffer.resource == so->vb[0].buffer.resource &&
+       vb[0].buffer_offset == so->vb[0].buffer_offset &&
+       ctx->batch && !ctx->batch_nondraw && !ctx->last.dirty &&
+       !(ctx->dirty & (FD_DIRTY_VTXSTATE | FD_DIRTY_VTXBUF)) &&
+       !needs_dirty_resource(ctx, vb[0].buffer.resource, false))
+      return;""")
     change(fd / "a6xx/fd6_gmem.cc", """prepare_tile_setup(struct fd_batch *batch)
 {
    if (batch->restore) {""", """prepare_tile_setup(struct fd_batch *batch)

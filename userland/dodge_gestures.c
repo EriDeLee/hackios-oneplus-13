@@ -271,15 +271,17 @@ scene(const char *name, unsigned long long sequence, uint64_t deadline)
 }
 
 static bool
-glide(bool interior)
+glide(bool interior, bool sustained, unsigned long long sequence, uint64_t deadline)
 {
 	/* The legacy return crosses into Today View. For a separate control,
 	 * move 28 extra samples into the page, then run exactly the same 40
-	 * cycles there. Keep both the original path and its measurement. */
-	const unsigned y = 38000, count = 10000;
+	 * cycles there. The endurance run uses the unmodified boundary. */
+	const unsigned y = 38000, count = sustained ? 150000 : 10000;
 	const unsigned lead = interior ? 28 : 0;
 	int x = 54500;
 	uint64_t down = mach_absolute_time();
+	if (sustained && (interior || down >= deadline ||
+	    deadline - down < 601000000000ull * tb.denom / tb.numer)) return false;
 	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
 	uint64_t start = mach_absolute_time(), worst = 0;
 	bool ok = true;
@@ -294,6 +296,11 @@ glide(bool interior)
 		int delta = phase <= 125 ? phase : 250 - phase;
 		x = 54500 - ((int)(i < lead ? i : lead) + delta) * 348;
 		if (!send_one(ANNIBALE_TOUCH_MOVE, 0, x, y)) { ok = false; break; }
+		/* A host stop cancels the endurance run even during contact. */
+		if (sustained && i % 125 == 0 && (now >= deadline || !still_requested(sequence))) {
+			ok = false;
+			break;
+		}
 	}
 	bool released = send_one(ANNIBALE_TOUCH_UP, 0, x, y);
 	uint64_t up = mach_absolute_time();
@@ -315,8 +322,9 @@ run(const char *name, unsigned long long sequence, uint64_t deadline)
 	if (!strcmp(name, "edit-done")) return tap(321, 24);
 	if (!strcmp(name, "wifi-row-one")) return tap(117, 427);
 	if (!strcmp(name, "wifi-row-two")) return tap(117, 480);
-	if (!strcmp(name, "glide")) return glide(false);
-	if (!strcmp(name, "glide-inner")) return glide(true);
+	if (!strcmp(name, "glide")) return glide(false, false, sequence, deadline);
+	if (!strcmp(name, "glide-inner")) return glide(true, false, sequence, deadline);
+	if (!strcmp(name, "glide-600")) return glide(false, true, sequence, deadline);
 	if (!strcmp(name, "settings")) return tap(136, 582);
 	if (!strcmp(name, "wifi-pane")) return tap(120, 348);
 	if (!strcmp(name, "bluetooth-pane")) return tap(120, 400);

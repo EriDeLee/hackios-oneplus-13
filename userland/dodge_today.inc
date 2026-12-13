@@ -21,6 +21,7 @@ typedef void (*TodayCellAction)(id, SEL, NSInteger, NSIndexSet *, NSIndexSet *);
 static char today_key;
 static NSMapTable *today_owners;
 static id<DodgeTodayList> today_transition;
+static id today_departing;
 
 static bool
 home_sidebar(id<DodgeToday> controller)
@@ -65,6 +66,13 @@ stack_list(id<DodgeWidgetStack> stack)
 	return nil;
 }
 
+static bool
+can_prefetch(id<DodgeTodayList> list, NSIndexSet *cells, NSIndexSet *pending)
+{
+	return [cells isKindOfClass:[NSIndexSet class]] && cells.count && !pending.count &&
+	    (cells.count <= 256 || (cells.count <= 4096 && [list visibleIcons].count <= 24));
+}
+
 static void
 stack_leaving(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 {
@@ -80,20 +88,55 @@ stack_leaving(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
 	((StackAppearance)original[StackLeaving])(stack, cmd, animated);
 }
 
+/* R55: viewWillDisappear came before the row-release callback. The
+ * disappearing stack can run its final layout with all 36 cells still
+ * listed as visible. Allow that one call to bridge to the list ticket.
+ * An ordinary query before or after the callback has no early credit. */
+static void
+stack_hidden(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
+{
+	StackAppearance hidden = (StackAppearance)original[StackHidden];
+	if (![NSThread isMainThread] || ![today_stacks objectForKey:stack]) {
+		hidden(stack, cmd, animated);
+		return;
+	}
+	id previous = today_departing;
+	today_departing = stack;
+	@try {
+		hidden(stack, cmd, animated);
+	} @finally {
+		today_departing = previous;
+	}
+	note_once(StackHidden, "Today stack completed disappearance");
+}
+
 static BOOL
 stack_keep(id<DodgeWidgetStack> stack, SEL cmd)
 {
 	BOOL preferred = ((BOOL (*)(id, SEL))original[StackKeep])(stack, cmd);
 	if (preferred || ![NSThread isMainThread] || !today_owners || !ready) return preferred;
 	id<DodgeTodayList> list = [today_stacks objectForKey:stack] ?: stack_list(stack);
-	if (!list || [stack isEditing] || ![stack host] || [stack userVisibilityStatus] != 1) return NO;
+	if (!list || [stack isEditing]) return NO;
 	id<DodgeToday> owner = [today_owners objectForKey:list];
 	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) return NO;
-	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
-	if (today_transition != list && (!ticket || [list cellVisibility] != 1 ||
-	    [list visibleGridCellIndexes].count || [list prefetchedGridCellIndexes] != ticket.firstObject)) return NO;
 	id child = [stack childViewControllers].firstObject;
-	if (!child) return NO;
+	NSUInteger status = [stack userVisibilityStatus];
+	BOOL hosted = [stack host] != nil;
+	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+	NSIndexSet *cells = [list visibleGridCellIndexes], *pending = [list prefetchedGridCellIndexes];
+	bool early = today_departing == stack && !ticket && [list cellVisibility] == 1 &&
+	    can_prefetch(list, cells, pending);
+	static bool sampled;
+	if (!sampled) {
+		sampled = true;
+		char line[116];
+		snprintf(line, sizeof(line), "Today stack layout status %lu host %d child %d early %d ticket %d",
+		    (unsigned long)status, (int)hosted, child != nil, (int)early, ticket != nil);
+		note_once(StackDecision, line);
+	}
+	if (!child || !hosted || status != 1) return NO;
+	if (!early && today_transition != list && (!ticket || [list cellVisibility] != 1 ||
+	    cells.count || pending != ticket.firstObject)) return NO;
 	if (!today_children) today_children = [[NSMapTable weakToWeakObjectsMapTable] retain];
 	[today_children setObject:child forKey:stack];
 	note_once(StackKeep, "Today stack kept for reversal");
@@ -173,8 +216,7 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 		apply(list, cmd, 1, [NSIndexSet indexSet], pending);
 		return;
 	}
-	if (![cells isKindOfClass:[NSIndexSet class]] || !cells.count || pending.count ||
-	    (cells.count > 256 && (cells.count > 4096 || [list visibleIcons].count > 24))) {
+	if (!can_prefetch(list, cells, pending)) {
 		apply(list, cmd, mode, visible, prefetch);
 		return;
 	}
@@ -251,9 +293,11 @@ install_today(void)
 		    today_method(stack, sel_registerName("_updateWidgetViewsWithAnimationUpdateMode:"), "v24@0:8q16")) {
 			install(StackLeaving, "SBHWidgetStackViewController", false, "viewWillDisappear:",
 			    "v20@0:8B16", (IMP)stack_leaving);
+			install(StackHidden, "SBHWidgetStackViewController", false, "viewDidDisappear:",
+			    "v20@0:8B16", (IMP)stack_hidden);
 			install(StackReturning, "SBHWidgetStackViewController", false, "viewWillAppear:",
 			    "v20@0:8B16", (IMP)stack_returning);
-			if (original[StackLeaving] && original[StackReturning])
+			if (original[StackLeaving] && original[StackHidden] && original[StackReturning])
 				install(StackKeep, "SBHWidgetStackViewController", false, "forcesVisible",
 				    "B16@0:8", (IMP)stack_keep);
 		}

@@ -13,7 +13,7 @@ from display_windows import GESTURE
 
 SCENES = {"desk-six": 6, "library-six": 6, "notices-eight": 8, "control-eight": 8,
           "desk-48": 48, "control-48": 48, "notices-48": 48,
-          "glide": 1, "glide-inner": 1}
+          "glide": 1, "glide-inner": 1, "glide-600": 1}
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")
 LATE = re.compile(r"\bdodge-test: touch-worst-us (\d+)\s*$")
 # The loader appends a record atomically but may start it in the middle
@@ -93,6 +93,9 @@ def capture(lines, sequence, scene):
     if any(a[1] >= b[1] for a, b in pairwise(stamps)):
         raise ValueError("non-monotonic contact times")
     start, finish = stamps[0][1], stamps[-1][1]
+    if scene == "glide-600" and (not 600_000_000 <= finish - start <= 600_120_000
+                                 or len(delays) != 1 or delays[0] > 120_000):
+        raise ValueError("missing or invalid ten-minute contact timing")
     if not batches or batches[0][1][0] > start or batches[-1][1][-1] < finish:
         raise ValueError("capture must cover the first down and final release")
     for (i, a), (j, b) in pairwise(batches):
@@ -135,6 +138,15 @@ def worst_second(touches):
 
 def tail_count(intervals, divisor):
     return (len(intervals) + divisor - 1) // divisor
+
+
+def meets_110(touches):
+    """Check one uninterrupted contact, without rounding a borderline rate up."""
+    if len(touches) != 1 or touches[0].up - touches[0].down < 600_000_000:
+        return False
+    gaps = sorted(touches[0].gaps())
+    n = tail_count(gaps, 100)
+    return bool(n and 110 * sum(gaps[-n:]) <= n * 1_000_000 and worst_second(touches)[0] >= 110)
 
 
 def summary(touches):
@@ -254,6 +266,8 @@ if __name__ == "__main__":
     lines = join_snapshots(path.read_text(encoding="utf-8", errors="replace").splitlines()
                            for path in [args.log, *args.more])
     sample = capture(lines, args.sequence, args.scene)
+    if args.scene == "glide-600":
+        print("10 min drag, 1% Low and every rolling second >= 110:", meets_110(sample))
     for name, subset in (("all", sample), ("out", sample[::2]), ("back", sample[1::2])):
         if name == "all" or (len(sample) > 1 and subset):
             print(name, summary(subset))
@@ -264,8 +278,8 @@ if __name__ == "__main__":
         if waits:
             wait, contact = max(waits)
             print("longest first completion", contact, wait, "us", leading.get(contact))
-        rows = list(slow_frames(lines, sample))
-        print("stage coverage", len(rows), "of", sum(g >= 22000 for t in sample for g in t.gaps()))
+        rows = list(slow_frames(lines, sample, minimum_us=12000))
+        print("stage coverage >=12 ms", len(rows), "of", sum(g >= 12000 for t in sample for g in t.gaps()))
         print("slowest 1% stages", tail_stages(sample, rows))
         for row in rows:
             print(row)
