@@ -31,8 +31,10 @@ from dissect.apfs.cursor import Cursor
 from dissect.apfs.exception import Error as APFSError
 
 if __package__:
+    from .camera_module import main_standby_program
     from .cli_compat import renamed_option
 else:
+    from camera_module import main_standby_program
     from cli_compat import renamed_option
 
 
@@ -1676,6 +1678,7 @@ def build_helper_vtree(
     pipeline_cache: Path | None = None,
     gesture_test: bool = False,
     speaker_profile: Path | None = None,
+    main_camera_module: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1711,6 +1714,11 @@ def build_helper_vtree(
         if not with_audio or hashlib.sha256(profile).hexdigest() != "941f23e9e315820a01170a97dbb0c88382c46a548993e5d2ca98c7619b1b1847":
             raise ValueError("speaker playback needs the audio HAL and stock .402 ODM aw882xx_acf.bin")
         v_put_bytes(root, "fw/aw882xx_acf.bin", profile, mode=0o600)
+    if main_camera_module is not None:
+        if main_camera_module.stat().st_size != 1016874:
+            raise ValueError("expected the .402 dodgemain module")
+        program = main_standby_program(main_camera_module.read_bytes())
+        v_put_bytes(root, "fw/dodgemain-402-mode7.bin", program, mode=0o600)
     if radio_firmware:
         if not with_audio:
             raise ValueError("Bluetooth audio requires the on-demand audio service and HAL")
@@ -2033,6 +2041,7 @@ def main() -> int:
     renamed_option(ap, "--core-jobs-only", "--no-rest-jobs", action="store_true",
                    help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
+    ap.add_argument("--main-camera-module", type=Path, help="Original .402 com.qti.sensormodule.dodgemain.bin for the standby check")
     ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
     ap.add_argument("--dsp-firmware", type=Path, help="Private OxygenOS .402 ADSP files for the resident system disk")
     ap.add_argument("--speaker-profile", type=Path, help="Stock .402 ODM firmware/aw882xx_acf.bin for the helper")
@@ -2046,6 +2055,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.dsp_firmware and args.target == "helper":
         ap.error("--dsp-firmware belongs to the resident system disk")
+    if args.main_camera_module and args.target == "system":
+        ap.error("--main-camera-module belongs to the helper")
     if (args.radio_firmware or args.pipeline_cache or args.gesture_test or args.speaker_profile) and (
             args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
@@ -2081,6 +2092,7 @@ def main() -> int:
                 display_audio_dir=args.display_audio_dir,
                 radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
                 gesture_test=args.gesture_test, speaker_profile=args.speaker_profile,
+                main_camera_module=args.main_camera_module,
             )
             write_apfs_from_vtree(
                 mkapfs,

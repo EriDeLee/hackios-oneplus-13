@@ -4,10 +4,10 @@
 iOS 26.6.2 (`23G90`) from RAM at 1440×3168 with a 4× interface.
 
 On PJZ110 we have tested the display, Adreno 830, Synaptics S3910 touch,
-buttons, live battery readings and Bluetooth discovery in Settings. Camera
-bring-up uses stock OxygenOS `.402` data. Hearing audio on Bluetooth
-headphones, getting online over Wi-Fi and capturing a photo each need a
-separate device check.
+buttons and live battery readings. Settings lists nearby Wi-Fi networks
+and Bluetooth devices. The main camera reported its expected sensor ID
+twice. Internet access, Bluetooth headphone playback and camera preview
+still need device verification.
 
 ## Build names and outputs
 
@@ -441,8 +441,9 @@ and `BT_CHIP=ACI BT`. BlueTool handled boot and init, `bluetoothd` opened
 the channel, and the Bluetooth pane in Settings found a nearby device.
 
 For the display comparison, start on the first home page and alternate
-40 left and right swipes. Compare the first six whole five-second windows
-inside the gesture sequence. For example, for the first command in R23:
+40 left and right swipes. Check the home page again at the end. Compare
+the same number of whole five-second windows inside each gesture sequence.
+For example, for the first command in R23:
 
 ```text
 python tools/display_windows.py LOG --gesture-sequence 1 --last 6
@@ -460,6 +461,8 @@ pool and skipped commands that predated the helper process.
 | R20 | 2,565 | 30.130633 | 85.13 |
 | R23 | 2,285 | 30.084560 | 75.95 |
 | R24 | 2,404 | 30.190935 | 79.63 |
+| R26 | 2,481 | 30.125807 | 82.35 |
+| R30 | 3,370 | 30.044244 | 112.17 |
 
 R19 and R20 used protected copies at 1440×3168. R23 passed the splash
 transfer and restore test on the empty CB3 bank and presented every frame
@@ -471,6 +474,20 @@ R25 raised the presenter and retirement threads to priority 92. Both
 windows R24 averaged 79.10 FPS. R25 delivered 2,833 frames in 25.067238 s
 (113.02 FPS) and 2,836 in 25.085067 s (113.06 FPS). 96.6% of the
 intervals in each run were under 10 ms. Neither run had a transfer failure.
+The next boot did not sustain this rate. With one continuous drag, R27
+recorded 3,055 direct frames in 30.182648 s (101.22 FPS). Back on the
+page test, R28 presented 1,887 frames in 25.157346 s (75.01 FPS), all
+direct. It ended on Today View, unlike R25, so the workloads differ.
+
+R29 started and ended on the first home page. It presented 2,819 direct
+frames in 25.099015 s (112.32 FPS), with 2,694 intervals under 10 ms,
+zero pauses and zero transfer failures. The continuous drag ended on
+Today View and delivered 2,953 frames in 30.049293 s (98.27 FPS) with
+30 pauses in the first six whole windows.
+R30 repeated the page test at 112.15 FPS over the first five windows
+(2,808 frames in 25.036799 s). Across all six windows no transfers
+failed, and 95.8% of intervals were under 10 ms. The first six continuous
+drag windows averaged 98.49 FPS with 31 pauses.
 The 120 Hz panel test measures the link, not sustained iOS frame rate.
 
 For a RAM test, pass `--gesture-test` to both the helper builder and the
@@ -511,10 +528,10 @@ log before requesting and validating the `ANNHARV1` payload. Pass
 loses uncollected records. This uses the recording channel, not a data
 partition. The first boot starts cold.
 
-`RADIO_DIR` holds 34 files from the same CPH2653 `.402` release:
+`RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
-* `modem`: `image/tmel_peach_20.elf`, plus `amss20.bin`, `phy_ucode20.elf`
-  and `aux_ucode20.elf` under `image/peach`.
+* `modem`: `image/tmel_peach_20.elf`, plus `amss20.bin`, `phy_ucode20.elf`,
+  `aux_ucode20.elf` and `qdss_trace_config_v2.cfg` under `image/peach`.
 * `odm`: `etc/wifi/peach/bdwlan.elf` and `etc/wifi/peach/regdb.bin`.
 * `bluetooth`: `image/gngbtfw20.mbn`, `image/gngbtfw20.ver` and the
   26 `image/gngbtnv20.*` variants. Use the original basenames.
@@ -532,6 +549,24 @@ The kernel derives a Bluetooth address from `--radio-mac` by flipping its
 last bit and publishes it in the device tree. For the clock, `--boot-utc`
 accepts Unix seconds at the expected XNU start time. Include the USB
 transfer time when preparing the payload.
+
+R26 brought both MHI channels up and found the WLAN firmware service on
+node 7, port 1. Its first host capability message failed locally with
+`EINVAL`. R27 supplied both 64-bit fields for each entry of the address
+range array, received the target identity and loaded the regulatory, board,
+PHY and AUX files. That boot timed out before firmware initialization
+completed. R28 sent the 6,241-byte stock QDSS configuration in two
+messages. WLFW reported `0x38`, the station registered and iOS displayed
+the real `en0` interface as disconnected. About 15 seconds after `0x38`
+the firmware reported `SYS_ERR` and entered its crash handler.
+
+R29 requested a UMAC wake after registration and removed the inherited
+radio-kill pin setting. The firmware acknowledged the wake immediately.
+The first limited scan timed out. The next full scan returned 11 access
+points in 5.16 s, later scans reported up to 15, and iOS displayed the
+network list. R30 reproduced the list, with 8 then 12 access points on
+successive full scans. The firmware rejected two country updates. Association,
+DHCP and Internet access still need a test on a selected network.
 
 ### Battery on the RAM profile
 
@@ -564,7 +599,16 @@ configuring the two amplifiers. On R25 both chips returned ID `0x2308`
 and reported clock lock. With an active iOS playback session the mixer
 delivered 2.02 s of non-silent audio. Both amplifiers entered playback
 and returned to standby. The final count was 818 completed periods out
-of 818 submitted, including silence. A listening check is still needed.
+of 818 submitted, including silence. On R26 the media queue refused to
+start, while a separate kernel playback check completed. R27 played
+through the iOS mixer again and drained all 730 periods. R28 completed
+762/762 periods. Both volume events reached `backboardd`, but the playback
+helper read the same 50% media level before, between and after them.
+R29 ran the main run loop between samples. During playback, iOS reported
+50% → 45% → 50% for simulated volume-down and volume-up. All 770 PCM
+periods completed and both amplifiers returned to standby. R30 reproduced
+the same media levels and completed all 687 periods. Physical
+button response and listening quality still need a hands-on check.
 
 ### Camera bring-up
 
@@ -590,13 +634,18 @@ The tool verifies stock input hashes before using the V5.6.1 sensor tables.
 It resolves the production 5D0D overlay against all eight matching SoC trees
 and checks that the four camera routes agree. It checks single-stream RAW10
 timing against the main and front register tables. The report includes private
-initialization sequences for offline analysis. Real module IDs and the first
-frame still need device verification.
+initialization sequences for offline analysis. Only the main sensor ID
+has been verified on the device.
 
 `main_control` records the six main-sensor supplies, other consumers, the
 shared Titan clock domain and the PM8550VE reset and analog enable pins.
 The focus rail starts at 2.8 V; the main module requests 3.0 V. The analog
 enable needs 135 µs in addition to the module delays.
+
+`main_receiver` resolves the PHY 5 supplies and clock sources, the shared
+Titan domain and the IFE stream ID `0x1c00`. Both CSID-lite0 and IFE-lite0
+use `0xad6d000` in `reg` even though the node names end in `@ad6c000`.
+The device tree does not specify which live translation bank owns the stream.
 
 The [main chip-ID probe](kernel/files/bsd/dev/dodge/dodge_camera_probe.inc)
 uses CCI0 master 1, queue 1 at 100 kHz. It reads two bytes at `0x0016` from
@@ -610,9 +659,21 @@ and [short read](https://github.com/OnePlusOSS/android_kernel_modules_and_device
 to check pin ownership and idle rails, drive reset and analog power, vote
 for the sensor supplies, clock MCLK1 at 19.2 MHz and read the ID twice on
 GPIO115/116 in open-drain mode. This avoids resetting the shared CCI block.
-Look for `dodge: main camera` with `id 0x9186`, `pending 0` and `verified 1`.
-Sensor identification precedes CSI capture and Camera preview. To test the
-power transaction and the separate CCI queue path on a host:
+R29 brought up the Titan domain, confirmed the MCLK1 branch and read
+`0x9186` twice. After shutdown the kernel reported `pending 0 verified 1`.
+
+For a separate standby check, add `--main-camera-module PATH` to the helper
+build, pointing to the stock `com.qti.sensormodule.dodgemain.bin`. Use
+`--camera-mode-check` in place of `--camera-id` when packing the RAM boot.
+The [mode check](kernel/files/bsd/dev/dodge/dodge_camera_mode.inc) requires
+the exact `.402` program on `md1` and two matching sensor ID reads. It
+programs mode 7 in standby, reads back 1984×1488 RAW10 timing and releases
+the sensor. R30 confirmed frame length 2,380, line length 14,976, three
+lanes, `stream 0` and `dodge: camera standby verified 1 pending 0`. The
+program omits stream-on; receiving a frame over CSI PHY 5 and showing
+Camera preview are later steps.
+
+To test the power transaction and the separate CCI queue path on a host:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror tools/test_dodge_camera.c -o local/test-dodge-camera

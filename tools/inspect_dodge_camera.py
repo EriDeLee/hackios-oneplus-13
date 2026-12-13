@@ -317,6 +317,46 @@ def main_control(tree: dict, paths: dict, route: dict) -> dict:
                 phy=route["phy"], phy_base=route["phy_base"])
 
 
+def main_receiver(tree: dict, paths: dict, control: dict) -> dict:
+    """Identify the 5D0D CSI/IFE route without assuming a live SMMU assignment."""
+    domain = control["shared_domain"]["path"]
+    camcc = "/soc/clock-controller@ade0000"
+    blocks = {}
+    # Unit names on the two lite nodes differ from the actual register base.
+    for name, node, kind, reg, clocks in (
+            ("phy", "csiphy5@adb3000", "csiphy-v2.3.0", (0xadb3000, 0x2000), (26, 50, 41, 40)),
+            ("csid", "csid-lite0@ad6c000", "csid-lite980", (0xad6d000, 0xa00), (61, 66, 65, 64, 62, 11)),
+            ("ife", "ife-lite0@ad6c000", "vfe-lite980", (0xad6d000, 0x2800), (61, 65, 64, 63, 62, 11))):
+        props = tree["/soc/qcom," + node]
+        domain_handle, = cells(props["gdscr-supply" if name == "phy" else "gdsc-supply"])
+        require(enabled(props) and strings(props["compatible"])[0] == "qcom," + kind and
+                cells(props["reg"]) == reg and paths[domain_handle] == domain, f"wrong {name} route")
+        sources = [(paths[h], index) for h, index in struct.iter_unpack(">II", props["clocks"])]
+        require(sources == [(camcc, i) for i in clocks], f"wrong {name} clock source")
+        rates = cells(props["clock-rates"])
+        levels = strings(props["clock-cntl-level"])
+        names = strings(props["clock-names"])
+        require(len(names) == len(clocks) and len(rates) == len(names) * len(levels), f"bad {name} rates")
+        blocks[name] = dict(base=reg[0], size=reg[1], clocks=dict(zip(names, clocks, strict=True)),
+                            rates_hz={level: rates[i*len(names):(i+1)*len(names)] for i, level in enumerate(levels)})
+    require(control["phy"] == 5 and control["phy_base"] == blocks["phy"]["base"], "main PHY mismatch")
+    phy = tree["/soc/qcom,csiphy5@adb3000"]
+    rails = {}
+    for name, expected in (("csi-vdd-1p2", "ldog3"), ("csi-vdd-0p9", "ldof1")):
+        handle, = cells(phy[name + "-supply"])
+        path = paths[handle]
+        reg, driver = tree[path], tree[path.rsplit("/", 1)[0]]
+        require(enabled(reg) and strings(driver["qcom,resource-name"]) == [expected] and
+                strings(driver["compatible"]) == ["qcom,rpmh-vrm-regulator"], f"unexpected {name}")
+        rails[name] = dict(rpmh=expected, init_uv=cells(reg["qcom,init-voltage"])[0],
+                           init_mode=cells(reg["qcom,init-mode"])[0])
+    ife = tree["/soc/qcom,cam_smmu/msm_cam_smmu_ife"]
+    provider, sid, mask = cells(ife["iommus"])
+    require(enabled(ife) and paths[provider] == "/soc/apps-smmu@15000000" and
+            (sid, mask) == (0x1c00, 0), "unexpected IFE memory route")
+    return dict(blocks=blocks, rails=rails, smmu=paths[provider], sid=sid, mask=mask)
+
+
 def board_routes(tree: dict, paths: dict | None = None) -> list[dict]:
     if paths is None:
         paths = phandles(tree)
@@ -461,15 +501,17 @@ def main() -> None:
     with (args.stock / "camera.ko").open("rb") as stream:
         require(hashlib.file_digest(stream, "sha256").hexdigest() == CAMERA_KO, f"camera.ko does not match {BUILD}")
     overlay_id, overlay, overlay_sha = stock_overlay(args.stock)
-    routes, control, bases = None, None, {}
+    routes, control, receiver, bases = None, None, None, {}
     for index, base, digest in stock_bases(args.stock, overlay):
         tree = resolve_overlay(base, overlay)
         paths = phandles(tree)
         sample = board_routes(tree, paths)
         main = main_control(tree, paths, sample[0])
+        rx = main_receiver(tree, paths, main)
         require(routes is None or routes == sample, "camera routes differ across supported SoC revisions")
         require(control is None or control == main, "main camera controls differ across supported SoC revisions")
-        routes, control = sample, main
+        require(receiver is None or receiver == rx, "main receiver differs across supported SoC revisions")
+        routes, control, receiver = sample, main, rx
         bases[index] = digest
     require(overlay_id == 5 and set(bases) == set(range(2, 10)), "incomplete production .402 board set")
     print(f"{BUILD}: production 5D0D overlay {overlay_id}, {len(bases)} matching SoC trees")
@@ -502,6 +544,7 @@ def main() -> None:
             "a camera listed by engineering mode has no corresponding module")
     check_main_module(modules, control)
     print("Main ID candidate 0x9186: CCI0 M1 at 100 kHz, PM8550VE GPIO5 reset / GPIO7 analog enable")
+    print(f"Main receiver: CSI PHY 5, CSID/IFE-lite0 {receiver['blocks']['ife']['base']:#x}, SID {receiver['sid']:#x}")
     for r in routes:
         print(f"{r['role']}: {r['bus']['kind']} {r['bus']['base']:#x}, CSI PHY {r['phy']}, "
               f"{r['mclk_hz']} Hz, {len(r['rails'])} supplies")
@@ -515,7 +558,7 @@ def main() -> None:
         with args.out.open("x", encoding="utf-8") as fp:
             json.dump(dict(format="dodge-camera-offline-v1", hardware_verified=False, source=BUILD,
                            stock_partitions=STOCK, camera_ko=CAMERA_KO, odm_files=hashes,
-                           base_trees=bases, overlay=overlay_id,
+                           base_trees=bases, overlay=overlay_id, main_receiver=receiver,
                            overlay_sha256=overlay_sha, routes=routes, modules=modules, main_control=control),
                       fp, indent=2, allow_nan=False)
             fp.write("\n")

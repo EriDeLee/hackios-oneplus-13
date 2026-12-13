@@ -122,7 +122,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     hold_surfaces: bool = False, direct_display: bool = False,
                     radio_mac: str | None = None, camera_id: bool = False,
                     battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False,
-                    gesture_test: bool = False) -> str:
+                    gesture_test: bool = False, camera_mode_check: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -135,7 +135,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         raise ValueError("--speakers requires the shared --battery-dsp transport")
     if gesture_test and not direct_display:
         raise ValueError("--gesture-test requires the native direct display test profile")
-    if (radio_mac is not None or camera_id or battery_dsp or boot_utc is not None) and (
+    if (radio_mac is not None or camera_id or camera_mode_check or battery_dsp or boot_utc is not None) and (
             window != EXTENDED_WINDOW or not display_buffering):
         raise ValueError("board peripherals require the 16 GiB native display profile")
     if adaptive_refresh:
@@ -165,8 +165,10 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += " dodge_direct=1 fb_threads=2 outbox_mb=16 fb_pri=92"
         if gesture_test:
             cmdline += " dodge_gestures=1"
-        if camera_id:
+        if camera_id or camera_mode_check:
             cmdline += " dodge_camera_id=1"
+        if camera_mode_check:
+            cmdline += " dodge_camera_mode=7"
         if radio_mac is not None:
             if not re.fullmatch(r"(?i)[0-9a-f][26ae](?::[0-9a-f]{2}){5}", radio_mac):
                 raise ValueError("Wi-Fi requires a locally administered unicast address")
@@ -377,6 +379,15 @@ def encode_xnup_payload(
             if DOUBLE_BUFFER_MARKER not in kernel:
                 raise ValueError("kernel lacks OnePlus 13 display buffering support")
     helper = root_apfs_path.read_bytes()
+    if any(a.startswith("dodge_camera_mode=") for a in args):
+        if ("dodge_camera_mode=7" not in args or "dodge_camera_id=1" not in args or
+                "rootdev=md0" not in args or any(a.startswith(("ufs=", "root_apfs=", "cam=")) for a in args) or
+                b"dodge: camera standby verified " not in kernel or b"dodgemain-402-mode7.bin" not in helper):
+            raise ValueError("camera mode check requires the RAM-only .402 main sensor kernel and --main-camera-module")
+    if "dodge_sound=1" in args and b"aw882xx_acf.bin" not in helper:
+        raise ValueError("speaker profile missing from helper; rebuild with --speaker-profile")
+    if "dodge_radio=1" in args and b"dodge: Peach config " in kernel and b"qdss_trace_config_v2.cfg" not in helper:
+        raise ValueError("Peach v2 needs qdss_trace_config_v2.cfg in the .402 radio helper")
     if any(arg.startswith("dodge_gestures=") for arg in args) and (
             "dodge_gestures=1" not in args or not direct or "rootdev=md0" not in args or
             any(arg.startswith(("ufs=", "root_apfs=")) for arg in args) or
@@ -646,6 +657,8 @@ def main() -> int:
                             help="Try three zero-copy windows after AA569 qualification, with protected copy fallback")
         parser.add_argument("--radio-mac", help="Enable the .402 Peach v2/Ganges helper with a local unicast Wi-Fi MAC")
         parser.add_argument("--camera-id", action="store_true", help="Read the main camera ID and release the sensor")
+        parser.add_argument("--camera-mode-check", action="store_true",
+                            help="Identify the main sensor, program .402 mode 7 in standby and check timing")
         parser.add_argument("--battery-dsp", action="store_true",
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
@@ -664,7 +677,8 @@ def main() -> int:
         if args.display and not args.profile:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
-             args.radio_mac is not None or args.camera_id or args.battery_dsp or args.speakers or args.gesture_test or args.boot_utc is not None or
+             args.radio_mac is not None or args.camera_id or args.camera_mode_check or args.battery_dsp or args.speakers or
+             args.gesture_test or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
             ap.error("display buffering, GPU ceiling, frame protection, adaptive refresh and 16 GiB require --profile adaptive-display")
@@ -681,7 +695,7 @@ def main() -> int:
                 display_buffering=(args.display_buffering or "double") if native else None,
                 gpu_mhz=args.gpu_max_mhz or 607, protect_frame_source=args.protect_frame_source,
                 adaptive_refresh=args.adaptive_refresh, direct_display=args.direct_display,
-                radio_mac=args.radio_mac, camera_id=args.camera_id,
+                radio_mac=args.radio_mac, camera_id=args.camera_id, camera_mode_check=args.camera_mode_check,
                 battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
             )
 

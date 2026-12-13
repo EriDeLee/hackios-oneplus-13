@@ -188,6 +188,28 @@ class ResidentKernelTests(unittest.TestCase):
         for conflict in ("battery=1", "adsp=1", "ufs=2"):
             with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "battery DSP"):
                 ramboot.encode_xnup_payload(self.kernel, self.root, cmd + " " + conflict, memsize_hex="400000000")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0OnePlus LPASS read-only PCM\0OnePlus 13 stereo ready")
+        with self.assertRaisesRegex(ValueError, "speaker profile missing"):
+            self.build("adaptive-display", 16, "--battery-dsp", "--speakers")
+
+    def test_camera_program_needs_a_matching_kernel_helper_and_ram_boot(self):
+        self.kernel.write_bytes(b"\0".join((ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
+                                          ramboot.DOUBLE_BUFFER_MARKER, b"dodge: no memory for signature blob",
+                                          b"GPU recovery completed; submissions resumed", b"dodge: main camera GPIO115/116")))
+        args = ("adaptive-display", 16)
+        self.assertNotIn(b"dodge_camera_mode=", self.build(*args, "--camera-id")[b"cmdline"])
+        with self.assertRaisesRegex(ValueError, "camera mode check"):
+            self.build(*args, "--camera-mode-check")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: camera standby verified %u")
+        with self.assertRaisesRegex(ValueError, "main-camera-module"):
+            self.build(*args, "--camera-mode-check")
+        self.root.write_bytes(b"dodgemain-402-mode7.bin")
+        cmd = self.build(*args, "--camera-mode-check")[b"cmdline"].rstrip(b"\0").decode()
+        self.assertIn("dodge_camera_id=1 dodge_camera_mode=7", cmd)
+        for invalid in (cmd.replace("dodge_camera_id=1", ""), cmd.replace("mode=7", "mode=8"),
+                        cmd + " cam=5", cmd + " root_apfs=1", cmd + " ufs=1"):
+            with self.subTest(cmd=invalid), self.assertRaisesRegex(ValueError, "camera mode check"):
+                ramboot.encode_xnup_payload(self.kernel, self.root, invalid, memsize_hex="400000000")
 
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
@@ -244,6 +266,9 @@ class ResidentKernelTests(unittest.TestCase):
             self.build("adaptive-display", 16, *opts, "--radio-mac", "03:11:22:33:44:55")
         self.assertIn(b"pcie=10 ", self.build("adaptive-display", 16, *opts,
                                                "--radio-mac", "02:11:22:33:44:55")[b"cmdline"])
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: Peach config %u segments result %d")
+        with self.assertRaisesRegex(ValueError, "qdss_trace_config"):
+            self.build("adaptive-display", 16, *opts, "--radio-mac", "02:11:22:33:44:55")
         self.kernel.write_bytes(adaptive[b"kernel"])
         peak = self.build("adaptive-display", 16, "--adaptive-refresh", "--gpu-max-mhz", "1100")
         self.assertEqual(peak, {**adaptive, b"cmdline": cmd.replace(b"adreno8_speed=10 ", b"adreno8_speed=14 ")})
