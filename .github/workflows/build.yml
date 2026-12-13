@@ -524,6 +524,7 @@ jobs:
               -lobjc -o "dist-out/$display"
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -Wall -Wextra -Werror \
               -Ibaseline/hackios-xnu-kernel/xnu/files/bsd/sys repo/userland/dodge_gestures.c \
+              repo/userland/dodge_playback.m -framework Foundation -framework AVFAudio \
               -framework AudioToolbox -o dist-out/dodge-gestures
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
               -O1 -bundle "$services/audio_plugin.c" -framework CoreFoundation -o "$audio/AnnibaleAudio"

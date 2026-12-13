@@ -16,6 +16,7 @@
 
 static int fd;
 static bool speaker_test;
+static bool pcm_after_failure;
 static mach_timebase_info_data_t tb;
 
 static void
@@ -63,6 +64,7 @@ swipe(int x0, int y0, int x1, int y1, unsigned samples)
 }
 
 static unsigned completed_buffers;
+extern int dodge_media_session(int active);
 
 static void
 playback_done(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer)
@@ -73,11 +75,16 @@ playback_done(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer)
 	__atomic_add_fetch(&completed_buffers, 1, __ATOMIC_RELEASE);
 }
 
-static bool
-playback(void)
+static int16_t
+sample(unsigned t, unsigned hz)
 {
-	if (!speaker_test) return false;
-	speaker_test = false;
+	double fade = t < 960 ? t / 960.0 : t > 47040 ? (48000 - t) / 960.0 : 1.0;
+	return (int16_t)(800 * fade * sin(t * (2 * M_PI / 48000) * hz));
+}
+
+static bool
+play_queue(void)
+{
 	/* Two seconds, left then right, at -32 dBFS. Send through the normal
 	 * iOS mixer so that the volume buttons have an active media route. */
 	AudioStreamBasicDescription fmt = {
@@ -96,8 +103,7 @@ playback(void)
 		int16_t *samples = buffer->mAudioData;
 		for (unsigned i = 0; i < 12000; i++) {
 			unsigned t = (block % 4) * 12000 + i;
-			double fade = t < 960 ? t / 960.0 : t > 47040 ? (48000 - t) / 960.0 : 1.0;
-			int16_t v = (int16_t)(800 * fade * sin(t * (2 * M_PI / 48000) * (block < 4 ? 432 : 576)));
+			int16_t v = sample(t, block < 4 ? 432 : 576);
 			samples[2 * i] = block < 4 ? v : 0;
 			samples[2 * i + 1] = block < 4 ? 0 : v;
 		}
@@ -115,10 +121,51 @@ playback(void)
 		usleep(750000);
 		status = AudioQueueStop(queue, true);
 	}
-	OSStatus disposed = AudioQueueDispose(queue, true);
 	unsigned completed = __atomic_load_n(&completed_buffers, __ATOMIC_ACQUIRE);
+	OSStatus disposed = AudioQueueDispose(queue, true);
 	note("audio-buffers", completed);
 	return ok && !status && !disposed && completed == 8;
+}
+
+static bool
+playback(void)
+{
+	if (!speaker_test) return false;
+	speaker_test = false;
+	pcm_after_failure = true;
+	int status = dodge_media_session(1);
+	note("audio-session", (unsigned)status);
+	if (status) return false;
+	bool ok = play_queue();
+	pcm_after_failure = !ok;
+	return !dodge_media_session(0) && ok;
+}
+
+/* Only after the iOS test has failed, isolate the board path with one
+ * short PCM stream through the same kernel gain, mute and speaker guard. */
+static bool
+pcm_check(void)
+{
+	if (!pcm_after_failure) return false;
+	pcm_after_failure = false;
+	int sink = open("/dev/annibale-audio", O_WRONLY);
+	if (sink < 0) return false;
+	int16_t frames[960 * 2];
+	unsigned sent = 0;
+	uint64_t start = mach_absolute_time();
+	for (; sent < 50; sent++) {
+		for (unsigned i = 0; i < 960; i++) {
+			unsigned t = (sent % 25) * 960 + i;
+			int16_t v = sample(2 * t, sent < 25 ? 216 : 288);
+			frames[2 * i] = sent < 25 ? v : 0;
+			frames[2 * i + 1] = sent < 25 ? 0 : v;
+		}
+		if (write(sink, frames, sizeof(frames)) != (ssize_t)sizeof(frames)) break;
+		if (mach_wait_until(start + (uint64_t)(sent + 1) * 20000000 * tb.denom / tb.numer) != KERN_SUCCESS) break;
+	}
+	close(sink);
+	note("pcm-periods", sent);
+	return sent == 50;
 }
 
 static bool
@@ -139,6 +186,7 @@ run(const char *name)
 	if (!strcmp(name, "wifi-pane")) return tap(120, 348);
 	if (!strcmp(name, "bluetooth-pane")) return tap(120, 400);
 	if (!strcmp(name, "playback")) return playback();
+	if (!strcmp(name, "pcm-check")) return pcm_check();
 	if (!strcmp(name, "back")) return swipe(12, 31000, 49000, 31000, 65);
 	if (!strcmp(name, "volume-down")) return button(ANNIBALE_BUTTON_VOLUME_DOWN);
 	if (!strcmp(name, "volume-up")) return button(ANNIBALE_BUTTON_VOLUME_UP);
