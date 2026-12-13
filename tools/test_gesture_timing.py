@@ -1,6 +1,6 @@
 import unittest
 
-from gesture_timing import Touch, capture, join_snapshots, slow_frames, summary, tail_stages
+from gesture_timing import Touch, capture, first_stages, join_snapshots, slow_frames, summary, tail_stages
 
 
 class TimingTests(unittest.TestCase):
@@ -100,3 +100,20 @@ class TimingTests(unittest.TestCase):
         self.assertIsNone(result["gpu_wait_mean_ms"])
         lines.append("dodge: stages 3 40000 122000 123000 148000 150000 160000 159000")
         self.assertEqual(tail_stages(touches, slow_frames(lines, touches))["gpu_wait_mean_ms"], 25)
+
+    def test_first_completion_cuts_off_idle_and_work_before_down(self):
+        touches = [Touch(100_000, 120_000, (108_000,)), Touch(200_000, 250_000, ()),
+                   Touch(400_000, 800_000, (686_210, 702_880))]
+        lines = ["dodge: stages 2 10000 88000 89000 102000 103000 108000 107000",
+                 "dodge: stages 9 346920 667650 667660 673510 673570 686210 681210"]
+        early, cold = first_stages(lines, touches)
+        self.assertTrue(early["in_flight"])
+        self.assertEqual((early["before_swap_us"], early["queue_us"], early["gpu_wait_us"]), (0, 0, 2000))
+        self.assertFalse(cold["in_flight"])
+        self.assertEqual((cold["contact"], cold["before_swap_us"], cold["gpu_wait_us"]), (3, 267650, 5850))
+        for row in (early, cold):
+            self.assertEqual(sum(v for k, v in row.items() if k.endswith("_us") and k != "wait_us"), row["wait_us"])
+        self.assertEqual(summary(touches)["max_first_completion_ms"], 286.21)
+        self.assertFalse(list(slow_frames(lines, touches)))
+        with self.assertRaises(ValueError):
+            list(first_stages([lines[1].replace("346920", "410000")], touches))

@@ -628,12 +628,29 @@ not a simultaneous footprint or a sum of stalls on the display thread.
 The 512-record stage limit was exhausted before Control Center.
 `--stages` reports how many of the actual slowest 1% have records.
 It never substitutes faster frames when the slowest ones are missing.
+It also shows the stages of the longest down-to-first-completion wait
+if that record exists. These durations start at touch-down, excluding
+work done earlier. `in_flight` means the swap predated the contact.
+On R52 the first notification pull spent 267.65 ms before SwapEnd,
+5.84 ms waiting for the GPU and 12.65 ms in transfer. On the drag, the
+first frame was already being transferred at touch-down.
 
 R53 was a separate diagnostic boot. In one 5.066 s Control Center window,
 2,548 native six-bin passes took 2.096 s on the GPU. Tile loads and stores
 accounted for 0.655 s and 0.397 s across the window. The corresponding
 5.013 s Notification Center sample had 987 such passes taking 1.496 s,
 with 0.414 s of tile loads and 0.242 s of stores across all passes.
+
+R54 allows the A830 to render directly to memory for native batches
+of 6–48 draws with just the first attachment written, the second FP16
+attachment masked throughout, no clear, no depth or stencil, no MSAA
+and no framebuffer fetch. This uses Mesa's normal system-memory path.
+The compositor cache now counts its own retired pages when deciding
+whether to keep a returned target. At least 1 GiB must still be available
+outside the cache to use the larger tier, capped at 416 MiB. The Today
+adapter requests reuse of existing widget children during prefetch;
+`Today stack reused existing child` checks identity on reappearance.
+The optional stage trace now stops after 8,192 records.
 
 #### Frame stages and longer tests
 

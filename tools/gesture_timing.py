@@ -177,6 +177,22 @@ def summary(touches):
     }
 
 
+def _stage_records(lines, wanted):
+    seen = set()
+    for line in lines:
+        match = STAGES.search(line)
+        if not match:
+            continue
+        swap, prev, submitted, entered, ready, started, end, sample = map(int, match[1].split())
+        if end not in wanted:
+            continue
+        if end in seen or not (0 < prev < end and 0 < submitted <= entered <= ready <= started <= end
+                               and 0 < sample <= end):
+            raise ValueError("duplicate or unordered display stages")
+        seen.add(end)
+        yield swap, prev, submitted, entered, ready, started, end, sample
+
+
 def slow_frames(lines, touches, minimum_us=22000):
     """Timings for logged long frame pairs wholly inside a contact.
 
@@ -184,23 +200,31 @@ def slow_frames(lines, touches, minimum_us=22000):
     be active. Report time *before* the new swap only when positive.
     The remaining stages are untrimmed, so they can overlap the prior scan.
     """
-    pairs = {(a, b) for touch in touches for a, b in pairwise(touch.frames) if b - a >= minimum_us}
-    seen = set()
-    for line in lines:
-        match = STAGES.search(line)
-        if not match:
-            continue
-        swap, prev, submitted, entered, ready, started, end, sample = map(int, match[1].split())
-        if (prev, end) not in pairs:
-            continue
-        if (prev, end) in seen or not (0 < submitted <= entered <= ready <= started <= end and 0 < sample <= end):
-            raise ValueError("duplicate or unordered display stages")
-        seen.add((prev, end))
+    pairs = {b: a for touch in touches for a, b in pairwise(touch.frames) if b - a >= minimum_us}
+    for swap, prev, submitted, entered, ready, started, end, sample in _stage_records(lines, pairs):
+        if pairs[end] != prev:
+            raise ValueError("stage record differs from confirmed transfer pair")
         yield {
             "swap": swap, "end_us": end, "interval_us": end - prev,
             "before_swap_us": max(0, submitted - prev),
             "queue_us": entered - submitted, "gpu_wait_us": ready - entered,
             "launch_us": started - ready, "transfer_us": end - started, "input_age_us": end - sample,
+        }
+
+
+def first_stages(lines, touches):
+    """Partition the wait to each recorded first completion, cutting off pre-contact work."""
+    first = {t.frames[0]: (i, t.down) for i, t in enumerate(touches, 1) if t.frames}
+    for swap, prev, submitted, entered, ready, started, end, _ in _stage_records(lines, first):
+        contact, down = first[end]
+        if prev >= down:
+            raise ValueError("earlier transfer inside recorded first-completion wait")
+        # A swap already in flight is not evidence of an input response.
+        request, queue, gpu, launch = (max(down, t) for t in (submitted, entered, ready, started))
+        yield {
+            "contact": contact, "swap": swap, "wait_us": end - down, "in_flight": submitted < down,
+            "before_swap_us": request - down, "queue_us": queue - request,
+            "gpu_wait_us": gpu - queue, "launch_us": launch - gpu, "transfer_us": end - launch,
         }
 
 
@@ -234,6 +258,12 @@ if __name__ == "__main__":
         if name == "all" or (len(sample) > 1 and subset):
             print(name, summary(subset))
     if args.stages:
+        leading = {r["contact"]: r for r in first_stages(lines, sample)}
+        waits = [(t.frames[0] - t.down, i) for i, t in enumerate(sample, 1) if t.frames]
+        print("first completion coverage", len(leading), "of", len(waits))
+        if waits:
+            wait, contact = max(waits)
+            print("longest first completion", contact, wait, "us", leading.get(contact))
         rows = list(slow_frames(lines, sample))
         print("stage coverage", len(rows), "of", sum(g >= 22000 for t in sample for g in t.gaps()))
         print("slowest 1% stages", tail_stages(sample, rows))
