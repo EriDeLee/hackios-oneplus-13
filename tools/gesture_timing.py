@@ -240,7 +240,25 @@ def first_stages(lines, touches):
         }
 
 
-def tail_stages(touches, rows):
+PHASES = ("before_swap", "queue", "gpu_wait", "launch", "transfer")
+
+
+def interval_stages(row):
+    """Intersect stages with (previous transfer, this transfer], excluding overlapped work."""
+    # Work backwards from this transfer. Work completed during the
+    # previous transfer is already accounted for in that earlier frame.
+    remaining = row["interval_us"]
+    durations = {}
+    for phase in reversed(PHASES):
+        key = phase + "_us"
+        durations[key] = min(row[key], remaining)
+        remaining -= durations[key]
+    if remaining:
+        raise ValueError("unaccounted time in transfer interval")
+    return durations
+
+
+def tail_stages(touches, rows, *, clip=False):
     """Attribute only captured members of the slowest 1%, never substitute other frames."""
     pairs = sorted(((b - a, b) for t in touches for a, b in pairwise(t.frames)),
                    key=lambda item: (-item[0], item[1]))
@@ -248,7 +266,9 @@ def tail_stages(touches, rows):
     index = {(r["interval_us"], r["end_us"]): r for r in rows}
     captured = [index[key] for key in tail if key in index]
     result = {"captured": len(captured), "total": len(tail)}
-    for phase in ("before_swap", "queue", "gpu_wait", "launch", "transfer"):
+    if clip:
+        captured = [interval_stages(row) for row in captured]
+    for phase in PHASES:
         times = [r[phase + "_us"] for r in captured]
         result[phase + "_mean_ms"] = round(statistics.mean(times) / 1000, 2) if times else None
     return result
@@ -281,5 +301,6 @@ if __name__ == "__main__":
         rows = list(slow_frames(lines, sample, minimum_us=12000))
         print("stage coverage >=12 ms", len(rows), "of", sum(g >= 12000 for t in sample for g in t.gaps()))
         print("slowest 1% stages", tail_stages(sample, rows))
+        print("slowest 1% inside interval", tail_stages(sample, rows, clip=True))
         for row in rows:
             print(row)

@@ -594,6 +594,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R49 | 18.11 | 11.39 | 78 | 173.82 ms |
 | R52 (build 65) | 18.13 | 13.13 | 83 | 148.97 ms |
 | R55 (build 66) | 16.85 | 9.14 | 81 | 190.42 ms |
+| R57 (build 67) | 19.10 | 11.18 | 77 | 165.55 ms |
+| R59 (builds 67 + 68, R48 layout) | 32.79 | 15.83 | 91 | 124.18 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -620,8 +622,10 @@ drag, with a return to the first home page between scenes.
 |---|---:|---:|---:|---:|---:|
 | R52 Notification Center | 32.31 (10) | 30.16 (1) | 33.15 ms | 286.21 ms | 60.79 |
 | R55 Notification Center | 19.89 (11) | 6.90 (2) | 240.05 ms | 77.14 ms | 62.46 |
+| R57 Notification Center | 19.55 (10) | 4.17 (1) | 239.99 ms | 72.89 ms | 61.50 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
+| R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -677,12 +681,47 @@ adapter now checks the disappearance layout before row removal. For
 stage attribution R56 records intervals from 12 ms, including one
 missed refresh at 120 Hz. R45–R55 recorded intervals from 22 ms.
 
+On R56 the DSP did not start. On R57 the same build completed all four
+tests. The drag presented 4,353 frames in 40.000 s. Seven intervals were
+at least 50 ms, down from 21 on R55. The worst rolling second still fell
+from 81 to 77. Only 43 of the 44 tail intervals had stage records. The
+first widget layout reported an existing child and host, status 2, and
+no prefetch ticket. The adapter required status 1, so it did not request
+reuse. R58 also accepts status 2 inside that stack's disappearance call.
+
+Notification Center on R57 spent 221.01 ms of the 239.99 ms gap before
+SwapEnd. On 177 of 180 sampled intervals of 22 ms or longer, GPU wait
+exceeded 15 ms. Control Center had no such GPU waits in 76 sampled
+intervals. In its slowest 1%, time before SwapEnd averaged 55.30 ms.
+The subsequent `desk-six` scored 17.14 FPS 1% Low on three samples.
+
+R58 stopped before measurement after the DSP startup failure. On R59
+the same build logged `Today stack kept for reversal during transition`,
+reuse of the same child on return and retirement of the prefetched rows.
+The drag delivered 4,498 frames in 40.001 s (112.45 FPS) with 45 tail
+intervals. The longest gap included 102.66 ms before SwapEnd. The
+largest input scheduling delay was 19.00 ms. No transfer failures or
+lost swaps were recorded in the seven complete display windows.
+
+The ending Today page again had the large blank widget seen on R48,
+not the R57 arrangement. The R48 and R59 preview pixels below the
+status area differed by at most one level per RGB channel. For each
+one-second turn, take the largest interval starting between 50 ms
+before and 100 ms after the turn. Across all 39 turns, 39 reached
+40 ms on R48, 39 on R57 and one on R59. The median of the 38 repeat
+turns was 70.34, 49.65 and 24.85 ms respectively. The full scores
+include the first turn. R59 is a result for the R48 layout only;
+the adapter still needs a run with R57's widgets. At 42% reported
+charge the helper closed before `desk-48`.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
 `before_swap_us` is the time from the previous completed transfer until
 the next SwapEnd request, or zero if the request came earlier. Queue,
-GPU wait, launch and transfer can overlap the previous frame. Add
+GPU wait, launch and transfer can overlap the previous frame. The
+`inside interval` line excludes that overlap so its phase means add up
+to the mean interval of the captured tail, up to rounding. Add
 `--motion-profile` for a separate diagnostic run. This enables SpringBoard
 scroll samples and up to 160 main-thread samples during slow touch events.
 
@@ -713,6 +752,8 @@ direct transfers.
 | R49 | 112.95 | 0 | 109.83 | 0 |
 | R52 | — | — | 108.43 | 0 |
 | R55 | — | — | 105.94 | 0 |
+| R57 | — | — | 109.59 | 0 |
+| R59 (R48 layout) | — | — | 112.91 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s

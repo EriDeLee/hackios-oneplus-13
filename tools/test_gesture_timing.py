@@ -1,6 +1,8 @@
 import unittest
 
-from gesture_timing import Touch, capture, first_stages, join_snapshots, meets_110, slow_frames, summary, tail_stages
+from gesture_timing import (
+    Touch, capture, first_stages, interval_stages, join_snapshots, meets_110, slow_frames, summary, tail_stages,
+)
 
 
 class TimingTests(unittest.TestCase):
@@ -69,6 +71,10 @@ class TimingTests(unittest.TestCase):
         unrelated = "dodge: stages 6 1118333 1490000 1491100 1492000 1493000 1500000 1497000"
         row, = slow_frames([early, unrelated], touches)
         self.assertEqual((row["before_swap_us"], row["gpu_wait_us"], row["interval_us"]), (0, 85000, 100000))
+        clipped = interval_stages(row)
+        self.assertEqual((clipped["queue_us"], clipped["gpu_wait_us"]), (0, 81667))
+        self.assertEqual(sum(clipped.values()), row["interval_us"])
+        self.assertEqual(tail_stages(touches, [row], clip=True)["gpu_wait_mean_ms"], 81.67)
         for bad in ([early, early], [early.replace("1101000", "1099000")]):
             with self.assertRaises(ValueError):
                 list(slow_frames(bad, touches))
