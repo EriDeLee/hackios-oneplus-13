@@ -1,5 +1,5 @@
 /* .402 5D0D primary sensor identification, independent of the K90 ISP.
- * A single read of 0016 over SDA1/SCL1. Use GPIO open drain for this
+ * Two reads of 0016 over SDA1/SCL1. Use GPIO open drain for this
  * transaction: no shared Titan reset, queue writes or capture DMA. */
 #include "dodge_camera_probe.inc"
 
@@ -82,27 +82,44 @@ dc_prepare(struct dodge_cam_board *b)
 		    (b->gpio[i] & 0x3c) || ((b->gpio[i] & 0x200) && (b->io[i] & 2)) ||
 		    (b->gpio[i] & 0x1800) == 0x800) return false;
 	}
+	bool complete = true;
 	for (unsigned i = 0; i <= DCAM_VAF; i++) {
 		uint8_t type = 0, status = 0, en = 0;
-		if (!dc_channel(b, i, ids[i], i < 2 ? (int)i : -1) ||
-		    !dc_read(b, i, 4, &type) || type != (i < 2 ? 0x10 : 4)) {
-			printf("dodge: camera owner/type unavailable resource %u type %#x\n", i, type);
-			return false;
+		bool mapped = dc_channel(b, i, ids[i], i < 2 ? (int)i : -1);
+		bool readable = mapped && dc_read(b, i, 4, &type);
+		uint32_t address = i < 2 ? 0 : annibale_cmd_db_lookup(dodge_cam_requests[i].rpmh, NULL, NULL);
+		printf("dodge: camera supply %u ppid %#x mapped %u apid %u read %u type %#x vrm %#x\n",
+		    i, (unsigned)ids[i], mapped ? 1u : 0u, b->apid[i], readable ? 1u : 0u,
+		    (unsigned)type, address);
+		if (!readable || type != (i < 2 ? 0x10 : 4)) {
+			complete = false;
+			continue;
 		}
 		if (i < 2) {
 			for (unsigned j = 0; j < sizeof(dc_regs); j++)
 				if (!dc_read(b, i, dc_regs[j], &b->saved[i][j])) return false;
 			if ((b->saved[i][5] & 128) && (b->saved[i][4] & 128)) return false;
 		} else {
-			uint32_t address = annibale_cmd_db_lookup(dodge_cam_requests[i].rpmh, NULL, NULL);
 			if (((address >> 16) & 15) != 4 || !dc_read(b, i, 8, &status) ||
 			    !dc_read(b, i, 0x46, &en) || ((status | en) & 128)) {
 				printf("dodge: camera shared rail %u not idle\n", i);
-				return false;
+				complete = false;
 			}
 		}
 	}
-	return true;
+	if (!complete) {
+		unsigned n = reg_rd(b->core, 4) & 0x7ff, count = 0;
+		/* Only report the arbiter table for the two physical LDO banks.
+		 * An unmapped rail never warrants a guessed channel or a vote. */
+		for (unsigned i = 0; i < n && i < 1024 && count < 32; i++) {
+			uint32_t ppid = (reg_rd(b->core, 0x2000 + 4 * i) >> 8) & 0xfff;
+			if ((ppid >= 0x140 && ppid < 0x160) || (ppid >= 0xc40 && ppid < 0xc50)) {
+				printf("dodge: camera LDO range ppid %#x apid %u\n", ppid, i);
+				count++;
+			}
+		}
+	}
+	return complete;
 }
 
 static enum dodge_cam_claim

@@ -4,7 +4,7 @@
  * No programming on a warm, occupied route. No edits to any firmware table.
  * Called under annibale_apps_smmu_lock, before enabling bus mastering.
  */
-static uint64_t dodge_radio_pages[2][512] __attribute__((aligned(4096)));
+static uint64_t dodge_radio_pages[66][512] __attribute__((aligned(4096)));
 
 static bool
 dodge_radio_sync(vm_offset_t base, uint32_t offset)
@@ -24,8 +24,11 @@ dodge_radio_map(vm_offset_t parf)
 	uint32_t banks = id1 & 255u, first = (id1 >> 16) & 255u;
 	uint32_t slot = UINT32_MAX, bank = UINT32_MAX;
 	bool used[128] = {false};
-	if (dma.size != (128ull << 20) || dma.pa < 0x98000000ull || dma.pa + dma.size > 0xb0000000ull ||
-	    (dma.pa & 0x1fffffu) || (id0 & 0x48000000u) != 0x48000000u || (id0 & 255u) > 128 ||
+	printf("dodge: Peach SMMU id %#x/%#x/%#x control %#x\n", id0, id1, id2, rd(smmu));
+	if (dma.size < (127ull << 20) || dma.size > (128ull << 20) || dma.pa != 0x18000000ull ||
+	    dodge_radio_physical < 0xb90c0000ull || dodge_radio_physical > 0xcc0b0000ull ||
+	    dodge_radio_physical + dma.size > 0xd40af000ull || ((dodge_radio_physical | dma.size) & 16383u) ||
+	    (id0 & 0x48000000u) != 0x48000000u || (id0 & 255u) > 128 ||
 	    !(id2 & (1u << 12)) || banks < 3 || banks > 128 || first >= banks - 1 ||
 	    (rd(smmu) & 9u) || (rd(conf + 4) & 7u) != 2 || rd(conf) != 0x110e17cbu) return false;
 	for (uint32_t i = 0; i < smmu_streams; i++) {
@@ -33,7 +36,10 @@ dodge_radio_map(vm_offset_t parf)
 		if (m == UINT32_MAX || r == UINT32_MAX) return false;
 		if (!(r & 0x30000u) && (r & 255u) < banks) used[r & 255u] = true;
 		if (m & SMR_VALID) {
-			if (!((m ^ 0x1401u) & 0x7fffu & ~(m >> 16))) return false;
+			if (!((m ^ 0x1401u) & 0x7fffu & ~(m >> 16))) {
+				printf("dodge: Peach SID already routed slot %u match %#x route %#x\n", i, m, r);
+				return false;
+			}
 		} else if (slot == UINT32_MAX && !m) slot = i;
 	}
 	for (uint32_t i = first; i < banks - 1; i++) {
@@ -43,14 +49,24 @@ dodge_radio_map(vm_offset_t parf)
 			break;
 		}
 	}
+	printf("dodge: Peach candidate stream %u context %u\n", slot, bank);
 	if (slot == UINT32_MAX || bank == UINT32_MAX) return false;
 	uint64_t root = kvtophys((vm_offset_t)dodge_radio_pages[0]);
 	uint64_t leaf = kvtophys((vm_offset_t)dodge_radio_pages[1]);
 	if (!root || !leaf || ((root | leaf) & 4095) || ((root | leaf) >> 36)) return false;
-	/* 39-bit VA, 4K granule, 2 MiB L2 normal-NC blocks, execute never. */
+	/* Each page of the bounded EFI pool gets its own read/write, NX,
+	 * outer-shareable Normal-NC leaf. The clipped tail remains invalid. */
 	dodge_radio_pages[0][dma.pa >> 30] = leaf | 3;
-	for (uint64_t pa = dma.pa; pa < dma.pa + dma.size; pa += 0x200000)
-		dodge_radio_pages[1][(pa >> 21) & 511] = pa | (3ull << 53) | 0xf41u;
+	for (uint32_t i = 0; i < 64; i++) {
+		uint64_t pa = kvtophys((vm_offset_t)dodge_radio_pages[2 + i]);
+		if (!pa || (pa & 4095u) || pa >> 36) return false;
+		dodge_radio_pages[1][(dma.pa >> 21) + i] = pa | 3;
+		for (uint32_t j = 0; j < 512; j++) {
+			uint64_t off = ((uint64_t)i * 512 + j) << 12;
+			dodge_radio_pages[2 + i][j] = off >= dma.size ? 0 :
+			    (dodge_radio_physical + off) | (3ull << 53) | 0xe43u;
+		}
+	}
 	__builtin_arm_dsb(0xf);
 	wr(smmu + SMMU_CBA2R(bank), 1);
 	if ((rd(smmu + SMMU_CBA2R(bank)) & 0xffff) != 1) return false;
@@ -60,7 +76,7 @@ dodge_radio_map(vm_offset_t parf)
 	if (rd(cb) & 1u) return false;
 	wr(cb, 0);
 	if (rd(cb) || rd(cb + 0x58)) return false;
-	wr(cb + 0x10, 0x11);
+	wr(cb + 0x10, 0x38011);
 	wr(cb + 0x30, 0x803519);
 	wr(cb + 0x38, 0xf404ff44);
 	wr(cb + 0x3c, 0);
@@ -70,7 +86,7 @@ dodge_radio_map(vm_offset_t parf)
 	if (*(volatile uint64_t *)(cb + 0x20) != (root | ((uint64_t)bank << 48)) ||
 	    (rd(cb + 0x10) & 0x17) != 0x11 || rd(cb + 0x30) != 0x803519 ||
 	    rd(cb + 0x38) != 0xf404ff44) return false;
-	wr(cb, 0x27);
+	wr(cb, 0x1127);
 	wr(cb + 0x610, bank);
 	if (!(rd(cb) & 1) || !dodge_radio_sync(cb, 0x7f0) || rd(smmu + SMMU_SMR(slot))) return false;
 	wr(smmu + SMMU_S2CR(slot), 0x300u | bank);

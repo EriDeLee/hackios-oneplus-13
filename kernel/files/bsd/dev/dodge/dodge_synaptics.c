@@ -17,6 +17,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -298,7 +299,9 @@ s39_power(struct s39_hw *h)
 	/* ldo.b4 (VDD_IO 1.8V): voltage, enable, HPM (proven dodge values) */
 	uint32_t la[3] = { h->regulator + 0, h->regulator + 4, h->regulator + 8 };
 	uint32_t lv[3] = { 1800, 1, 4 };
+	annibale_rpmh_tcs_lock();
 	int rc = s39_tcs_vote(h, la, lv);
+	annibale_rpmh_tcs_unlock();
 	printf("s3910: vote ldo.b4 rc=%d status=%#x\n", rc, h->last_status);
 	if (rc) {
 		return rc;

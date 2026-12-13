@@ -21,7 +21,7 @@ static_assert(DD_SLOT >= 5888 * 3168 + DD_PAGE, "one guard page per slot");
 static_assert(FLIP_SPLASH_SIZE == 43ul << 20, "AA569 splash");
 static struct {
 	vm_offset_t regs;
-	uint32_t cb, route, s2cr, attr, nc, next;
+	uint32_t cb, route, smr, s2cr, attr, nc, next;
 	uint64_t boot, root;
 	IOBufferMemoryDescriptor *tables, *memory[DD_SLOTS];
 	uint64_t *page[DD_TABLES];
@@ -70,7 +70,7 @@ dd_invalidate(void)
 static bool
 dd_route(void)
 {
-	return dd_read(0x800 + dodge_scan.route) == 0x80020800u &&
+	return dd_read(0x800 + dodge_scan.route) == dodge_scan.smr &&
 	    dd_read(0xc00 + dodge_scan.route) == dodge_scan.s2cr;
 }
 
@@ -79,23 +79,36 @@ dd_identify(void)
 {
 	uint32_t id0 = dd_read(0x20), id1 = dd_read(0x24), id2 = dd_read(0x28);
 	uint32_t nr = id0 & 255, banks = id1 & 255, pages = 2u << ((id1 >> 28) & 7);
+	IOLog("dodge: display SMMU id %#x/%#x/%#x control %#x streams %u banks %u pages %u\n",
+	    id0, id1, id2, dd_read(0), nr, banks, pages);
 	if (!nr || nr > 128 || !banks || banks > 128 || (id1 >> 31) || pages + banks > 256 ||
 	    (id0 & 0x48000000u) != 0x48000000u || !(id2 & 0x1000) || (dd_read(0) & 9)) return false;
 	uint32_t bank = banks;
 	for (unsigned i = 0; i < nr; i++) {
 		uint32_t smr = dd_read(0x800 + 4 * i), route = dd_read(0xc00 + 4 * i);
 		if (smr == UINT32_MAX || route == UINT32_MAX) return false;
-		if (!(smr >> 31) || ((smr ^ 0x800u) & 0xffffu & ~((smr >> 16) | 2u))) continue;
-		if (smr != 0x80020800u || bank != banks || (route & 0x30000u) || (route & 255) >= banks) return false;
+		if (!(smr >> 31) || ((smr ^ 0x800u) & 0x7fffu & ~((smr >> 16) | 2u))) continue;
+		IOLog("dodge: display stream %u match %#x route %#x\n", i, smr, route);
+		if ((smr != 0x80020800u && smr != 0x80000800u) || bank != banks ||
+		    (route & 0x30000u) || (route & 255) >= banks) return false;
 		bank = route & 255;
 		dodge_scan.route = 4 * i;
+		dodge_scan.smr = smr;
 		dodge_scan.s2cr = route;
 	}
-	if (bank >= banks || bank < ((id1 >> 16) & 255)) return false;
+	if (bank >= banks || bank < ((id1 >> 16) & 255)) {
+		IOLog("dodge: no dedicated SDE context in handoff\n");
+		return false;
+	}
 	for (unsigned i = 0; i < nr; i++) {
 		if (4 * i != dodge_scan.route && (dd_read(0x800 + 4 * i) >> 31) &&
-		    (dd_read(0xc00 + 4 * i) & 0x300ffu) == bank) return false;
+		    (dd_read(0xc00 + 4 * i) & 0x300ffu) == bank) {
+			IOLog("dodge: display shared CB%u slot %u match %#x\n", bank, i, dd_read(0x800 + 4 * i));
+			return false;
+		}
 	}
+	IOLog("dodge: display CB%u attributes %#x/%#x\n", bank,
+	    dd_read(0x1000 + bank * 4), dd_read(0x1800 + bank * 4));
 	if ((dd_read(0x1000 + bank * 4) & 0x30000) != 0x10000 ||
 	    (dd_read(0x1800 + bank * 4) & 0xffff) != 1) return false;
 	uint32_t cb = dodge_scan.cb = (pages + bank) * DD_PAGE;
@@ -133,12 +146,12 @@ dd_build(void)
 	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, PAGE_SIZE);
 	if (!mem) return false;
 	dodge_scan.tables = mem;
-	uint8_t *base = (uint8_t *)mem->getBytesNoCopy();
+	uint64_t *base = (uint64_t *)mem->getBytesNoCopy();
 	if (!base) return false;
 	bzero(base, bytes);
 	uint64_t **table = dodge_scan.page;
 	for (unsigned n = 0; n < DD_TABLES; n++) {
-		table[n] = (uint64_t *)(base + n * DD_PAGE);
+		table[n] = base + n * (DD_PAGE / sizeof(*base));
 		uint64_t pa = kvtophys((vm_offset_t)table[n]);
 		if (!pa || pa >= (1ull << 36) || (pa & 4095) || !pmap_valid_address(pa)) return false;
 		if (!n) dodge_scan.root = pa | (dodge_scan.boot & 0xffff000000000000ull);

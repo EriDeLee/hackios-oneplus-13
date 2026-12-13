@@ -11,6 +11,42 @@ def change(file: Path, old: str, new: str):
     file.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def preserve_boot_votes(file: Path):
+    # PJZ110 handoff: TCS0 carries two active ARC votes, not K90's DDR
+    # batch. Never assign that slot, never clear it, never touch those
+    # two resources. Permit only independent VRM requests in TCS1/2.
+    change(file, "\t\t\t\tbool foreign = (control & TCS_TRIGGER) != 0 || enabled != 0;",
+           """\t\t\t\tbool foreign = (control & TCS_TRIGGER) != 0 || enabled != 0;
+\t\t\t\tif (i == 0 && foreign && identity == 0x30800u && status == 1 &&
+\t\t\t\t    control == (TCS_TRIGGER | TCS_ACTIVE_MODE) && enabled == 3 &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.wait) == 0 &&
+\t\t\t\t    !(rpmh_rd(rsc_va + RSC_IRQ_STATUS) & 1u) &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.command) == MSGID_WRITE_WAITED &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.command + 4) == 0x30010 &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.command + 8) == 5 &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.command + layout.stride) == MSGID_WRITE_WAITED &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.command + layout.stride + 4) == 0x30000 &&
+\t\t\t\t    rpmh_rd(rsc_va + base + layout.command + layout.stride + 8) == 5) {
+\t\t\t\t\tbool independent = true;
+\t\t\t\t\tfor (unsigned k = 0; k < count; k++)
+\t\t\t\t\t\tif ((addrs[k] >> 16) != 4) independent = false;
+\t\t\t\t\tif (independent) {
+\t\t\t\t\t\tstatic bool said;
+\t\t\t\t\t\tif (!said) printf("dodge: isolated inherited MX/CX on TCS0\\n");
+\t\t\t\t\t\tsaid = true;
+\t\t\t\t\t\tcontinue;
+\t\t\t\t\t}
+\t\t\t\t}""")
+    change(file, "\tif (slot == RSC_ACTIVE_SLOTS) {\n\t\tlck_mtx_unlock(&annibale_rpmh_lock);",
+           """\tif (slot == RSC_ACTIVE_SLOTS) {
+\t\tprintf("dodge: no independent TCS for %#x ctl %#x/%#x/%#x en %#x/%#x/%#x irq %#x\\n",
+\t\t    addrs[0], rpmh_rd(rsc_va + RSC_TCS(0) + layout.control), rpmh_rd(rsc_va + RSC_TCS(1) + layout.control),
+\t\t    rpmh_rd(rsc_va + RSC_TCS(2) + layout.control), rpmh_rd(rsc_va + RSC_TCS(0) + layout.enable),
+\t\t    rpmh_rd(rsc_va + RSC_TCS(1) + layout.enable), rpmh_rd(rsc_va + RSC_TCS(2) + layout.enable),
+\t\t    rpmh_rd(rsc_va + RSC_IRQ_STATUS));
+\t\tlck_mtx_unlock(&annibale_rpmh_lock);""")
+
+
 def power(file: Path):
     # Do not select K90's extra antenna rail, S1D or its PDC messages.
     src = file.read_text(encoding="utf-8")
@@ -28,6 +64,9 @@ def power(file: Path):
         b = src.index(end, a)
         src = src[:a] + replacement + src[b:]
     file.write_text(src, encoding="utf-8")
+    for address in ("address, data, s->ldo || smps_hpm ? 3 : 2", "&address, &data, 1"):
+        change(file, f"annibale_rpmh_tcs_send_fixed(2u, {address}, false)",
+               f"annibale_rpmh_tcs_send_fixed(2u, {address}, true)")
     change(file, "wr(d + 0x04, rd(d + 0x04) | 0x107);", "wr(d + 0x04, 2);")
     change(file, "static void\naop_pdc(void)", "static bool\naop_pdc(void)")
     change(file, "\t    (unsigned)(sizeof(pdc_messages) / sizeof(pdc_messages[0])));",
@@ -101,6 +140,7 @@ def patch_radio(kdir: Path, repo: Path):
     dev = kdir / "xnu/files/bsd/dev"
     mhi = dev / "mhi"
     ann = dev / "annibale"
+    preserve_boot_votes(ann / "annibale_rpmh.c")
     power(mhi / "mhi_pcie_power.c")
     bluetooth(ann / "annibale_bt_hci.c")
     pci = mhi / "mhi_pcie.c"
@@ -172,14 +212,34 @@ bt_default_address(uint8_t out[6])
 \tif (!platform_is_dodge() || !PE_parse_boot_argn("dodge_radio", &requested, sizeof(requested)) ||
 \t    requested != 1 || steps != 10) return;
 \tPE_parse_boot_argn("pcie_pause",''')
+    change(fw, "/* the loader's memory, mapped once */",
+           "static uint64_t dodge_radio_physical;\n\n/* the loader's memory, mapped once */")
     change(fw, "\t    mb < 32 || low == 0 || low + (mb << 20) > 0x100000000ULL) {",
-           "\t    mb != 128 || low < 0x98000000ull || low > 0xa8000000ull || (low & 0x1fffff)) {")
+           "\t    mb != 128 || low < 0xb90c0000ull || low > 0xcc0af000ull || (low & 4095u)) {")
+    change(fw, """\tdma.pa = low;
+\tdma.size = mb << 20;""", """\t/* R15: EFI owns a 4K-aligned extent at 0xcc0af000. Exclude
+\t * both partial 16K CPU pages; the card uses its DT IOVA, not PA. */
+\tdodge_radio_physical = (low + 16383) & ~16383ull;
+\tdma.size = ((low + (mb << 20)) & ~16383ull) - dodge_radio_physical;
+\tdma.pa = 0x18000000ull;
+\tprintf("dodge: Peach physical %#llx IOVA %#llx length %#llx\\n",
+\t    dodge_radio_physical, dma.pa, dma.size);""")
+    change(fw, "io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT,",
+           "io_map((vm_map_offset_t)dodge_radio_physical, (vm_size_t)dma.size, VM_WIMG_WCOMB,")
     change(fw, "\tif (image == NULL || disk_size == 0 || disk_size > MAX_SEGMENTS * SEGMENT) {",
            "\tif (which != 2 || image == NULL || disk_size != 6840384 || memcmp(image, \"\\177ELF\", 4)) {")
     change(fw, "\tsid_table(card->parf);", "\tif ((rd(card->dm_core + 4) & 7) != 2 || (rd(conf + 4) & 7) != 2) return false;")
     change(fw, "\t\tstreams_ready = smmu_pass(0x1400) && smmu_pass(0x1401);",
            "\t\tstreams_ready = dodge_radio_map(card->parf);")
-    change(fw, "\tcard_link_setup(sink_pa);", """\tcard_link_setup(sink_pa);
+    change(fw, "\tcard_power_up();\n\tcard_link_setup(sink_pa);", """\t/* The cold Peach endpoint starts in PBL. No Kiwi-specific
+\t * reset or warm entry writes on a different chip. */
+\tif (rd(bar + 0x28) != 0x100 || rd(bar + 0x128) || rd(bar + 0x130)) {
+\t\tprintf("dodge: Peach not in cold PBL, BHI %#x EE %#x status %#x\\n",
+\t\t    rd(bar + 0x28), rd(bar + 0x128), rd(bar + 0x130));
+\t\treturn false;
+\t}
+\tannibale_bt_start();
+\tcard_link_setup(sink_pa);
 \twr(card->dm_core + 4, 6);
 \twr(conf + 4, 6);
 \tif ((rd(card->dm_core + 4) & 7) != 6 || (rd(conf + 4) & 7) != 6) return false;""")
@@ -198,6 +258,7 @@ bt_default_address(uint8_t out[6])
     fw.write_text(src, encoding="utf-8")
     change(fw, 'static uint32_t smmu_streams, smmu_bank, smmu_cb;', 'static uint32_t smmu_streams;')
     change(fw, '\tsmmu_bank = banks - 1;\n\tsmmu_cb = (pages + smmu_bank) * 0x1000;\n', '')
+    change(fw, "static void\ncard_power_up(void)", "static void __attribute__((unused))\ncard_power_up(void)")
 
 
 def patch_wifi(kdir: Path):
