@@ -229,62 +229,77 @@ today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
 /* 23G90 uses numberOfInitialPagesToPreferVisible only after intersection
  * with the viewport. Once settled it still calls hideAllIcons on the
  * adjacent list. Keep its allocation in the native non-visible set. */
-static id<DodgeHomePages> updating_home;
-static NSMapTable *home_grids;
+static NSMapTable *home_grids, *home_roots;
+
+static bool
+home_pair_active(id<DodgeHomePages> root)
+{
+	if (!root || !ready || [root isEditing] || [root isVertical] || [root isRotating] ||
+	    [root iconPageCount] < 2) return false;
+	NSUInteger state = [root contentVisibility];
+	NSInteger page = [root currentPageIndex], first = [root firstIconPageIndex];
+	return (state == 0 || state == 3) && first >= 0 && page >= first && page - first < 2;
+}
 
 static void
 home_grid_update(id<DodgeHomePages> root, SEL cmd, BOOL layout)
 {
 	typedef void (*Update)(id, SEL, BOOL);
 	Update update = (Update)original[HomeGridUpdate];
-	if (![NSThread isMainThread]) {
-		update(root, cmd, layout);
-		return;
-	}
-	id<DodgeHomePages> previous = updating_home;
-	updating_home = nil;
-	@try {
-		if (ready && ![root isEditing] && ![root isVertical] && ![root isRotating] &&
-		    [root iconPageCount] >= 2) {
-			NSUInteger state = [root contentVisibility];
-			NSInteger page = [root currentPageIndex], first = [root firstIconPageIndex];
-			if ((state == 0 || state == 3) && first >= 0 && page >= first && page - first < 2)
-				updating_home = root;
+	if ([NSThread isMainThread] && home_pair_active(root)) {
+		NSArray *pages = [root iconListViews];
+		if ([pages isKindOfClass:[NSArray class]] && pages.count >= 2) {
+			if (!home_roots) home_roots = [[NSMapTable weakToWeakObjectsMapTable] retain];
+			for (NSUInteger i = 0; i < 2; i++)
+				if ([home_roots objectForKey:pages[i]] != root) [home_roots setObject:root forKey:pages[i]];
 		}
-		update(root, cmd, layout);
-	} @finally {
-		updating_home = previous;
 	}
+	update(root, cmd, layout);
 }
 
 static bool
 home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
-	NSIndexSet *ticket = [home_grids objectForKey:list];
-	if (mode != 2 || visible.count || prefetch.count || !updating_home) {
-		if (ticket) {
-			if ((mode == 0 || visible.count) && [list prefetchedGridCellIndexes] == ticket)
-				note_once(HomeGridReused, "Home adjacent grid reactivated");
-			[home_grids removeObjectForKey:list];
-		}
-		return false;
-	}
+	id<DodgeHomePages> root = [home_roots objectForKey:list];
+	if (!home_pair_active(root) || mode < 0 || mode > 2) return false;
 	/* The model count can advance before the backing view array. */
-	NSArray *pages = [updating_home iconListViews];
+	NSArray *pages = [root iconListViews];
 	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 || (pages[0] != list && pages[1] != list) ||
 	    [list isEditing] || ![list model]) return false;
-	NSIndexSet *pending = [list prefetchedGridCellIndexes];
-	if (pending.count && pending != ticket) return false;
 	NSUInteger cols = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
 	if (!cols || cols > 12 || !rows || rows > 12 || cols * rows > 72) return false;
-	NSIndexSet *grid = ticket && ticket.count == cols * rows ? ticket :
-	    [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, cols * rows)];
-	((TodayCellAction)original[TodayCells])(list, cmd, 1, [NSIndexSet indexSet], grid);
-	pending = [list prefetchedGridCellIndexes];
-	if ([list cellVisibility] == 1 && ![list visibleGridCellIndexes].count && [pending isEqualToIndexSet:grid]) {
-		if (!home_grids) home_grids = [[NSMapTable weakToWeakObjectsMapTable] retain];
+	NSUInteger count = cols * rows;
+	if ((visible.count && visible.lastIndex >= count) || (prefetch.count && prefetch.lastIndex >= count) ||
+	    (mode != 1 && (visible.count || prefetch.count))) return false;
+	/* Mode 0 materializes exactly [0, columns * rows), but the change
+	 * between 0 and 1 forces layoutIconsNow. Use explicit index sets
+	 * for both sides so SpringBoard diffs two identical allocation sets.
+	 * Mode 1 with two empty sets is also a native hide request. */
+	NSIndexSet *ticket = [home_grids objectForKey:list];
+	bool held = ticket && [list cellVisibility] == 1 && [list prefetchedGridCellIndexes] == ticket;
+	NSIndexSet *grid = held && ticket.count == count ? ticket :
+	    [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, count)];
+	NSIndexSet *shown = mode == 0 ? grid : visible ?: [NSIndexSet indexSet];
+	NSIndexSet *waiting = grid;
+	if (shown.count == count) waiting = [NSIndexSet indexSet];
+	else if (shown.count) {
+		NSMutableIndexSet *rest = [[grid mutableCopy] autorelease];
+		[rest removeIndexes:shown];
+		waiting = rest;
+	}
+	if (prefetch.count && ![waiting containsIndexes:prefetch]) return false;
+	((TodayCellAction)original[TodayCells])(list, cmd, 1, shown, waiting);
+	NSIndexSet *pending = [list prefetchedGridCellIndexes];
+	bool accepted = [list cellVisibility] == 1 && [[list visibleGridCellIndexes] isEqualToIndexSet:shown] &&
+	    [pending isEqualToIndexSet:waiting];
+	if (accepted && !shown.count) {
+		if (!home_grids) home_grids = [[NSMapTable weakToStrongObjectsMapTable] retain];
 		[home_grids setObject:pending forKey:list];
 		note_once(HomeGridHeld, "Home adjacent grid prefetched");
+	} else {
+		[home_grids removeObjectForKey:list];
+		if (accepted && held && shown.count) note_once(HomeGridReused, "Home adjacent grid reactivated");
+		if (accepted && mode == 0) note_once(HomeGridUpdate, "Home explicit full grid");
 	}
 	return true;
 }
@@ -292,6 +307,7 @@ home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *vi
 static void
 release_home_grids(void)
 {
+	[home_roots removeAllObjects];
 	for (id<DodgeTodayList> list in [[home_grids keyEnumerator] allObjects]) {
 		NSIndexSet *ticket = [home_grids objectForKey:list];
 		[home_grids removeObjectForKey:list];
@@ -306,7 +322,7 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 {
 	TodayCellAction apply = (TodayCellAction)original[TodayCells];
 	id<DodgeToday> owner = [NSThread isMainThread] ? [today_owners objectForKey:list] : nil;
-	if (!owner && [NSThread isMainThread] && (updating_home || home_grids) &&
+	if (!owner && [NSThread isMainThread] && home_roots &&
 	    home_grid_cells(list, cmd, mode, visible, prefetch)) return;
 	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) {
 		apply(list, cmd, mode, visible, prefetch);

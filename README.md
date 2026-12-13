@@ -598,6 +598,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R59 (builds 67 + 68, R48 layout) | 32.79 | 15.83 | 91 | 124.18 ms |
 | R61 (builds 69 + 71, normal layout) | 30.63 | 14.38 | 84 | 182.15 ms |
 | R62 (builds 69 + 72) | 28.13 | 12.58 | 84 | 190.40 ms |
+| R63 (display 73) | 33.36 | 17.76 | 89 | 99.38 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -745,6 +746,22 @@ The largest drag gap spent 166.10 ms before SwapEnd. A first notification
 completion at 34 ms was followed by a 215.21 ms gap. The subsequent
 `desk-six` measured 13.35 FPS 1% Low on three samples.
 
+R63 asked the hidden Home sidebar to prefetch one screen once the
+home page settled. The native list reported 36 prefetched cells and
+reactivated them on first use. The original drag presented 4,502
+frames. The largest gap at the first reversal fell from 190.40 to
+99.38 ms, including 74.70 ms before the next SwapEnd. The 38 repeat
+turns had a median longest gap of 24.87 ms. The widget arrangement
+matched R62. The initial layout still reported no child in the stack.
+
+`desk-48` immediately after that drag produced 2,077 frames over
+19.249 s of contact, 20.93 FPS 1% Low (21 samples), 18.93 FPS 0.1%
+Low (three samples) and a longest gap of 57.96 ms. Of 48 contacts,
+47 had a gap of at least 22 ms. A separate R64 motion trace showed
+the longest position update interval starting at the resting page
+offset on 22 of 24 outbound and all 24 return gestures. Median intervals
+were 28.30 and 44.72 ms respectively. R64 is not a scored run.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -787,6 +804,7 @@ direct transfers.
 | R59 (R48 layout) | — | — | 112.91 | 0 |
 | R61 | — | — | 112.17 | 0 |
 | R62 | — | — | 113.07 | 0 |
+| R63 | — | — | 112.59 | 1 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
