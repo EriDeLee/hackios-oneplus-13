@@ -873,13 +873,33 @@ retired buffers belonging to the same client. `dodge: target churn`
 reports cumulative allocation volume and time within each GPU window.
 
 Metal coalesces duplicate resource marks per commit and waits for a retained output fence
-only on deferred compositor work. To reuse compiled pipeline inputs with
+only on deferred compositor work. R60 gives the driver's widget and
+wallpaper completion workers user-initiated priority, one tier below
+SpringBoard and backboardd. Per-work statistics, startup pipeline dumps
+and diagnostic texture readbacks require `ANNIBALE_METAL_LOG_VERBOSE=1`.
+The one-second timing summaries and stall checks remain active.
+
+#### Reusing Metal pipeline inputs
+
+To reuse pipeline inputs with
 RAM-backed `/private/var`, run `python tools/ramboot.py collect-pipelines
---out-dir local/return-01` after an orderly return. This saves the final
+--out-dir local/return-01` after an ordinary `returned` result. This saves the final
 log before requesting and validating the `ANNHARV1` payload. Pass
 `--pipeline-cache local/return-01/backboardd.harvest` to the next helper build. A cold reset
 loses uncollected records. This uses the recording channel, not a data
 partition. The first boot starts cold.
+
+For a separate training run, build the helper with `--gesture-test
+--collect-ui-pipelines`. The cache job looks for complete records every
+60 seconds. Once all four renderers have records, `dodge: staged UI
+pipelines` reports counts for backboardd, SpringBoard, WidgetRenderer_Default
+and MercuryPosterExtension, in that order. The `DODGEUI1` packet fits the
+same 16 MiB outbox and contains four native caches. `collect-pipelines`
+saves it as `dodge-ui.harvest`. Use `--pipeline-cache
+local/return-01/dodge-ui.harvest` without the collection flag for timing.
+The builder validates all four streams before seeding each process's own
+file. The driver still compiles unrecognized keys on demand. Keep these
+device-specific shader inputs under `local/`.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
@@ -981,8 +1001,8 @@ flow: the phone reported discharge (`status=2`) on the test PC's USB port.
 
 After `oem stop`, expect `returned-held` if the DSP transport started.
 Save the staged final log before issuing a normal `reboot`. This state
-reserves the DSP's memory until cold reset. Use a preceding clean
-`backboardd.harvest` for the next boot.
+reserves the DSP's memory until cold reset. `collect-pipelines` requires
+an ordinary return, so use a previously verified cache for a held boot.
 
 ### Stereo playback trial
 
