@@ -610,6 +610,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R78 (display 81, normal layout) | 42.33 | 16.33 | 89 | 99.32 ms |
 | R80 (graphics 83, normal layout) | 43.95 | 14.38 | 98 | 140.71 ms |
 | R83 (graphics 84, normal layout) | 48.95 | 23.12 | 101 | 91.06 ms |
+| R85 (graphics 85, R48 layout) | 36.26 | 13.13 | 93 | 99.31 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -645,6 +646,7 @@ drag, with a return to the first home page between scenes.
 | R77 Notification Center | 28.74 (10) | 20.13 (1) | 49.67 ms | 243.73 ms | 61.02 |
 | R80 Notification Center | 34.70 (10) | 30.19 (1) | 33.12 ms | 257.27 ms | 61.33 |
 | R83 Notification Center | 18.49 (10) | 4.29 (1) | 232.91 ms | 73.17 ms | 61.32 |
+| R85 Notification Center | 19.43 (10) | 4.83 (1) | 206.91 ms | 89.76 ms | 62.33 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -656,6 +658,7 @@ drag, with a return to the first home page between scenes.
 | R77 Control Center | 13.20 (13) | 6.53 (2) | 215.20 ms | 108.90 ms | 76.19 |
 | R80 Control Center | 13.29 (13) | 6.36 (2) | 215.26 ms | 105.89 ms | 76.43 |
 | R83 Control Center | 13.55 (12) | 10.07 (2) | 99.33 ms | 227.98 ms | 73.08 |
+| R85 Control Center | 12.78 (13) | 9.67 (2) | 107.55 ms | 227.19 ms | 74.51 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -950,6 +953,25 @@ and allocations by requested size, with an eighth counter for larger
 requests. The 416 MiB ceiling, pressure limits, matching rules and
 GPU retirement checks still apply.
 
+R84 recorded no layout widenings through the last sample on either
+panel. Control Center ran 26,722 full-size two- or six-tile passes,
+down from 29,303 in R82. Mean GPU wait was still 4.93 ms. The
+corresponding Notification Center count fell from 13,720 to 10,807;
+GPU wait fell from 13.03 to 12.81 ms.
+
+R85 recorded 5,822 large target hits and 1,619 allocations during
+Notification Center (33,514 MiB in 4.18 s). On the drag it requested
+only the smallest and largest of the seven bands. The pool redirected
+91 evictions and allocated 94 large targets, all in the top band.
+A 62.49 ms allocation coincided with the 74.47 ms gap at 11.03 s.
+The final screenshot showed the large empty widget also seen on R77.
+
+R86 limits the eviction preference to sizes requested in the last two
+seconds while at least four bands are active. At idle Home startup,
+an already loaded, hidden Control Center can finish pending layout.
+On motion-profile boots `dodge: panel` reports call counts and inclusive
+microseconds inside presentation. Nested times overlap.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -1004,6 +1026,7 @@ direct transfers.
 | R78 | — | — | 114.84 | 1 |
 | R80 | — | — | 115.38 | 1 |
 | R83 | — | — | 116.40 | 0 |
+| R85 (R48 layout) | — | — | 114.28 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
