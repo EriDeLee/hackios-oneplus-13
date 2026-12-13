@@ -609,6 +609,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R77 (display 81, R48 layout) | 44.30 | 18.17 | 94 | 82.73 ms |
 | R78 (display 81, normal layout) | 42.33 | 16.33 | 89 | 99.32 ms |
 | R80 (graphics 83, normal layout) | 43.95 | 14.38 | 98 | 140.71 ms |
+| R83 (graphics 84, normal layout) | 48.95 | 23.12 | 101 | 91.06 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -643,6 +644,7 @@ drag, with a return to the first home page between scenes.
 | R74 Notification Center | 18.84 (11) | 6.36 (2) | 240.02 ms | 72.64 ms | 62.99 |
 | R77 Notification Center | 28.74 (10) | 20.13 (1) | 49.67 ms | 243.73 ms | 61.02 |
 | R80 Notification Center | 34.70 (10) | 30.19 (1) | 33.12 ms | 257.27 ms | 61.33 |
+| R83 Notification Center | 18.49 (10) | 4.29 (1) | 232.91 ms | 73.17 ms | 61.32 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -653,6 +655,7 @@ drag, with a return to the first home page between scenes.
 | R74 Control Center | 14.12 (13) | 6.53 (2) | 215.14 ms | 104.85 ms | 76.61 |
 | R77 Control Center | 13.20 (13) | 6.53 (2) | 215.20 ms | 108.90 ms | 76.19 |
 | R80 Control Center | 13.29 (13) | 6.36 (2) | 215.26 ms | 105.89 ms | 76.43 |
+| R83 Control Center | 13.55 (12) | 10.07 (2) | 99.33 ms | 227.98 ms | 73.08 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -918,6 +921,35 @@ textures. In Notification Center, ten full display windows averaged
 on already initialized full-size private targets. `--profile-gpu-passes`
 adds counts of eligible and physically narrowed native draws.
 
+On R82, 80.37% of 524,288 sampled full-size Control Center draws
+used one target. But there were now 23,778 two-tile passes **plus**
+5,525 six-tile passes. Mean GPU wait rose from 4.24 to 4.80 ms.
+On R84 the driver looks ahead while marking the command buffer's
+resources. If a later draw in a continuous run needs the second target,
+the first draw or clear starts with both. AIR can still reject any
+attempt to narrow the framebuffer at draw time.
+
+The R83 timing boot produced 4,633 presentations during the 40 s drag.
+The first reversal took 91.06 ms, 73.03 ms of it before SwapEnd.
+Subsequent reversals had a median maximum interval of 16.57 ms.
+The final Today layout matched R80, with a light rather than translucent
+battery widget, also observed on R79. No shader graph dumps appeared.
+
+The first R83 notification pull completed a frame at 29.55 ms and
+then waited 232.91 ms for the next. On R80 the long pause preceded
+the first completion. For Control Center the opposite happened.
+The R83 six desktop swipes after both panels measured 36.26 FPS
+1% Low (three intervals) with a 70.06 ms first wait.
+
+Eleven R83 notification windows recorded 4,994 large target reuses
+and 2,095 allocations (43,309 MiB cumulative, 5.44 s in allocation
+calls). R84 tests eviction by size when the compositor hits the byte
+limit. It prefers to keep one or two large backings in each of seven
+size ranges between 8 and 36 MiB. `dodge: target bands` counts hits
+and allocations by requested size, with an eighth counter for larger
+requests. The 416 MiB ceiling, pressure limits, matching rules and
+GPU retirement checks still apply.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -971,6 +1003,7 @@ direct transfers.
 | R77 (R48 layout) | — | — | 115.94 | 0 |
 | R78 | — | — | 114.84 | 1 |
 | R80 | — | — | 115.38 | 1 |
+| R83 | — | — | 116.40 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
