@@ -216,6 +216,23 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		bool ok = (reg_rd(tlmm_base, 90 * 4096) & 0x3c) == 4 &&
 		    ((b->cmd & 2) || cam_native_rcg_write(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR,
 		    (b->cfg & ~CAM_RCG_FIELDS) | 1, 2)) && cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);
+		/* R23/R24: the root reports running but HALT stays high on
+		 * the branch. Check the actual MCLK pin before lifting reset. */
+		if (!ok && reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR) == 2 &&
+		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR) == 1 &&
+		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) == 0x88000001 &&
+		    (reg_rd(tlmm_base, 90 * 4096) & 0x3ff) == 0x44) {
+			unsigned changes = 0, high = 0;
+			bool last = tlmm_get_in(90);
+			for (unsigned i = 0; i < 1024; i++) {
+				bool now = tlmm_get_in(90);
+				changes += now != last;
+				high += now;
+				last = now;
+			}
+			printf("dodge: camera MCLK1 GPIO90 transitions %u high %u of 1024\n", changes, high);
+			ok = changes >= 64 && high >= 128 && high <= 896;
+		}
 		printf("dodge: camera MCLK1 pin %#x cmd %#x cfg %#x branch %#x ready %u\n",
 		    reg_rd(tlmm_base, 90 * 4096), reg_rd(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR),
 		    reg_rd(mclkcc_base, MCLKCC_MCLK1_CFG_RCGR), reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR), (unsigned)ok);

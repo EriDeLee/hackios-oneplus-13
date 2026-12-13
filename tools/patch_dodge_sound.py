@@ -163,9 +163,15 @@ struct gpr_pkt {""")
 \t\t\t\tgpr_put32(&p, 1); gpr_put32(&p, 3); gpr_put32(&p, RATE * 64);
 \t\t\t\tgpr_put32(&p, 1); gpr_put32(&p, 0);
 \t\t\t}
-\t\t\tgpr_param_end(&p, at); gpr_cmd_end(&p, cmd); gpr_finish(&p);
-\t\t\tif (!annibale_audio_reach_send_cmd(p.buf, p.len, "MI2S resources", &rop, rwords, 4) ||
-\t\t\t    rop != 0x02001002) return false;
+\t\t\t/* PRM resource requests have an exact byte count, unlike
+\t\t\t * the aligned graph parameter lists. The sink can already
+\t\t\t * own these resources; require both starts and silent DMA. */
+\t\t\tgpr_set32(&p, at + 8, p.len - at - 16);
+\t\t\tgpr_cmd_end(&p, cmd); gpr_finish(&p);
+\t\t\trop = 0;
+\t\t\tbool voted = annibale_audio_reach_send_cmd(p.buf, p.len, "MI2S resources", &rop, rwords, 4);
+\t\t\tif (rop != 0x02001002 || (!voted &&
+\t\t\t    (rwords[0] != (i ? 0x08001032u : 0x0800102cu) || rwords[1] != 1))) return false;
 \t\t}
 \t}
 \tif (!gpr_graph_cmd(OP_GRAPH_START, SG_SPEAKER, "START SG_SPEAKER")) return false;""")
@@ -221,6 +227,10 @@ reach_amp_power(bool on)
 \t/* 1. Start or attach to SM8750 LPASS ADSP */""")
     change(reach, "\t/* 4. Allocate local PCM ring", "\t}\n\n\t/* 4. Allocate local PCM ring")
     change(reach, "\t/* No gain before the guard:", "\tif (!ring_storage) return;\n\t/* No gain before the guard:")
+    change(reach, "\t\tuint32_t val = *(volatile uint32_t *)reg;\n\t\tval = (val & ~(0x3ffu)) | i2s_pins[i].cfg;",
+           """\t\tuint32_t val = *(volatile uint32_t *)reg;
+\t\tuint32_t enabled = platform_is_dodge() ? (1u << 2) | (1u << 6) | (i == 3) : i2s_pins[i].cfg;
+\t\tval = (val & ~(0x3ffu)) | enabled;""")
     change(reach, "\t(void)annibale_audio_amp_probe();", "\tif (!platform_is_dodge()) (void)annibale_audio_amp_probe();")
     text = reach.read_text(encoding="utf8")
     send = "\tgpr_begin(&p, OUR_PORT, IID_PLAY_SHMEM, OP_WRITE);"

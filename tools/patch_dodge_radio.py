@@ -167,6 +167,21 @@ def peach_transport(fw: Path):
     change(fw, "#define EVENT_RINGS             2u",
            "#define EVENT_RINGS             4u\n#define HOST_RINGS              3u")
     change(fw, "#define IPCR_ELEMENTS           16u", "#define IPCR_ELEMENTS           64u")
+    change(fw, "#define CMD_ELEMENTS            8u", "#define CMD_ELEMENTS            128u")
+    # Match Sun's 64-byte context alignment and size-aligned ring wrap.
+    # R24 reached AMSS, then failed on its first channel command.
+    change(fw, "#define HOST_RINGS              3u", """#define HOST_RINGS              3u
+#define PEACH_EV_OFF            ((CHANNELS * CTX + 63u) & ~63u)
+#define PEACH_CMD_OFF           ((PEACH_EV_OFF + EVENT_RINGS * CTX + 63u) & ~63u)
+static bool peach_mission_event, peach_transport_error;""")
+    change(fw, "uint32_t ev_off = CHANNELS * CTX, cmd_off = ev_off + EVENT_RINGS * CTX,",
+           "uint32_t ev_off = PEACH_EV_OFF, cmd_off = PEACH_CMD_OFF,")
+    change(fw, "\t\tev_base[i] = ev_pa[i] = pa + cur;",
+           """\t\tcur = (cur + ev_len[i] - 1) & ~(ev_len[i] - 1);
+\t\tev_base[i] = ev_pa[i] = pa + cur;""")
+    change(fw, "\tcmd_base = cmd_pa = pa + cur;", """\tcur = (cur + CMD_ELEMENTS * ELEMENT - 1) & ~(CMD_ELEMENTS * ELEMENT - 1);
+\tif (cur + CMD_ELEMENTS * ELEMENT > (32u << 10)) return false;
+\tcmd_base = cmd_pa = pa + cur;""")
     change(fw, "ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT };",
            "ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT, 32 * ELEMENT, 0 };")
     change(fw, "static void\ncontexts(uint64_t pa)", """static bool
@@ -230,7 +245,59 @@ contexts(uint64_t pa)""")
     if text.count("r < EVENT_RINGS; r++") != 2:
         raise ValueError("unexpected MHI event processing")
     text = text.replace("r < EVENT_RINGS; r++", "r < HOST_RINGS; r++")
+    text = text.replace("ctx_va + CHANNELS * CTX + EVENT_RINGS * CTX", "ctx_va + PEACH_CMD_OFF")
+    text = text.replace("ctx_va + CHANNELS * CTX + r * CTX", "ctx_va + PEACH_EV_OFF + r * CTX")
+    if "ctx_va + CHANNELS * CTX" in text:
+        raise ValueError("unadjusted MHI context offset")
     fw.write_text(text, encoding="utf8")
+    change(fw, "\t\tif (rp == acked[r] || rp < base || rp >= base + len) {",
+           """\t\tif (base != ev_pa[r] || len != ev_len[r] || rp < base || rp >= base + len ||
+\t\t    ((rp - base) & (ELEMENT - 1))) { peach_transport_error = true; break; }
+\t\tif (!acked[r]) acked[r] = base;
+\t\tif (rp == acked[r]) {""")
+    change(fw, "\t\tacked[r] = rp;", """\t\t__builtin_arm_dsb(0xf);
+\t\tfor (uint64_t pos = acked[r]; pos != rp; ) {
+\t\t\tuint32_t word0, word1;
+\t\t\tuint8_t *ev = ctx_va + (pos - ctx_pa);
+\t\t\tmemcpy(&word0, ev + 8, 4);
+\t\t\tmemcpy(&word1, ev + 12, 4);
+\t\t\tuint32_t type = (word1 >> 16) & 255, code = word0 >> 24;
+\t\t\tprintf("dodge: Peach event %u type %#x code %#x\\n", r, type, code);
+\t\t\tif (type == 0x40 && code == MhiEeAmss) peach_mission_event = true;
+\t\t\tif ((type == 0x20 && code == 255) || (type == 0x40 && code == MhiEeRddm)) peach_transport_error = true;
+\t\t\tif (type == 0x50) wr(bar + 0x6f0, 0xf00u | ((word0 >> 8) & 255));
+\t\t\tpos += ELEMENT;
+\t\t\tif (pos == base + len) pos = base;
+\t\t}
+\t\tacked[r] = rp;""")
+    change(fw, """\t\twr(bar + erdb + 8 * r, (uint32_t)wp);
+\t\twr(bar + erdb + 8 * r + 4, (uint32_t)(wp >> 32));""", """\t\twr(bar + erdb + 8 * r + 4, (uint32_t)(wp >> 32));
+\t\twr(bar + erdb + 8 * r, (uint32_t)wp);""")
+    change(fw, "\t\tif (phase != MhiNeedContexts && phase != MhiDone && phase != MhiFailed) {",
+           "\t\tif (ev_pa[0] && phase != MhiNeedContexts && phase != MhiFailed) {")
+    change(fw, "\tif (phase == MhiDone) {\n\t\trddm_prepare(boot.bhie);",
+           """\tif (phase == MhiDone) {
+\t\tfor (unsigned waited = 0; waited < 1000 && !peach_transport_error; waited++) {
+\t\t\t(void)events_ack();
+\t\t\tif (peach_mission_event && mhi_boot_state(&boot) == 2) break;
+\t\t\tms(1);
+\t\t}
+\t\tprintf("dodge: Peach mission event %u EE %u state %u error %#x\\n", (unsigned)peach_mission_event,
+\t\t    mhi_boot_ee(&boot), mhi_boot_state(&boot), rd(bar + boot.bhi + 0x30));
+\t\tif (peach_transport_error || mhi_boot_state(&boot) != 2 || mhi_boot_ee(&boot) != MhiEeAmss) return false;
+\t\trddm_prepare(boot.bhie);""")
+    change(fw, "\tif (type == EV_CMD_COMPLETION) {",
+           """\tif (type == 0x50) {
+\t\twr(bar + 0x6f0, 0xf00u | ((d0 >> 8) & 255));
+\t\treturn;
+\t}
+\tif (type == EV_STATE_CHANGE && code == MHI_SYS_ERR) peach_transport_error = true;
+\tif (type == EV_CMD_COMPLETION) {""")
+    change(fw, """\t\tevents(0);
+\t\tms(5);""", """\t\tevents(0);
+\t\tevents(2);
+\t\tif (peach_transport_error) return false;
+\t\tms(1);""")
     change(fw, "\tcontexts(ctx_pa);\n\tmhi_pcie_pause", "\tmhi_pcie_pause")
     change(fw, "\t\t\tcontexts(ctx_pa);", "\t\t\tif (!contexts(ctx_pa)) return false;")
     change(fw, "unsigned moved = events(0) + events(1);", "unsigned moved = events(0) + events(1) + events(2);")
@@ -443,13 +510,36 @@ def patch_wifi(kdir: Path):
 \tpeach.supports_shadow_regs = false;
 \tpeach.supports_aspm = false;
 \tpeach.supports_suspend = false;
-\tpeach.qmi_cnss_feature_bitmap = BIT(CNSS_QDSS_CFG_MISS_V01) | BIT(CNSS_AUX_UC_SUPPORT_V01);
+\tpeach.qmi_cnss_feature_bitmap = BIT(CNSS_AUX_UC_SUPPORT_V01);
 \tab->hw_params = &peach;
 \tif ((ret = ath12k_core_pre_init(ab)) != 0 ||""")
 
 
 def patch_qmi(kdir: Path):
     qmi = kdir / "xnu-deps/build/ath12k/src/ath12k/qmi.c"
+    change(qmi, "\tret = ath12k_host_cap_parse_mlo(ab, &req);\n\tif (ret < 0)\n\t\tgoto out;",
+           """\tret = ath12k_host_cap_parse_mlo(ab, &req);
+\tif (ret < 0)
+\t\tgoto out;
+\t/* Sun CNSS host capability. The aperture includes IPA's 64 KiB;
+\t * access remains limited to the pages owned by the card's CB. */
+\treq.mem_cfg_mode_valid = 0;
+\treq.ddr_range_valid = 1;
+\treq.ddr_range[0].start = 0x18000000;
+\treq.ddr_range[0].size = 0x98010000;
+\treq.host_build_type_valid = 1;
+\treq.host_build_type = QMI_WLANFW_HOST_BUILD_TYPE_SECONDARY_V01;
+\treq.mlo_capable_valid = req.mlo_capable = 1;
+\treq.mlo_chip_id_valid = req.mlo_group_id_valid = 1;
+\treq.mlo_chip_id = req.mlo_group_id = 0;
+\treq.max_mlo_peer_valid = 1;
+\treq.max_mlo_peer = 32;
+\treq.mlo_num_chips_valid = req.mlo_num_chips = 1;
+\treq.mlo_chip_info_valid = 1;
+\tmemset(req.mlo_chip_info, 0, sizeof(req.mlo_chip_info));
+\treq.mlo_chip_info[0].num_local_links = 2;
+\treq.mlo_chip_info[0].hw_link_id[1] = 1;
+\treq.mlo_chip_info[0].valid_mlo_link_id[0] = req.mlo_chip_info[0].valid_mlo_link_id[1] = 1;""")
     hook = "static noinline_for_stack\nint ath12k_qmi_event_load_bdf("
     source = Path(__file__).resolve().parents[1] / "kernel/files/bsd/dev/dodge/dodge_peach_qmi.inc"
     change(qmi, hook, source.read_text(encoding="utf-8") + "\n" + hook)
