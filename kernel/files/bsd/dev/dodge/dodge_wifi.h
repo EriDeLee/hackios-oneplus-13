@@ -104,6 +104,42 @@ dodge_wifi_rsn(int mode, uint8_t *out)
 
 enum dodge_frame_route { DODGE_DROP, DODGE_IP, DODGE_EAP, DODGE_KEY };
 
+/* A native 802.11 frame replaces the 14-byte Ethernet header with the
+ * wireless header and an 8-byte LLC/SNAP header including EtherType. */
+static inline unsigned
+dodge_wifi_length(unsigned header, unsigned length)
+{
+	return header + 8 + (length - 14);
+}
+
+/* Report only the DHCP stage. Never copy or log an address, transaction
+ * identifier, options, network name or packet data. Ignore fragments. */
+static inline unsigned
+dodge_dhcp_stage(const uint8_t *frame, unsigned length, bool tx)
+{
+	if (length < 14 + 20 + 8 + 240 || frame[12] != 8 || frame[13] != 0) return 0;
+	const uint8_t *ip = frame + 14;
+	unsigned header = 4 * (ip[0] & 15);
+	unsigned total = (unsigned)ip[2] << 8 | ip[3];
+	if (ip[0] >> 4 != 4 || header < 20 || ip[9] != 17 || (ip[6] & 0x3f) || ip[7] ||
+	    total > length - 14 || total < header + 8 + 240) return 0;
+	const uint8_t *udp = ip + header;
+	unsigned n = (unsigned)udp[4] << 8 | udp[5];
+	if (udp[0] || udp[2] || udp[1] != (tx ? 68 : 67) || udp[3] != (tx ? 67 : 68) ||
+	    n < 248 || n > total - header || udp[8] != (tx ? 1 : 2) ||
+	    memcmp(udp + 244, "\x63\x82\x53\x63", 4)) return 0;
+	for (unsigned i = 248; i < n;) {
+		unsigned tag = udp[i++];
+		if (!tag) continue;
+		if (tag == 255 || i == n) break;
+		unsigned size = udp[i++];
+		if (size > n - i) break;
+		if (tag == 53 && size == 1 && udp[i] >= 1 && udp[i] <= 8) return udp[i];
+		i += size;
+	}
+	return 0;
+}
+
 /* The uncontrolled port is for native 802.1X only. EAPOL-Key is handled
  * by the radio, never by an application. The flags are independent: an
  * associated enterprise station is not yet authorized for IP traffic. */

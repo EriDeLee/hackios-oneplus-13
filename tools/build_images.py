@@ -1531,6 +1531,8 @@ def _generate_var_skel(os_vol, userland_dir: Path, timezone: str = "Asia/Shangha
     extra_dirs = [
         ("/private/var/db/uuidtext", 0o755, 272, 272),
         ("/private/var/db/diagnostics/timesync", 0o755, 272, 272),
+        ("/private/var/db/dhcpclient", 0o700, 0, 0),
+        ("/private/var/preferences/SystemConfiguration", 0o755, 0, 0),
         *[("/private/var/containers" + s, 0o755, 0, 0) for s in ("", "/Data", "/Shared", "/Bundle")],
         *[("/private/var/mobile/Containers" + s, 0o755, 501, 501) for s in ("", "/Data", "/Shared")],
         *[

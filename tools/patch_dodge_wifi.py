@@ -134,6 +134,7 @@ int      annibale_sta_ask_leave(void);''')
 def patch_queue(lx, change):
     # The native supplicant needs active media. During its handshake,
     # reject ordinary traffic before it can queue behind authentication.
+    change(lx, '#include <sys/annibale_sta.h>', '#include <sys/annibale_sta.h>\n#include "dodge_wifi.h"')
     change(lx, 'struct lx_frame {\n\tuint16_t length;',
            'struct lx_frame {\n\tuint32_t generation;\n\tuint16_t length;')
     change(lx, 'static uint64_t lx_queue_dropped;',
@@ -141,9 +142,20 @@ def patch_queue(lx, change):
     change(lx, '\t\tlck_mtx_unlock(&lx_queue_lock);\n\t\tlx_transmit(frame->bytes, frame->length);',
            '''\t\tbool active = lx_port && frame->generation == lx_generation;
 \t\tlck_mtx_unlock(&lx_queue_lock);
-\t\tif (active) lx_transmit(frame->bytes, frame->length);
-\t\tif (frame->length >= 14 && frame->bytes[12] == 0x88 && frame->bytes[13] == 0x8e)
+\t\tbool eap = frame->length >= 18 && frame->bytes[12] == 0x88 && frame->bytes[13] == 0x8e;
+\t\tint tx_error = active ? lx_transmit(frame->bytes, frame->length) : ENETDOWN;
+\t\tif (eap) {
+\t\t\tstatic unsigned reports;
+\t\t\tif (reports++ < 48)
+\t\t\t\tannibale_wifi_tell("dodge: en0 EAP TX type %u result %d\\n", (unsigned)frame->bytes[15], tx_error);
 \t\t\tmemset_s(frame->bytes, sizeof(frame->bytes), 0, frame->length);''')
+    change(lx, '\t\tlck_mtx_lock(&lx_queue_lock);\n\t\tlx_queue_out++;',
+           '''\t\t} else {
+\t\t\tunsigned stage = dodge_dhcp_stage(frame->bytes, frame->length, true);
+\t\t\tif (stage) annibale_wifi_tell("dodge: en0 DHCP TX stage %u result %d\\n", stage, tx_error);
+\t\t}
+\t\tlck_mtx_lock(&lx_queue_lock);
+\t\tlx_queue_out++;''')
     change(lx, '\tframe->length = (uint16_t)length;', '''\tif (!lx_port || (lx_port == 2 && (length < 18 || frame->bytes[12] != 0x88 || frame->bytes[13] != 0x8e))) {
 \t\tlck_mtx_unlock(&lx_queue_lock);
 \t\treturn false;
@@ -156,9 +168,29 @@ def patch_queue(lx, change):
 \t\tlx_port = up;
 \t\tlck_mtx_unlock(&lx_queue_lock);
 \t\tannibale_net_link_state(up != 0);''')
+    change(lx, '\t\tannibale_net_input(frame, length);',
+           '''\t\tunsigned stage = dodge_dhcp_stage(frame, (unsigned)length, false);
+\t\tif (stage) annibale_wifi_tell("dodge: en0 DHCP RX stage %u\\n", stage);
+\t\tif (length >= 18 && frame[12] == 0x88 && frame[13] == 0x8e) {
+\t\t\tstatic unsigned reports;
+\t\t\tif (reports++ < 48) annibale_wifi_tell("dodge: en0 EAP RX type %u\\n", (unsigned)frame[15]);
+\t\t}
+\t\tannibale_net_input(frame, length);''')
 
 
 def patch_frames(rx, header, change):
+    # en0 and IOKit are published before the firmware is ready. Use their
+    # address on the station too, even if Peach provides a nonzero default.
+    # Leave the firmware's permanent address intact.
+    change(rx, '\tmemcpy(vif->addr, hw->wiphy->perm_addr, ETH_ALEN);\n\tmemcpy(vif->bss_conf.addr, hw->wiphy->perm_addr, ETH_ALEN);',
+           '''\tif (!lx_os_radio_address(vif->addr)) {
+\t\tmemcpy(vif->addr, hw->wiphy->perm_addr, ETH_ALEN);
+\t} else {
+\t\tlx_tell("dodge: Peach station follows en0, firmware differs %u\\n",
+\t\t    (unsigned)(memcmp(vif->addr, hw->wiphy->perm_addr, ETH_ALEN) != 0));
+\t}
+\tmemcpy(vif->bss_conf.addr, vif->addr, ETH_ALEN);''')
+    change(rx, 'ethernet ? length : header + 8 + length - 12', 'ethernet ? length : dodge_wifi_length(header, length)')
     change(header, '#include "lx_wpa.h"', '#include "lx_wpa.h"\n#include "dodge_wifi.h"')
     change(header, '\tstruct lx_wpa wpa;', '''\tstruct lx_wpa wpa;
 \tint security;
@@ -182,6 +214,8 @@ def patch_frames(rx, header, change):
 
 
 def patch_join(join, change):
+    change(join, 'memcpy(boundary.address, radio->wiphy->perm_addr, ETH_ALEN);',
+           'memcpy(boundary.address, radio->vif->addr, ETH_ALEN);')
     change(join, 'request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)',
            'request_elements(struct lx_radio *radio, uint8_t *out)')
     replace_section(join, '\tradio->rsn[0] = 48;', '\tif (lx_element(target->elements, target->elements_length, 45)',
@@ -330,7 +364,15 @@ boundary_authorize(const uint8_t *pmk)
 \tenum dodge_frame_route route = dodge_frame_route(radio->security, radio->eap_control,
 \t    radio->joined, true, frame, (unsigned)length, radio->target.address, radio->wpa.own);
 \tif (route != DODGE_IP && route != DODGE_EAP) {
+\t\tbool control = length >= 18 && frame[12] == 0x88 && frame[13] == 0x8e;
+\t\tbool source_ok = control && !memcmp(frame + 6, radio->wpa.own, ETH_ALEN);
+\t\tbool peer_ok = control && !memcmp(frame, radio->target.address, ETH_ALEN);
 \t\tlx_os_unlock();
+\t\tif (control) {
+\t\t\tstatic unsigned reports;
+\t\t\tif (reports++ < 8) lx_tell("dodge: EAP TX rejected local %u peer %u\\n",
+\t\t\t    (unsigned)source_ok, (unsigned)peer_ok);
+\t\t}
 \t\treturn ENETDOWN;
 \t}
 \tradio->port_users++;

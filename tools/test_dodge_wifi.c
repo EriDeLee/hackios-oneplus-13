@@ -56,6 +56,35 @@ networks(void)
 }
 
 static int
+lease(void)
+{
+	uint8_t frame[298] = { 0 };
+	uint8_t *ip = frame + 14, *udp = ip + 20;
+	frame[12] = 8;
+	ip[0] = 0x45;
+	ip[2] = 1; ip[3] = 28; ip[9] = 17;
+	udp[1] = 68; udp[3] = 67; udp[4] = 1; udp[5] = 8; udp[8] = 1;
+	memcpy(udp + 244, "\x63\x82\x53\x63\x00\x35\x01\x01\xff", 9);
+	CHECK(dodge_wifi_length(26, 298) == 318 && dodge_wifi_length(24, 18) == 36);
+	CHECK(dodge_dhcp_stage(frame, sizeof(frame), true) == 1);
+	CHECK(!dodge_dhcp_stage(frame, sizeof(frame), false));
+	udp[251] = 3;
+	CHECK(dodge_dhcp_stage(frame, sizeof(frame), true) == 3);
+	udp[1] = 67; udp[3] = 68; udp[8] = 2; udp[251] = 2;
+	CHECK(dodge_dhcp_stage(frame, sizeof(frame), false) == 2);
+	udp[251] = 5;
+	CHECK(dodge_dhcp_stage(frame, sizeof(frame), false) == 5);
+	for (unsigned n = 0; n < sizeof(frame); n++) CHECK(!dodge_dhcp_stage(frame, n, false));
+	udp[250] = 40;
+	CHECK(!dodge_dhcp_stage(frame, sizeof(frame), false));
+	udp[250] = 1; ip[6] = 0x20;
+	CHECK(!dodge_dhcp_stage(frame, sizeof(frame), false));
+	ip[6] = 0; udp[5] = 9;
+	CHECK(!dodge_dhcp_stage(frame, sizeof(frame), false));
+	return 0;
+}
+
+static int
 frames(void)
 {
 	const int mode = ANNIBALE_STA_WPA2_EAP;
@@ -83,6 +112,9 @@ frames(void)
 	CHECK(ROUTE(true, false, 113) == DODGE_DROP);
 	f[15] = 1; f[17] = 0;
 	CHECK(ROUTE(true, false, 18) == DODGE_EAP);
+	f[11] ^= 1;
+	CHECK(ROUTE(true, false, 18) == DODGE_DROP);
+	f[11] ^= 1;
 	CHECK(dodge_frame_route(mode, false, false, true, f, 18, ap, own) == DODGE_DROP);
 	struct dodge_eap_key k = { .version = 1, .length = 64, .cipher = 9 };
 	CHECK(dodge_eap_key_valid(&k) && offsetof(struct dodge_eap_key, msk) == 16);
@@ -173,6 +205,7 @@ int
 main(void)
 {
 	int result = networks();
+	if (!result) result = lease();
 	if (!result) result = frames();
 	if (!result) result = sessions();
 	return result;

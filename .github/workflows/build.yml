@@ -1,10 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets || 'display-audio-only' }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-display' }} · ${{ github.ref_name }}
 
 on:
   push:
     branches: [main]
-    paths: ['userland/dodge_compact_layout.inc']
+    paths: ['tools/patch_dodge_wifi.py']
   workflow_dispatch:
     inputs:
       image:
@@ -247,7 +247,7 @@ jobs:
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
     if: >-
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[display] R36 ')) ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R37 ')) ||
       inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
       inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
     runs-on: ${{ inputs.image || 'xcode-27' }}
@@ -255,7 +255,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON((github.event_name == 'push' || inputs.targets == 'display-audio-only') && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["kernel","display-audio"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -383,7 +383,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -402,7 +402,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -498,6 +498,10 @@ jobs:
               grep -aq "dodge: Peach matched " "$kernel"
               grep -aq "dodge: Peach 802.1X control port active" "$kernel"
               grep -aq "dodge: native 802.1X result " "$kernel"
+              grep -aq "dodge: Peach station follows en0" "$kernel"
+              grep -aq "dodge: en0 DHCP TX stage" "$kernel"
+              grep -aq "dodge: en0 DHCP RX stage" "$kernel"
+              grep -aq "dodge: en0 EAP TX type" "$kernel"
             fi
             grep -aq "dodge: AA569 fixed demand verified" "$kernel"
             grep -aq "dodge: AA569 automatic fallback measured" "$kernel"
@@ -554,6 +558,8 @@ jobs:
             grep -aq 'compact ProgressUI class 30' "dist-out/$display"
             grep -aq 'compact onboarding template 360' "dist-out/$display"
             grep -aq 'trailing region right anchor 20 pt' "dist-out/$display"
+            grep -aq 'reused trailing region aligned' "dist-out/$display"
+            grep -aq 'Wi-Fi sheet adapters ready' "dist-out/$display"
             grep -aq 'Wi-Fi header margins active' "dist-out/$display"
             grep -aq 'Wi-Fi rows above keyboard' "dist-out/$display"
             if xcrun otool -L "dist-out/$display" | grep -q '/UIKit.framework/'; then

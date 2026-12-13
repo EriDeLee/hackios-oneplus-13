@@ -13,6 +13,12 @@
 - (NSLayoutXAxisAnchor *)trailingAnchor;
 @end
 
+@protocol DodgeStatus <NSObject>
+- (UIView *)containerView;
+- (id)regionWithIdentifier:(NSString *)identifier;
+- (id)layoutItem;
+@end
+
 static char keyboard_key, adjusting_key;
 
 /* 23G90 DynamicSplit uses alignment 3 for the clock and 4 for the
@@ -36,9 +42,9 @@ status_constraints(unsigned slot, id<DodgeAxis> layout, SEL cmd, NSArray *items,
 	if (!split || ![provider isKindOfClass:split] ||
 	    ![provider respondsToSelector:@selector(mainRegionsLayoutGuide)]) return native;
 	UILayoutGuide *main = [provider mainRegionsLayoutGuide];
-	if (!main || !main.owningView) return native;
+	if (!main) return native;
 	CGFloat width = CGRectGetWidth(main.owningView.bounds);
-	if (width > 0 && width != 360) return native;
+	if (width >= 700) return native;
 	NSUInteger center = NSNotFound;
 	id<DodgeAnchor> group = nil;
 	for (NSUInteger i = 0; i < native.count; i++) {
@@ -65,6 +71,39 @@ status_constraints(unsigned slot, id<DodgeAxis> layout, SEL cmd, NSArray *items,
 	updated[center] = edge;
 	note_once(slot, "trailing region right anchor 20 pt");
 	return updated;
+}
+
+/* SpringBoard also reuses status bars created before presentation. An
+ * already installed centering constraint is not rebuilt on every scene
+ * switch. Correct its existing constant from the live guide rectangle.
+ * A guide already anchored at the edge has no center equality to adjust. */
+static void
+align_existing_region(UIView<DodgeStatus> *bar, unsigned slot)
+{
+	if (![bar respondsToSelector:@selector(containerView)] ||
+	    ![bar respondsToSelector:@selector(regionWithIdentifier:)]) return;
+	UIView *container = [bar containerView];
+	id<DodgeStatus> region = [bar regionWithIdentifier:@"trailing"];
+	if (!container || ![region respondsToSelector:@selector(layoutItem)]) return;
+	id target = [region layoutItem];
+	if (!target) return;
+	for (NSLayoutConstraint *rule in container.constraints) {
+		if (rule.secondItem != target || rule.firstAttribute != NSLayoutAttributeCenterX ||
+		    rule.secondAttribute != NSLayoutAttributeCenterX || rule.multiplier != 1 ||
+		    rule.relation != NSLayoutRelationEqual || !rule.active) continue;
+		UILayoutGuide *group = rule.firstItem;
+		if (![group respondsToSelector:@selector(layoutFrame)] ||
+		    ![group respondsToSelector:@selector(owningView)] || group.owningView != container) continue;
+		CGRect frame = [bar convertRect:group.layoutFrame fromView:container];
+		CGFloat right = CGRectGetMaxX(frame);
+		if (CGRectGetMinX(frame) < 190 || CGRectGetWidth(frame) < 12 || !(right >= 280 && right < 339.75))
+			continue;
+		CGFloat movement = 340 - right;
+		if (movement > 40 || fabs(rule.constant + movement) > 42) continue;
+		rule.constant += movement;
+		note_once(slot, "reused trailing region aligned");
+		return;
+	}
 }
 
 #define AXIS_ENTRY(fn, slot) \

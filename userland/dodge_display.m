@@ -45,7 +45,8 @@ typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 
 enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
     IslandScene, IslandHidden, SystemLayout, AppLayout, SystemBattery, AppBattery,
-    ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, JoinReady, Count };
+    ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, JoinReady,
+    SystemReused, AppReused, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static unsigned shift = 10;
@@ -99,6 +100,7 @@ layout_bar(unsigned slot, UIView *bar, SEL cmd)
 	if (!layer) return;
 	CATransform3D offset = CATransform3DMakeTranslation(0, shift, 0);
 	bool portrait = size.width == 360 && size.height >= 19 && size.height <= 65;
+	if (portrait) align_existing_region((UIView<DodgeStatus> *)bar, slot == SystemLayout ? SystemReused : AppReused);
 	CATransform3D current = layer.sublayerTransform;
 	if (!CATransform3DIsIdentity(current) && !CATransform3DEqualToTransform(current, offset)) return;
 	[CATransaction begin];
@@ -226,6 +228,8 @@ image_added(const struct mach_header *header, intptr_t slide)
 	install(AppLayout, "_UIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)app_layout);
 	install(AppBattery, "_UIStatusBarRegionAxisSquishyLayout", false, axis, axis_type, (IMP)app_constraints);
 	install(SystemBattery, "STUIStatusBarRegionAxisSquishyLayout", false, axis, axis_type, (IMP)system_constraints);
+	install(SystemBar, "STUIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)system_bar);
+	install(SystemLayout, "STUIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)system_layout);
 	install(ScreenTemplate, "OBDevice", false, "templateType", "Q16@0:8", (IMP)screen_template);
 	if (preferences) {
 		install(JoinInsets, "OBBaseWelcomeController", false, "insetsForTemplateType:",
@@ -237,8 +241,6 @@ image_added(const struct mach_header *header, intptr_t slide)
 		    original[JoinLayout] && original[JoinKeyboard]) note_once(JoinReady, "Wi-Fi sheet adapters ready");
 	}
 	if (!springboard) return;
-	install(SystemBar, "STUIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)system_bar);
-	install(SystemLayout, "STUIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)system_layout);
 	install(IslandScene, "SBSystemApertureController", false, "createHighLevelWindowSceneWithDisplayConfiguration:",
 	    "v24@0:8@16", (IMP)single_hole_scene);
 	const char *layer = "makeIconLayerWithInfo:traitCollection:context:options:";
