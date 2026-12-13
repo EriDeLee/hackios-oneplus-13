@@ -553,6 +553,7 @@ containing the whole gesture, using the number returned for that test:
 ```text
 python tools/gesture_timing.py LOG desk-six SEQUENCE
 python tools/gesture_timing.py LOG glide SEQUENCE --stages
+python tools/gesture_timing.py FIRST_LOG notices-48 SEQUENCE --next SECOND_LOG
 ```
 
 Use `desk-six`, `control-eight` and `notices-eight` from the first home
@@ -565,6 +566,76 @@ opens alphabetical search. A test in that view has a different workload.
 no frame reached the display. The first completion may belong to a
 previously submitted frame, so its delay is not touch-to-photon latency.
 Keep intervals over 90 ms and flag gestures that missed their deadlines.
+
+#### Slow frames
+
+`low_1_fps` is one second divided by the mean duration of the slowest
+`ceil(N / 100)` intervals. `low_0_1_fps` uses `ceil(N / 1000)`. The
+110 FPS target therefore requires the slowest 1% to average at most
+9.09 ms. These are confirmed display transfers, not panel refresh ticks.
+The analyzer keeps cold starts and reports the number of tail samples.
+An interval must start and end within one contact. `max_edge_wait_ms`
+also shows the longest wait between a contact edge and its nearest frame,
+or the whole contact if no frame completed. `max_first_completion_ms`
+counts only the leading edge of contacts with at least one completion.
+
+`worst_second_fps` counts frames in the least productive rolling second
+of uninterrupted contact. It is unavailable for contacts shorter than
+one second. Do not concatenate swipes or drop an unusually slow first
+second. For a long test, save overlapping snapshots and use `--next` in
+time order. Each join requires the earlier snapshot's final batch to
+match a whole batch in the next snapshot, including absolute timestamps.
+
+| Original 40 s drag | 1% Low FPS | 0.1% Low FPS | Worst second | Longest interval |
+|---|---:|---:|---:|---:|
+| R46 | 8.30 | 7.44 | 84 | 140.70 ms |
+| R47 | 8.72 | 6.81 | 69 | 182.15 ms |
+| R48 (different widget layout) | 14.31 | 11.58 | 85 | 115.91 ms |
+| R49 | 18.11 | 11.39 | 78 | 173.82 ms |
+| R52 (build 65) | 18.13 | 13.13 | 83 | 148.97 ms |
+
+On R49, `desk-six` had 263 frame intervals. Only three entered the
+1% Low calculation. The first `notices-eight` and `control-eight`
+had two tail samples each. R51 adds `desk-48`, `notices-48` and
+`control-48` with the same per-contact path and delay. `done` stops
+an extended sequence between contacts. Exclude that unfinished sequence.
+
+The optional `--profile-gpu-passes` helper flag adds GPU timestamps in
+backboardd for a diagnostic boot. Use a separate boot without profiling
+for scores. R51 keeps both home icon grids available, caches unchanged
+blend constants, and avoids a second submission after the A830 sampler
+barrier. It skips the tiled load of the second FP16 color attachment
+only when every draw masked it off and no framebuffer fetch, clear or
+resolve needs it.
+
+R51 lost battery telemetry during DSP startup. R52 ran the same build
+after a cold restart. The original drag produced 4,323 frames. Of its
+44 slowest intervals, 41 began between 50 ms before and 100 ms after a
+one-second reversal. The mean interval was 55.16 ms, including 35.28 ms
+before the next SwapEnd. The two 48-contact tests below followed the
+drag, with a return to the first home page between scenes.
+
+| R52 | 1% Low (samples) | 0.1% Low (samples) | Max interval | Max down to first completion | Contact FPS |
+|---|---:|---:|---:|---:|---:|
+| Notification Center | 32.31 (10) | 30.16 (1) | 33.15 ms | 286.21 ms | 60.79 |
+| Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
+
+In Notification Center, 186 of 192 sampled intervals of at least 22 ms
+included a GPU wait over 15 ms. Eleven allocation reports during that test
+recorded 4,746 large target hits and 2,467 new targets (51,038 MiB
+cumulative, 6.019 s in allocation calls). These are five-second counters,
+not a simultaneous footprint or a sum of stalls on the display thread.
+The 512-record stage limit was exhausted before Control Center.
+`--stages` reports how many of the actual slowest 1% have records.
+It never substitutes faster frames when the slowest ones are missing.
+
+R53 was a separate diagnostic boot. In one 5.066 s Control Center window,
+2,548 native six-bin passes took 2.096 s on the GPU. Tile loads and stores
+accounted for 0.655 s and 0.397 s across the window. The corresponding
+5.013 s Notification Center sample had 987 such passes taking 1.496 s,
+with 0.414 s of tile loads and 0.242 s of stores across all passes.
+
+#### Frame stages and longer tests
 
 On R45, `--stages` shows intervals of at least 22 ms with recent input.
 `before_swap_us` is the time from the previous completed transfer until
@@ -589,6 +660,7 @@ direct transfers.
 | R47 | — | — | 100.45 | 30 |
 | R48 | — | — | 107.53 | 0 |
 | R49 | 112.95 | 0 | 109.83 | 0 |
+| R52 | — | — | 108.43 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
@@ -628,8 +700,8 @@ The table below uses actual in-contact intervals, followed by the
 whole-contact rate in parentheses. Only the whole-contact rate includes
 the wait from touch-down to the first completion.
 Each set started and ended on the first home page. R45 used motion
-profiling and a 171-pipeline seed. R46 onward used 208 pipelines with
-frame timing only. Repeats use the same panels in the same boot.
+profiling and a 171-pipeline seed. The scored runs from R46 onward used
+208 pipelines with frame timing only. Repeats use the same panels in the same boot.
 
 | Trial | Six desktop swipes | Control Center | Notification Center |
 |---|---:|---:|---:|

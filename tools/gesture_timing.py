@@ -33,6 +33,34 @@ class Touch:
         return [b - a for a, b in pairwise(self.frames)]
 
 
+def join_snapshots(snapshots):
+    """Join rolling logs only at an exact, complete transfer batch.
+
+    The loader keeps a boot prefix followed by a moving tail. A matching
+    batch number alone is not evidence of a common boot. Require the same
+    IDs, absolute time and deltas, then let capture validate continuity.
+    """
+    merged = []
+    for lines in snapshots:
+        if not merged:
+            merged = list(lines)
+            continue
+        last = next(((i, match[1]) for i in range(len(merged) - 1, -1, -1)
+                     if (match := TRANSFER.search(merged[i]))), None)
+        if last is None:
+            raise ValueError("no transfer batch at the end of the earlier snapshot")
+        position, anchor = last
+        lines = list(lines)
+        overlap = [i for i, line in enumerate(lines)
+                   if (match := TRANSFER.search(line)) and match[1] == anchor]
+        if len(overlap) != 1:
+            raise ValueError("ambiguous or missing snapshot overlap")
+        # The trailer of a live read can end halfway through a contact
+        # record. Use only its fully captured copy from the next snapshot.
+        merged[position + 1:] = lines[overlap[0] + 1:]
+    return merged
+
+
 def capture(lines, sequence, scene):
     """Parse one snapshot. Refuse missing batches, overlapping touches or stale sequence IDs."""
     events, stamps, batches, delays = [], [], [], []
@@ -105,6 +133,10 @@ def worst_second(touches):
     return worst
 
 
+def tail_count(intervals, divisor):
+    return (len(intervals) + divisor - 1) // divisor
+
+
 def summary(touches):
     if not touches:
         raise ValueError("no measured contacts")
@@ -115,7 +147,7 @@ def summary(touches):
     late = [t.input_late_us for t in touches if t.input_late_us is not None]
     # Average the durations of the slowest ceil(N/100) intervals, then
     # invert. A percentile or averaging per-frame rates hides long stalls.
-    n1, n01 = (len(intervals) + 99) // 100, (len(intervals) + 999) // 1000
+    n1, n01 = tail_count(intervals, 100), tail_count(intervals, 1000)
     worst = worst_second(touches)
     edges = [max(t.frames[0] - t.down, t.up - t.frames[-1]) if t.frames else t.up - t.down for t in touches]
     # Idle time between gestures is excluded. The contact rate counts
@@ -132,6 +164,7 @@ def summary(touches):
         "worst_second_fps": worst[0] if worst else None,
         "worst_second_start_us": worst[1] if worst else None,
         "max_edge_wait_ms": round(max(edges) / 1000, 2),
+        "max_first_completion_ms": round(max(latency) / 1000, 2) if latency else None,
         "contact_fps": round(frames * 1e6 / duration, 2),
         "interval_fps": round(len(intervals) * 1e6 / sum(intervals), 2) if intervals else None,
         "p95_ms": round(intervals[ceil(len(intervals) * .95) - 1] / 1000, 2) if intervals else None,
@@ -171,15 +204,31 @@ def slow_frames(lines, touches, minimum_us=22000):
         }
 
 
+def tail_stages(touches, rows):
+    """Attribute only captured members of the slowest 1%, never substitute other frames."""
+    pairs = sorted(((b - a, b) for t in touches for a, b in pairwise(t.frames)),
+                   key=lambda item: (-item[0], item[1]))
+    tail = pairs[:tail_count(pairs, 100)]
+    index = {(r["interval_us"], r["end_us"]): r for r in rows}
+    captured = [index[key] for key in tail if key in index]
+    result = {"captured": len(captured), "total": len(tail)}
+    for phase in ("before_swap", "queue", "gpu_wait", "launch", "transfer"):
+        times = [r[phase + "_us"] for r in captured]
+        result[phase + "_mean_ms"] = round(statistics.mean(times) / 1000, 2) if times else None
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("scene", choices=SCENES)
     parser.add_argument("sequence", type=int)
+    parser.add_argument("--next", dest="more", action="append", type=Path, default=[],
+                        help="next overlapping log from the same boot; repeat in time order")
     parser.add_argument("--stages", action="store_true", help="print recorded long-frame stage times (R45+)")
     args = parser.parse_args()
-    with args.log.open(encoding="utf-8", errors="replace") as source:
-        lines = source.readlines()
+    lines = join_snapshots(path.read_text(encoding="utf-8", errors="replace").splitlines()
+                           for path in [args.log, *args.more])
     sample = capture(lines, args.sequence, args.scene)
     for name, subset in (("all", sample), ("out", sample[::2]), ("back", sample[1::2])):
         if name == "all" or (len(sample) > 1 and subset):
@@ -187,5 +236,6 @@ if __name__ == "__main__":
     if args.stages:
         rows = list(slow_frames(lines, sample))
         print("stage coverage", len(rows), "of", sum(g >= 22000 for t in sample for g in t.gaps()))
+        print("slowest 1% stages", tail_stages(sample, rows))
         for row in rows:
             print(row)

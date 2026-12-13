@@ -1,6 +1,6 @@
 import unittest
 
-from gesture_timing import Touch, capture, slow_frames, summary
+from gesture_timing import Touch, capture, join_snapshots, slow_frames, summary, tail_stages
 
 
 class TimingTests(unittest.TestCase):
@@ -81,3 +81,22 @@ class TimingTests(unittest.TestCase):
         lines[4] = lines[4].replace(" 16667", " 16console667")
         with self.assertRaises(ValueError):
             capture(lines, 7, "desk-six")
+
+    def test_rolling_log_requires_exact_overlap_before_accepting_a_long_run(self):
+        lines = self.sample()
+        early = lines[:8] + ["dodge-test: down-us 3"]
+        late = ["boot prefix", *lines[4:]]
+        joined = join_snapshots([early, late])
+        self.assertEqual(capture(joined, 7, "desk-six"), capture(lines, 7, "desk-six"))
+        for bad in (late[2:], [late[1], *late], [late[1].replace("16667", "16668"), *late[2:]]):
+            with self.assertRaises(ValueError):
+                join_snapshots([early, bad])
+
+    def test_missing_slowest_stage_does_not_use_next_fastest(self):
+        touches = [Touch(0, 170_000, (10_000, 40_000, 160_000))]
+        lines = ["dodge: stages 2 10000 18000 19000 29000 30000 40000 39000"]
+        result = tail_stages(touches, slow_frames(lines, touches))
+        self.assertEqual((result["captured"], result["total"]), (0, 1))
+        self.assertIsNone(result["gpu_wait_mean_ms"])
+        lines.append("dodge: stages 3 40000 122000 123000 148000 150000 160000 159000")
+        self.assertEqual(tail_stages(touches, slow_frames(lines, touches))["gpu_wait_mean_ms"], 25)
