@@ -1,0 +1,45 @@
+/* Scalar AIR fast_asin/fast_acos, float32 fragments only. Reduce the
+ * argument before taking the square root: 1 - |x| is exact near either
+ * endpoint, unlike 1 - x*x. Avoid the general two-input atan2 reduction
+ * (two reciprocals, extreme ratios, axes and quadrant corrections). */
+static nir_def *
+dodge_fast_angle(nir_builder *b, nir_def *x, bool cosine)
+{
+   uint32_t saved = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *a = nir_fabs(b, x);
+   nir_def *edge = nir_fgt_imm(b, a, 0.5);
+   nir_def *half = nir_imm_float(b, 0.5);
+   nir_def *h = nir_ffma(b, a, nir_imm_float(b, -0.5), half);
+   nir_def *t = nir_bcsel(b, edge, h, nir_fmul(b, a, a));
+   nir_def *u = nir_bcsel(b, edge, nir_fsqrt(b, h), a);
+
+   /* asin(u) = u + u*t*P(t), t = u^2 in [0, 1/4]. P interpolates
+    * (asin(sqrt(t))/sqrt(t) - 1)/t at the six Chebyshev nodes
+    * t_k = (1 + cos(pi*(k + 1/2)/6))/8. Use the unrounded square
+    * argument on the outer interval. Keep each fused operation. */
+   nir_def *p = nir_imm_float(b, 0.0336908487361);
+   const double coefficients[] = {
+      0.0171492372428, 0.0311006630402, 0.0445994014907,
+      0.0750009454370, 0.1666666633743,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(coefficients); i++)
+      p = nir_ffma(b, p, t, nir_imm_float(b, coefficients[i]));
+   nir_def *r = nir_ffma(b, nir_fmul(b, u, t), p, u);
+   nir_def *twice = nir_fadd(b, r, r);
+   nir_def *half_pi = nir_imm_float(b, M_PI * 0.5);
+   nir_def *sign = nir_iand_imm(b, x, 0x80000000u);
+   nir_def *result;
+   if (cosine) {
+      nir_def *outer = nir_bcsel(b, nir_ilt_imm(b, x, 0),
+                                 nir_fsub(b, nir_imm_float(b, M_PI), twice), twice);
+      result = nir_bcsel(b, edge, outer, nir_fsub(b, half_pi, nir_ior(b, sign, r)));
+   } else {
+      result = nir_ior(b, sign, nir_bcsel(b, edge, nir_fsub(b, half_pi, twice), r));
+   }
+   /* The sign bit preserves asin(-0). Classify out-of-domain values,
+    * infinities and NaNs before returning to the caller's math mode. */
+   result = nir_bcsel(b, nir_ult_imm(b, a, 0x3f800001u), result, nir_imm_int(b, 0x7fc00000));
+   b->fp_math_ctrl = saved;
+   return result;
+}

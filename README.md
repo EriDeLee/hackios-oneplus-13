@@ -611,6 +611,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R80 (graphics 83, normal layout) | 43.95 | 14.38 | 98 | 140.71 ms |
 | R83 (graphics 84, normal layout) | 48.95 | 23.12 | 101 | 91.06 ms |
 | R85 (graphics 85, R48 layout) | 36.26 | 13.13 | 93 | 99.31 ms |
+| R87 (graphics 86, normal layout) | 46.09 | 19.49 | 94 | 91.04 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -647,6 +648,7 @@ drag, with a return to the first home page between scenes.
 | R80 Notification Center | 34.70 (10) | 30.19 (1) | 33.12 ms | 257.27 ms | 61.33 |
 | R83 Notification Center | 18.49 (10) | 4.29 (1) | 232.91 ms | 73.17 ms | 61.32 |
 | R85 Notification Center | 19.43 (10) | 4.83 (1) | 206.91 ms | 89.76 ms | 62.33 |
+| R87 Notification Center | 28.09 (10) | 20.15 (1) | 49.62 ms | 253.06 ms | 61.74 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -659,6 +661,7 @@ drag, with a return to the first home page between scenes.
 | R80 Control Center | 13.29 (13) | 6.36 (2) | 215.26 ms | 105.89 ms | 76.43 |
 | R83 Control Center | 13.55 (12) | 10.07 (2) | 99.33 ms | 227.98 ms | 73.08 |
 | R85 Control Center | 12.78 (13) | 9.67 (2) | 107.55 ms | 227.19 ms | 74.51 |
+| R87 Control Center | 13.08 (13) | 10.99 (2) | 91.05 ms | 210.34 ms | 74.69 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -972,6 +975,18 @@ an already loaded, hidden Control Center can finish pending layout.
 On motion-profile boots `dodge: panel` reports call counts and inclusive
 microseconds inside presentation. Nested times overlap.
 
+On R86, the clock updated four times during each Notification Center appearance. On the 23 repeats, the median time spent in those calls was 20.86 ms out of 48.12 ms in `viewWillAppear:`. Control Center took a median 25.72 ms to begin presentation. The three status bar initializers together took just 0.42 ms.
+
+R87 used timing only. The drag produced 4,627 presentations and 15 new large display targets with zero redirected evictions. The first reversal included 68.17 ms before SwapEnd. The six swipes after both panels scored 22.65 FPS 1% Low on three intervals.
+
+#### GPU time by renderer
+
+The R86 diagnostic boot added `gpu_log=1 gpu_tl=1` to motion and GPU pass profiling. Match each `tl: Q` fence to `tl: R` by context and timestamp and convert the GPU counter to the display clock using `tl: R clock`. All 9,058 submissions in the notification sequence matched. The dynamic wallpaper made 2,845 submissions, averaging 8.91 ms of GPU execution each. The compositor made 5,989 at 3.36 ms each.
+
+In the 175 sampled notification intervals between 22 and 50 ms the presenter waited an average 22.16 ms for the GPU. Wallpaper execution overlapped 16.11 ms of that wait and the compositor 6.04 ms. In Control Center, 13,632 submissions matched and none came from the wallpaper.
+
+Six of the eight recorded wallpaper fragment pipelines use three scalar `fast_acos` and two `fast_asin` calls each. R88 reduces these float32 operations to an argument in [0, 0.5] before polynomial evaluation. The [host check](tools/test_dodge_air_angles.c) compares the same operations with double-precision libm and checks both signed zeros, endpoints and invalid inputs. It measures arithmetic error on the host; device performance needs a separate run.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.
@@ -1027,6 +1042,7 @@ direct transfers.
 | R80 | — | — | 115.38 | 1 |
 | R83 | — | — | 116.40 | 0 |
 | R85 (R48 layout) | — | — | 114.28 | 0 |
+| R87 | — | — | 116.33 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s

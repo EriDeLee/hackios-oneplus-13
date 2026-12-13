@@ -716,7 +716,76 @@ dodge_primary_layout(struct rwa_device *device, const struct rwa_draw *draw,
    util_copy_framebuffer_state(&b->fb, fb);""")
 
 
+def lower_fragment_angles(air: Path):
+    """R86: six poster fragments each used five scalar inverse angles."""
+    intrinsics = air / "air_intrinsics.c"
+    code = Path(__file__).resolve().parents[1] / "userland/dodge_air_angles.inc"
+    anchor = '#include "air_math_private.h"'
+    change(intrinsics, anchor, anchor + '\n#include <stdio.h>\n\n' + code.read_text(encoding="utf-8"))
+    fallback = '   } else if (!strcmp(op, "fast_asin") || !strcmp(op, "asin") ||'
+    change(intrinsics, fallback, r'''   } else if (argc == 1 && is_float && a[0]->bit_size == 32 && a[0]->num_components == 1 &&
+              c->b.shader->info.stage == MESA_SHADER_FRAGMENT &&
+              (!strcmp(op, "fast_asin") || !strcmp(op, "fast_acos"))) {
+      static unsigned reported;
+      if (!__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
+         printf("dodge: AIR reduced float32 fragment angles\n");
+      r = dodge_fast_angle(&c->b, a[0], !strcmp(op, "fast_acos"));
+''' + fallback)
+
+
+def trace_poster(driver: Path):
+    """Collect GPU ranges for the ExtensionKit renderer in a GPU timeline boot."""
+    diag = driver / "annibalemetal_diag.inc"
+    change(diag, "__attribute__((constructor)) static void\nrw_runtime_env(void)",
+           """static bool dodge_poster_trace;
+
+static bool
+dodge_has_flag(const char *args, const char *key)
+{
+\tsize_t len = strlen(key);
+\tconst char *p = strstr(args, key);
+\treturn p && (p == args || p[-1] == ' ') && (!p[len] || p[len] == ' ');
+}
+
+__attribute__((constructor)) static void
+rw_runtime_env(void)""")
+    change(diag, "\tsize_t self_length = strlen(self);", r'''	size_t self_length = strlen(self);
+	/* ExtensionKit does not inherit the compositor's launchd job. */
+	if (!strcmp(self, "MercuryPosterExtension")) {
+		char flags[1024] = {0};
+		size_t count = sizeof(flags) - 1;
+		if (!sysctlbyname("kern.bootargs", flags, &count, NULL, 0) &&
+		    dodge_has_flag(flags, "dodge_gestures=1") && dodge_has_flag(flags, "dodge_timing=1") &&
+		    dodge_has_flag(flags, "gpu_tl=1") && dodge_has_flag(flags, "gpu_log=1") &&
+		    dodge_has_flag(flags, "xfm_log=1") &&
+		    !getenv("FD_GPU_TRACEPOINT") && !getenv("ANNIBALE_PASS_TIMES") &&
+		    !setenv("FD_GPU_TRACEPOINT", "-all,+render_pass,+compute,+blit,+nondraw,+tile_loads,+tile_stores", 0) &&
+		    !setenv("ANNIBALE_PASS_TIMES", "1", 0)) {
+			dodge_poster_trace = true;
+			rw_print("dodge: poster GPU ranges enabled\n");
+		}
+	}''')
+    encoder = driver / "annibalemetal_renderencoder.inc"
+    change(encoder, "\tuint8_t _loadAction[8];", "\tuint8_t _loadAction[8];\n\tunsigned _dodgeCull, _dodgeWinding;")
+    change(encoder, "- (void)setCullMode:(NSUInteger)mode                  { (void)mode; }",
+           "- (void)setCullMode:(NSUInteger)mode { if (dodge_poster_trace) _dodgeCull = (unsigned)mode; }")
+    change(encoder, "- (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }",
+           "- (void)setFrontFacingWinding:(NSUInteger)winding { if (dodge_poster_trace) _dodgeWinding = (unsigned)winding; }")
+    change(encoder, "\twork->render = _pipeline;", r'''	if (dodge_poster_trace) {
+		static unsigned samples;
+		unsigned n = __atomic_fetch_add(&samples, 1u, __ATOMIC_RELAXED);
+		if (n < 24 || (n & 2047u) == 0)
+			rw_print("dodge: poster draw %u %ux%u prim %u count %u indexed %d instances %u "
+			         "depth %d state %d cull %u winding %u\n",
+			    n, (unsigned)[_color[0] width], (unsigned)[_color[0] height],
+			    (unsigned)primitive, (unsigned)count, indexBuffer != nil, (unsigned)instances,
+			    _depth != nil, _depthStencilState != nil, _dodgeCull, _dodgeWinding);
+	}
+	work->render = _pipeline;''')
+
+
 def patch_air(air: Path):
+    lower_fragment_angles(air)
     fold_initial_clear(air)
     bind = air / "air_metal_bind.inc"
     draw = air / "air_metal_render_draw.inc"
@@ -994,6 +1063,7 @@ def motion_profile(rate: Path):
 
 
 def patch(driver: Path) -> None:
+    trace_poster(driver)
     compact_stitching(driver)
     file = driver / "annibalemetal_commandbuffer_submit.inc"
     text = file.read_text(encoding="utf-8")

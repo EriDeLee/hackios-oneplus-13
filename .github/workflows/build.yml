@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'userland-graphics' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_air_angles.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -243,13 +246,16 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'graphics: reduce scalar fast inverse angles in AIR fragments')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["userland-graphics"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -634,6 +640,9 @@ jobs:
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-widgets.patch"
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-air-draw.patch"
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_metal.py" "$K/tools/userland-driver" "$U/tools/mesa/air"
+            xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+              "$GITHUB_WORKSPACE/repo/tools/test_dodge_air_angles.c" -o "$RUNNER_TEMP/test-dodge-air-angles"
+            "$RUNNER_TEMP/test-dodge-air-angles"
             cp "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-mesa-cache.patch" "$U/tools/mesa/rebase-26/zz-dodge-cache.patch"
             for target in hello_dyn input26-service libannibale.dylib \
                 libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
@@ -700,6 +709,7 @@ jobs:
               grep -aq "dodge: Metal UI producer completion" "$metal"
               grep -aq "dodge: scene-first Metal replay" "$metal"
               grep -aq "rwa_dodge_primary" "$metal"
+              grep -aq "dodge: poster GPU ranges enabled" "$metal"
               grep -aq "indexed render cache" "$metal"
             done
 
@@ -736,6 +746,7 @@ jobs:
             grep -aq 'dodge: AIR primary layout' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR native 8192' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR planned pairs' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR reduced float32 fragment angles' "$dist/libannibaleair.dylib"
             nm -gU "$dist/libannibaleair.dylib" | grep ' _rwa_dodge_primary$'
             if grep -aq 'dodge: native single-output sysmem' "$dist/libannibaleair.dylib"; then exit 1; fi
             cp "$tree/air-build-record.json" "$dist/"
@@ -783,7 +794,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -793,7 +804,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log
