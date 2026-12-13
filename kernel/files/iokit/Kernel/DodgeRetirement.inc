@@ -32,7 +32,9 @@ dd_timeline(uint64_t at, uint32_t swap, bool flush)
 {
 	static uint64_t sample[16];
 	static uint32_t count, first, last, batch;
-	if (gDodgeTimeline != 1 || batch >= 4096) return;
+	/* A 10-minute 120 Hz run needs 4,500 full batches, plus partial
+	 * batches at idle boundaries. Memory use stays at sixteen stamps. */
+	if (gDodgeTimeline != 1 || batch >= 8192) return;
 	if (at) {
 		if (!count) first = swap;
 		last = swap;

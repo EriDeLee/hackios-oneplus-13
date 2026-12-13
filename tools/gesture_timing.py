@@ -12,6 +12,7 @@ from display_windows import GESTURE
 
 
 SCENES = {"desk-six": 6, "library-six": 6, "notices-eight": 8, "control-eight": 8,
+          "desk-48": 48, "control-48": 48, "notices-48": 48,
           "glide": 1, "glide-inner": 1}
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")
 LATE = re.compile(r"\bdodge-test: touch-worst-us (\d+)\s*$")
@@ -79,12 +80,44 @@ def capture(lines, sequence, scene):
     return touches
 
 
+def worst_second(touches):
+    """Minimum completions in (start, start + 1 s] within a single contact.
+
+    The count can only fall when a completion passes the left edge. Check
+    those edges and the initial window, including periods with no frames.
+    Never join independent swipes across their idle time.
+    """
+    worst = None
+    for touch in touches:
+        last = touch.up - 1_000_000
+        if touch.down > last:
+            continue
+        times = touch.frames
+        left = bisect_right(times, touch.down)
+        count = bisect_right(times, touch.down + 1_000_000) - left
+        candidate = (count, touch.down)
+        for i in range(left, bisect_right(times, last)):
+            count = bisect_right(times, times[i] + 1_000_000, lo=i + 1) - (i + 1)
+            if count < candidate[0]:
+                candidate = (count, times[i])
+        if worst is None or candidate < worst:
+            worst = candidate
+    return worst
+
+
 def summary(touches):
+    if not touches:
+        raise ValueError("no measured contacts")
     intervals = sorted(g for touch in touches for g in touch.gaps())
     duration = sum(t.up - t.down for t in touches)
     frames = sum(len(t.frames) for t in touches)
     latency = [t.frames[0] - t.down for t in touches if t.frames]
     late = [t.input_late_us for t in touches if t.input_late_us is not None]
+    # Average the durations of the slowest ceil(N/100) intervals, then
+    # invert. A percentile or averaging per-frame rates hides long stalls.
+    n1, n01 = (len(intervals) + 99) // 100, (len(intervals) + 999) // 1000
+    worst = worst_second(touches)
+    edges = [max(t.frames[0] - t.down, t.up - t.frames[-1]) if t.frames else t.up - t.down for t in touches]
     # Idle time between gestures is excluded. The contact rate counts
     # the first/last partial intervals and even a touch with no frames.
     return {
@@ -92,6 +125,13 @@ def summary(touches):
         "empty": len(touches) - len(latency),
         "frames": frames,
         "contact_us": duration,
+        "low_1_fps": round(n1 * 1e6 / sum(intervals[-n1:]), 2) if n1 else None,
+        "low_1_samples": n1,
+        "low_0_1_fps": round(n01 * 1e6 / sum(intervals[-n01:]), 2) if n01 else None,
+        "low_0_1_samples": n01,
+        "worst_second_fps": worst[0] if worst else None,
+        "worst_second_start_us": worst[1] if worst else None,
+        "max_edge_wait_ms": round(max(edges) / 1000, 2),
         "contact_fps": round(frames * 1e6 / duration, 2),
         "interval_fps": round(len(intervals) * 1e6 / sum(intervals), 2) if intervals else None,
         "p95_ms": round(intervals[ceil(len(intervals) * .95) - 1] / 1000, 2) if intervals else None,

@@ -1,9 +1,33 @@
 import unittest
 
-from gesture_timing import capture, slow_frames, summary
+from gesture_timing import Touch, capture, slow_frames, summary
 
 
 class TimingTests(unittest.TestCase):
+    def test_low_uses_slowest_durations_not_percentiles_or_average_rates(self):
+        times = tuple(range(0, 1_000_000, 10_000)) + (1_010_000, 1_110_000)
+        result = summary([Touch(0, 1_110_000, times)])
+        self.assertEqual(result["low_1_samples"], 2)
+        self.assertEqual(result["low_1_fps"], 16.67)
+        self.assertEqual(result["low_0_1_fps"], 10)
+        self.assertEqual(result["max_ms"], 100)
+
+    def test_worst_second_can_straddle_aligned_windows(self):
+        times = (100_000, 300_000, 400_000, 1_350_000, 1_550_000, 1_650_000)
+        result = summary([Touch(0, 2_000_000, times)])
+        self.assertEqual(result["worst_second_fps"], 1)
+        self.assertEqual(result["worst_second_start_us"], 300_000)
+        self.assertEqual(result["max_edge_wait_ms"], 350)
+
+    def test_short_contacts_never_bridge_idle_and_empty_ones_remain_visible(self):
+        a = Touch(0, 600_000, (100_000, 110_000))
+        b = Touch(5_000_000, 5_600_000, (5_200_000, 5_210_000))
+        result = summary([a, b])
+        self.assertEqual(result["low_1_fps"], 100)
+        self.assertIsNone(result["worst_second_fps"])
+        self.assertEqual(summary([Touch(1, 1_000_001, ())])["worst_second_fps"], 0)
+        self.assertIsNone(summary([Touch(1, 1_000_001, ())])["low_1_fps"])
+
     def sample(self):
         lines = ["say 40 dodge-gestures: dodge-test: begin 7"]
         for n in range(6):

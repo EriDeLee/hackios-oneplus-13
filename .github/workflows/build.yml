@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['tools/patch_dodge_metal.py']
   workflow_dispatch:
     inputs:
       image:
@@ -243,8 +246,11 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R51 ')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -377,7 +383,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -396,7 +402,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -563,6 +569,7 @@ jobs:
             grep -aq 'Today cells prefetched' "dist-out/$display"
             grep -aq 'Today rows reactivated' "dist-out/$display"
             grep -aq 'Today prefetch retired' "dist-out/$display"
+            grep -aq 'Home keeps two icon grids' "dist-out/$display"
             grep -aq 'Wi-Fi sheet adapters ready' "dist-out/$display"
             grep -aq 'Wi-Fi header margins active' "dist-out/$display"
             grep -aq 'Wi-Fi rows above keyboard' "dist-out/$display"
@@ -575,6 +582,9 @@ jobs:
             grep -aq 'control-eight' dist-out/dodge-gestures
             grep -aq 'touch-worst-us' dist-out/dodge-gestures
             grep -aq 'glide-inner' dist-out/dodge-gestures
+            grep -aq 'control-48' dist-out/dodge-gestures
+            grep -aq 'notices-48' dist-out/dodge-gestures
+            grep -aq 'desk-48' dist-out/dodge-gestures
             grep -aq 'window-left' dist-out/dodge-gestures
             grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
             grep -aq '/dev/annibale-audio' "$audio/AnnibaleAudio"
@@ -684,10 +694,13 @@ jobs:
             export PATH="$AIR_VENV:$AIR_BISON:$PATH" PYTHONHASHSEED=0
             ln -sfn "$(xcrun --find ld)" "$K/xnu-deps/host/bin/ld64"
             (cd "$U" && PREPARE=1 REBASE=26 VERSION=26.2.5 SHA256="$MESA_SHA" bash tools/mk-mesa.sh)
+            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_metal.py" --freedreno \
+              "$K/xnu-deps/build/mesa/mesa-26.2.5/src/gallium/drivers/freedreno"
             grep -Fq 'size >= (8u << 20)' "$K/xnu-deps/build/mesa/mesa-26.2.5/src/freedreno/drm/freedreno_bo_cache.c"
             python3 tools/k90auto/setup-mesa-arm64e.py
             python3 tools/k90auto/build-air.py
             cp "$K/out/ios26-resume/bbmetal-device/libannibaleair.dylib" "$dist/"
+            grep -aq 'dodge: skipped unused FP16 tile load' "$dist/libannibaleair.dylib"
             cp "$tree/air-build-record.json" "$dist/"
 
             for f in "$dist/"*.dylib "$dist/input26-service" "$dist/hello_dyn" "$bundle/AnnibaleMetal"; do
@@ -733,7 +746,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -743,7 +756,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

@@ -1681,6 +1681,7 @@ def build_helper_vtree(
     gesture_test: bool = False,
     speaker_profile: Path | None = None,
     main_camera_module: Path | None = None,
+    profile_gpu_passes: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1707,6 +1708,8 @@ def build_helper_vtree(
 
     if display_audio_dir is not None and not include_on_demand_jobs:
         raise ValueError("display/audio requires on-demand jobs")
+    if profile_gpu_passes and not gesture_test:
+        raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
     audio = display_audio_dir or userland_dist
     with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
     if with_audio:
@@ -1897,6 +1900,13 @@ def build_helper_vtree(
             # R42: mirroring activity to the console produced over 1,000
             # messages during a single drag. Keep the native logging policy.
             job["EnvironmentVariables"]["DODGE_PRESENT_SYNC"] = "deferred"
+            if profile_gpu_passes:
+                # This records actual RB_DONE timestamps. Sampling itself can
+                # perturb frame timing; never turn it on for a scored run.
+                job["EnvironmentVariables"].update(
+                    ANNIBALE_PASS_TIMES="1",
+                    FD_GPU_TRACEPOINT="-all,+render_pass,+compute,+blit,+nondraw,+tile_loads,+tile_stores",
+                )
         if label == "com.apple.timed":
             job["RunAtLoad"] = True
             job["KeepAlive"] = {"SuccessfulExit": False}
@@ -2066,6 +2076,8 @@ def main() -> int:
     ap.add_argument("--speaker-profile", type=Path, help="Stock .402 ODM firmware/aw882xx_acf.bin for the helper")
     ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest from a preceding RAM boot")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
+    ap.add_argument("--profile-gpu-passes", action="store_true",
+                    help="Measure compositor GPU pass durations in a diagnostic gesture test")
     ap.add_argument("--display-audio-dir", type=Path,
                     help="Use a display-audio-only artifact with an existing userland-graphics directory")
     renamed_option(ap, "--keep-update-firmware", "--keep-update-fw", action="store_true",
@@ -2076,6 +2088,8 @@ def main() -> int:
         ap.error("--dsp-firmware belongs to the resident system disk")
     if args.main_camera_module and args.target == "system":
         ap.error("--main-camera-module belongs to the helper")
+    if args.profile_gpu_passes and not args.gesture_test:
+        ap.error("--profile-gpu-passes requires --gesture-test")
     if (args.radio_firmware or args.pipeline_cache or args.gesture_test or args.speaker_profile) and (
             args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
@@ -2111,7 +2125,7 @@ def main() -> int:
                 display_audio_dir=args.display_audio_dir,
                 radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
                 gesture_test=args.gesture_test, speaker_profile=args.speaker_profile,
-                main_camera_module=args.main_camera_module,
+                main_camera_module=args.main_camera_module, profile_gpu_passes=args.profile_gpu_passes,
             )
             write_apfs_from_vtree(
                 mkapfs,

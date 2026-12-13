@@ -229,12 +229,27 @@ timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
 	return ok && released && (end - start) * tb.numer / tb.denom / 1000 <= total + 120000;
 }
 
+/* Long runs only: honor a host stop between contacts, never strand a
+ * finger. Reject an unreadable mailbox rather than continuing blindly. */
 static bool
-scene(const char *name)
+still_requested(unsigned long long sequence)
 {
-	bool desktop = !strcmp(name, "desk-six"), library = !strcmp(name, "library-six");
-	bool cc = !strcmp(name, "control-eight");
-	for (unsigned i = 0; i < (desktop || library ? 6u : 8u); i++) {
+	char line[160] = {0}, *end = NULL;
+	size_t size = sizeof(line);
+	if (sysctlbyname("kern.annibale.cmd", line, &size, NULL, 0) || size >= sizeof(line)) return false;
+	return strtoull(line, &end, 10) == sequence && !strncmp(end, " dodge-test ", 12);
+}
+
+static bool
+scene(const char *name, unsigned long long sequence, uint64_t deadline)
+{
+	bool extended = !strcmp(name, "desk-48") || !strcmp(name, "control-48") || !strcmp(name, "notices-48");
+	bool desktop = !strcmp(name, "desk-six") || !strcmp(name, "desk-48");
+	bool library = !strcmp(name, "library-six");
+	bool cc = !strcmp(name, "control-eight") || !strcmp(name, "control-48");
+	unsigned contacts = extended ? 48u : (desktop || library ? 6u : 8u);
+	for (unsigned i = 0; i < contacts; i++) {
+		if (extended && (mach_absolute_time() >= deadline || !still_requested(sequence))) return false;
 		bool back = i & 1;
 		bool ok;
 		if (desktop) {
@@ -289,10 +304,12 @@ glide(bool interior)
 }
 
 static bool
-run(const char *name)
+run(const char *name, unsigned long long sequence, uint64_t deadline)
 {
 	if (!strcmp(name, "desk-six") || !strcmp(name, "library-six") ||
-	    !strcmp(name, "control-eight") || !strcmp(name, "notices-eight")) return scene(name);
+	    !strcmp(name, "control-eight") || !strcmp(name, "notices-eight") ||
+	    !strcmp(name, "desk-48") || !strcmp(name, "control-48") || !strcmp(name, "notices-48"))
+		return scene(name, sequence, deadline);
 	if (!strcmp(name, "library-next")) return timed_swipe(55705, 36044, 9830, 36044, 250);
 	if (!strcmp(name, "library-cancel")) return tap(326, 71);
 	if (!strcmp(name, "edit-done")) return tap(321, 24);
@@ -371,7 +388,7 @@ main(void)
 		if (!strcmp(name, "done")) break;
 		note("begin", (unsigned)seq);
 		(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-		bool ok = run(name);
+		bool ok = run(name, seq, deadline);
 		(void)pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
 		note(ok ? "complete" : "failed", (unsigned)seq);
 	}

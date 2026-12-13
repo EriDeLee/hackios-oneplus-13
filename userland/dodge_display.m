@@ -46,7 +46,8 @@ typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
     IslandScene, IslandHidden, SystemLayout, AppLayout, SystemBattery, AppBattery,
     ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, JoinReady,
-    SystemReused, AppReused, TodayCleanup, TodayUpdate, TodayCells, TodayExpired, TodayReused, Count };
+    SystemReused, AppReused, TodayCleanup, TodayUpdate, TodayCells, TodayExpired, TodayReused,
+    HomePages, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static unsigned shift = 10;

@@ -85,6 +85,13 @@ def compact_work(driver: Path):
     # diagnostic-only table for every draw in every process by default.
     change(driver / "annibalemetal_device.inc", '\t\trw_print("render pipelines: %lu built,',
            '\t\tif (!reused || rw_log_verbose) rw_print("render pipelines: %lu built,')
+    device = driver / "annibalemetal_device.inc"
+    change(device, "if (configured > 0) {\n\t\t\trw_print(\"this pipeline's vertex descriptor",
+           "if (configured > 0 && rw_log_verbose) {\n\t\t\trw_print(\"this pipeline's vertex descriptor")
+    change(device, "for (unsigned i = 0; i < shape.color_count; i++) {\n\t\tblend_is_new",
+           "for (unsigned i = 0; rw_log_verbose && i < shape.color_count; i++) {\n\t\tblend_is_new")
+    change(device, "if (shape.color_count > 0) {\n\t\trw_blend_result",
+           "if (rw_log_verbose && shape.color_count > 0) {\n\t\trw_blend_result")
     encoder = driver / "annibalemetal_renderencoder.inc"
     text = encoder.read_text(encoding="utf-8")
     first = text.index("\tid firstColor = nil;")
@@ -250,6 +257,73 @@ dodge_release_constants(const struct rwa_bound *bound)
     change(draw, "   whole += draw_mark() - began;",
            "   if (!began) return;\n   whole += draw_mark() - began;")
     change(draw, "      draw_phase_verts += sc.count;", "      if (began) draw_phase_verts += sc.count;")
+    # Each set_blend_color dirties a hardware state group even for the
+    # default transparent black. Keep the exact bits, including signed zero.
+    state = air / "air_metal_state.inc"
+    change(air / "air_metal_resource_private.h", "   bool fb_set, viewport_set, stencil_set, scissor_set;",
+           """   bool fb_set, viewport_set, stencil_set, scissor_set, blend_color_set;
+   struct pipe_blend_color blend_color;""")
+    change(state, "   b->viewport_set = b->stencil_set = b->scissor_set = false;",
+           "   b->blend_color_set = b->viewport_set = b->stencil_set = b->scissor_set = false;")
+    change(draw, "      pipe->set_blend_color(pipe, &bc);", """      struct rwa_bound_state *b = &device->bound;
+      if (!b->blend_color_set || memcmp(b->blend_color.color, bc.color, sizeof(bc.color))) {
+         pipe->set_blend_color(pipe, &bc);
+         b->blend_color = bc;
+         b->blend_color_set = true;
+      }""")
+    # The A830 sampler barrier already flushes the context. Unbinding
+    # empty views between that and set_framebuffer_state emits no work.
+    # Leave the barrier, unbind and final command-buffer fence in place.
+    change(state, """      device->pipe->flush(device->pipe, NULL, 0);
+   }
+   device->pipe->set_framebuffer_state(device->pipe, fb);""",
+           """      if (device->software || !device->pipe->texture_barrier)
+         device->pipe->flush(device->pipe, NULL, 0);
+   }
+   device->pipe->set_framebuffer_state(device->pipe, fb);""")
+
+
+def patch_freedreno(fd: Path):
+    """Skip transfer of an untouched secondary attachment in a finished A830 batch."""
+    barrier = (fd / "a6xx/fd6_barrier.cc").read_text(encoding="utf-8")
+    sampler = barrier.split("if (flags & PIPE_TEXTURE_BARRIER_SAMPLER) {", 1)[1].split("\n   }", 1)[0]
+    if "pctx->flush(pctx, NULL, 0);\n      return;" not in sampler:
+        raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
+    draw = fd / "freedreno_draw.c"
+    if "if (!cbuf_written(ctx, i)) {" not in draw.read_text(encoding="utf-8"):
+        raise RuntimeError("expected the upstream per-attachment write mask patch")
+    # A resolve bit can also disappear through a later invalidation. Require
+    # positive evidence from every draw in this batch, not just the last.
+    change(fd / "freedreno_batch.h", "   bool prev_draw_read_fb;",
+           "   bool prev_draw_read_fb;\n   unsigned dodge_masked_draws;")
+    change(draw, "   batch->num_draws++;\n   batch->subpass->num_draws++;", """   batch->num_draws++;
+   batch->subpass->num_draws++;
+   if (batch->framebuffer.nr_cbufs == 2 && !cbuf_written(ctx, 1))
+      batch->dodge_masked_draws++;""")
+    change(fd / "a6xx/fd6_gmem.cc", """prepare_tile_setup(struct fd_batch *batch)
+{
+   if (batch->restore) {""", """prepare_tile_setup(struct fd_batch *batch)
+{
+   /* Keep resource hazard tracking and all resolves. Only the redundant
+    * system-to-tile load goes away. A framebuffer fetch by ANY fragment
+    * program still requires its old pixels, regardless of write masks. */
+   const unsigned aux = PIPE_CLEAR_COLOR0 << 1;
+   const struct pipe_framebuffer_state *fb = &batch->framebuffer;
+   if (CHIP == A8XX && (batch->restore & aux) && batch->num_draws &&
+       batch->dodge_masked_draws == batch->num_draws &&
+       !((batch->resolve | batch->cleared) & aux) && !(batch->gmem_reason & FD_GMEM_FB_READ) &&
+       !fd_patch_num_elements(&batch->fb_read_patches) &&
+       fb->nr_cbufs == 2 && fb->samples <= 1 && !fb->zsbuf.texture &&
+       fb->cbufs[0].texture && fb->cbufs[1].texture &&
+       fb->cbufs[0].texture != fb->cbufs[1].texture &&
+       fb->cbufs[1].format == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      batch->restore &= ~aux;
+      static unsigned reported;
+      if (!__atomic_load_n(&reported, __ATOMIC_RELAXED) &&
+          !__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
+         printf("dodge: skipped unused FP16 tile load %ux%u\\n", fb->width, fb->height);
+   }
+   if (batch->restore) {""")
 
 
 def optimize_targets(file: Path):
@@ -373,6 +447,9 @@ def patch(driver: Path) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--freedreno":
+        patch_freedreno(Path(sys.argv[2]))
+        sys.exit(0)
     patch(Path(sys.argv[1]))
     if len(sys.argv) == 3:
         air = Path(sys.argv[2])

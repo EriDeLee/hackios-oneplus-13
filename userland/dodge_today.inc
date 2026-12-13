@@ -129,9 +129,36 @@ today_method(Class cls, SEL sel, const char *encoding)
 	return type && !strcmp(type, encoding);
 }
 
+@protocol DodgeHomePages <NSObject>
+- (BOOL)isVertical;
+- (BOOL)isEditing;
+- (NSUInteger)iconPageCount;
+@end
+
+/* Let the native root folder retain the first two icon grids. Its own
+ * contentVisibility and page type checks still decide what can be shown.
+ * Do not apply this preference to folders, Today or the App Library. */
+static NSUInteger
+home_pages(id<DodgeHomePages> folder, SEL cmd)
+{
+	NSUInteger preferred = ((NSUInteger (*)(id, SEL))original[HomePages])(folder, cmd);
+	if (preferred >= 2 || ![NSThread isMainThread] || !ready || [folder isVertical] ||
+	    [folder isEditing] || [folder iconPageCount] < 2) return preferred;
+	note_once(HomePages, "Home keeps two icon grids");
+	return 2;
+}
+
 static void
 install_today(void)
 {
+	if (!original[HomePages]) {
+		Class root = objc_lookUpClass("SBRootFolderView");
+		if (root && today_method(root, @selector(isVertical), "B16@0:8") &&
+		    today_method(root, @selector(isEditing), "B16@0:8") &&
+		    today_method(root, @selector(iconPageCount), "Q16@0:8"))
+			install(HomePages, "SBRootFolderView", false, "numberOfInitialPagesToPreferVisible",
+			    "Q16@0:8", (IMP)home_pages);
+	}
 	if (original[TodayCleanup] && original[TodayUpdate]) return;
 	Class today = objc_lookUpClass("SBHTodayViewController"), list = objc_lookUpClass("SBIconListView");
 	if (!today || !list || !today_method(today, @selector(location), "q16@0:8") ||
