@@ -105,7 +105,7 @@ IOMobileFramebuffer::dodgePresent(const uint8_t *swap, MiniIOSurface **sources, 
 			return false;
 		}
 	}
-	if (!dd_route() || dd_ttbr() != dodge_scan.root || dd_read(dodge_scan.cb + 0x58)) {
+	if (!dd_route() || dd_ttbr() != dodge_scan.root || dd_fault()) {
 		dodge_scan.failed = true;
 		return false;
 	}

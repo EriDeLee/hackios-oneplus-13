@@ -73,9 +73,12 @@ dodge_radio_map(vm_offset_t parf)
 	vm_offset_t cb = smmu + ((2u << ((id1 >> 28) & 7u)) + bank) * 4096;
 	uint32_t ctl = rd(cb), fsr = rd(cb + 0x58);
 	printf("dodge: Peach CB%u initial ctl %#x fsr %#x\n", bank, ctl, fsr);
-	if ((ctl & ~0xe0u) || fsr || rd(smmu + SMMU_SMR(slot))) return false;
+	/* CB5 reads 0x26f5450c before initialization on the test board.
+	 * An unreferenced bank with both GR1 words zero can still have
+	 * indeterminate controls. Reject live translation or a real fault. */
+	if ((ctl & 1u) || (fsr & 0xc00001feu) || rd(smmu + SMMU_SMR(slot))) return false;
 	wr(cb, 0);
-	if (rd(cb) & ~0xe0u) return false;
+	if (rd(cb) & 1u) return false;
 	wr(smmu + SMMU_CBA2R(bank), 1);
 	uint32_t va64 = rd(smmu + SMMU_CBA2R(bank));
 	if ((va64 & 0xffff) != 1) {
@@ -87,7 +90,8 @@ dodge_radio_map(vm_offset_t parf)
 	printf("dodge: Peach CB%u attributes %#x/%#x ctl %#x\n", bank, attr, va64, rd(cb));
 	/* BPSHCFG can read as zero on Sun. Only S1 translation, with the
 	 * same memory attribute as the nonsecure display handoff, is valid. */
-	if ((attr != 0x1f300 && attr != 0x1f000) || (rd(cb) & 1u) || rd(cb + 0x58)) return false;
+	if (((attr & ~255u) != 0x1f300 && (attr & ~255u) != 0x1f000) ||
+	    (rd(cb) & 1u) || (rd(cb + 0x58) & 0xc00001feu)) return false;
 	wr(cb + 0x10, 0x38011);
 	wr(cb + 0x30, 0x803519);
 	wr(cb + 0x38, 0xf404ff44);
@@ -103,7 +107,8 @@ dodge_radio_map(vm_offset_t parf)
 	    rd(cb + 0x38) != 0xf404ff44) return false;
 	wr(cb, 0x1127);
 	wr(cb + 0x610, bank);
-	if (!(rd(cb) & 1) || !dodge_radio_sync(cb, 0x7f0) || rd(smmu + SMMU_SMR(slot))) return false;
+	if (!(rd(cb) & 1) || !dodge_radio_sync(cb, 0x7f0) || rd(smmu + SMMU_SMR(slot)) ||
+	    (rd(cb + 0x58) & 0xc00001feu)) return false;
 	wr(smmu + SMMU_S2CR(slot), bank);
 	if ((rd(smmu + SMMU_S2CR(slot)) & 0x300ffu) != bank) return false;
 	wr(smmu + SMMU_SMR(slot), SMR_VALID | 0x1401u);

@@ -172,8 +172,10 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         cmdline += " gpu_coherent=0 gpu_recover=1" if recover else " gpu_coherent=1"
     cmdline += " vm_compressor_codec=1"
     if window in DISPLAY_WINDOWS:
-        # Keep the compressor settings identical across the RAM comparison.
-        cmdline += " vm_compression_limit=65536 kern.compressor_pool_multiplier=2"
+        # R22 hit the input-page cap with 400 MiB in the 1 GiB pool.
+        # Permit 4:1 on the full board profile without growing its VA.
+        multiplier = 4 if radio_mac is not None or battery_dsp else 2
+        cmdline += f" vm_compression_limit=65536 kern.compressor_pool_multiplier={multiplier}"
     else:
         cmdline += " vm_compression_limit=131072"
     if adaptive:

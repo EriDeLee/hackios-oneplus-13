@@ -67,6 +67,14 @@ dd_invalidate(void)
 }
 
 static bool
+dd_fault(void)
+{
+	/* Sun reports bit 10 even on the empty EFI bank. The architected
+	 * SMMUv2 fault fields are MULTI, SS, and bits 8:1. Never clear them. */
+	return (dd_read(dodge_scan.cb + 0x58) & 0xc00001feu) != 0;
+}
+
+static bool
 dd_route(void)
 {
 	return dd_read(0x800 + dodge_scan.route) == dodge_scan.smr &&
@@ -124,7 +132,7 @@ dd_identify(void)
 		    dodge_scan.smr != 0x80020800 || dodge_scan.s2cr != 3 ||
 		    dd_read(0x1000 + bank * 4) != 0x1f000 || ctl != 0xe0 || tcr || tcr2 != 0x60 || mair ||
 		    dodge_scan.boot || dd_read(cb + 0x28) || dd_read(cb + 0x2c) || dd_read(cb + 0x3c) ||
-		    dd_read(cb + 0x58) || !dd_route()) {
+		    dd_fault() || !dd_route()) {
 			IOLog("dodge: display inactive domain occupied root %u second %u upper %#x fault %#x\n",
 			    (unsigned)!!dodge_scan.boot, (unsigned)!!(dd_read(cb + 0x28) | dd_read(cb + 0x2c)),
 			    dd_read(cb + 0x3c), dd_read(cb + 0x58));
@@ -138,7 +146,7 @@ dd_identify(void)
 	/* AArch64 L1 root, 32..39 bit input, 36..48 bit output, ASID from TTBR0.
 	 * Both mappings are below 4 GB. Keep the secure stream (0x801) separate. */
 	if (!(ctl & 1) || (tcr & 0x40c080) || (tcr & 63) < 25 || (tcr & 63) > 32 ||
-	    !(tcr2 & 7) || (tcr2 & 7) > 5 || dd_read(cb + 0x58) || !dd_route()) return false;
+	    !(tcr2 & 7) || (tcr2 & 7) > 5 || dd_fault() || !dd_route()) return false;
 	unsigned cached = 8, normal = 8;
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t attr = (dd_read(cb + 0x38 + 4 * (i / 4)) >> (8 * (i % 4))) & 255;
@@ -203,7 +211,7 @@ dd_cold_switch(bool enable)
 	};
 	if (enable) {
 		if (dd_read(cb) != 0xe0 || dd_read(cb + 0x10) != 0x60 || dd_read(cb + 0x30) ||
-		    dd_read(cb + 0x38) || dd_read(cb + 0x58) || dd_read(cb + 0x28) ||
+		    dd_read(cb + 0x38) || dd_fault() || dd_read(cb + 0x28) ||
 		    dd_read(cb + 0x2c) || dd_read(cb + 0x3c)) return false;
 		/* AArch64, 36-bit input and output, 4 KiB L1, TTBR1 disabled. */
 		write(0x10, 0x38071);
@@ -216,7 +224,7 @@ dd_cold_switch(bool enable)
 		    dd_invalidate() && dd_route() && dd_quiet()) {
 			write(0, 0x1127);
 			dodge_scan.switched = (dd_read(cb) & 1) != 0;
-			if (dodge_scan.switched) return !dd_read(cb + 0x58);
+			if (dodge_scan.switched) return !dd_fault();
 		}
 		IOLog("dodge: display cold setup rejected ctl %#x tcr %#x/%#x mair %#x root %u\n",
 		    dd_read(cb), dd_read(cb + 0x30), dd_read(cb + 0x10), dd_read(cb + 0x38),
@@ -279,7 +287,7 @@ dodge_scan_start(void)
 	/* Prove the same boot picture can complete on the private table, and
 	 * that the original table can be restored, before taking any sources. */
 	annibale_apps_smmu_lock();
-	bool ok = dd_switch(true) && dodge_boot_transfer("direct splash", 0) && !dd_read(dodge_scan.cb + 0x58);
+	bool ok = dd_switch(true) && dodge_boot_transfer("direct splash", 0) && !dd_fault();
 	bool restored = dd_switch(false);
 	annibale_apps_smmu_unlock();
 	dodge_scan.armed = ok && restored;
@@ -347,7 +355,7 @@ dd_complete(uint32_t addr, uint32_t stride, bool sleep)
 {
 	for (unsigned i = 0, slept = 0; i < 1200; i++) {
 		uint32_t delta = dodge_counter(1) - dodge_scan.before;
-		if (delta > 1 || (addr < FLIP_SPLASH_PHYS && dd_read(dodge_scan.cb + 0x58))) return false;
+		if (delta > 1 || (addr < FLIP_SPLASH_PHYS && dd_fault())) return false;
 		if (delta == 1 && dd_quiet()) {
 			/* INTF can count the start. Exclude a transient idle read
 			 * between consuming CTL_FLUSH and setting DSI_MDP_BUSY. */

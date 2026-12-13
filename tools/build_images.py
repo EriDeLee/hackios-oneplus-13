@@ -17,7 +17,6 @@ import concurrent.futures
 import hashlib
 import os
 import plistlib
-import re
 import stat
 import struct
 import sys
@@ -1668,7 +1667,6 @@ def build_helper_vtree(
     radio_firmware: Path | None = None,
     pipeline_cache: Path | None = None,
     gesture_test: bool = False,
-    radio_mac: str | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1699,9 +1697,6 @@ def build_helper_vtree(
     with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
     if with_audio:
         _stage_display_audio(root, audio)
-    if radio_mac is not None and (not radio_firmware or
-                                  not re.fullmatch(r"(?i)[0-9a-f][26ae](?::[0-9a-f]{2}){5}", radio_mac)):
-        raise ValueError("use the RAM boot's local unicast --radio-mac with --radio-firmware")
     if radio_firmware:
         if not with_audio:
             raise ValueError("Bluetooth audio requires the on-demand audio service and HAL")
@@ -1903,17 +1898,17 @@ def build_helper_vtree(
                 if prog != RADIO_JOBS[label]:
                     raise ValueError(f"unexpected radio executable: {label}")
                 job.pop("_LimitLoadToDeviceTree", None)
-                if label == "com.apple.bluetoothd" and radio_mac is not None:
-                    # Match the NVM tag 2 value in AnnibaleBTGetAddress. 23G90
-                    # resolves this before it opens the H4 UART connection.
-                    addr = bytearray.fromhex(radio_mac.replace(":", ""))
-                    addr[5] ^= 1
-                    job.setdefault("EnvironmentVariables", {})["BT_DEVICE_ADDRESS"] = addr.hex(":").upper()
+                if label == "com.apple.bluetoothd":
+                    # On 23G90 the environment-address path clears the parsed
+                    # bytes. Let FindLocalMacAddress use the device tree.
+                    env = job.setdefault("EnvironmentVariables", {})
+                    env.pop("BT_DEVICE_ADDRESS", None)
+                    env.update(BT_HCI_TRANSPORT="H4:POSIX", BT_CHIP="ACI BT")
                 if label == "com.apple.BlueTool":
                     if "com.apple.BlueTool" not in job["MachServices"]:
                         raise ValueError("missing BlueTool endpoint")
                     job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-blue"],
-                           "UserName": "mobile", "MachServices": {"com.apple.BlueTool": True}}
+                            "MachServices": {"com.apple.BlueTool": True}}
             if audio_job and (job.get("Label") != AUDIO_JOB or prog != "/usr/libexec/audiomxd" or
                               not all(job["MachServices"].get(k) for k in AUDIO_SERVICES)):
                 raise ValueError("unexpected 23G90 audio service configuration")
@@ -1942,7 +1937,7 @@ def build_helper_vtree(
             if label == "com.apple.timed":
                 job["RunAtLoad"] = True
                 job["KeepAlive"] = {"SuccessfulExit": False}
-            if radio_job and label == "com.apple.wifid":
+            if radio_job and label in ("com.apple.wifid", "com.apple.bluetoothd"):
                 job["RunAtLoad"] = True
             job["StandardErrorPath"] = "/dev/console"
             job["StandardOutPath"] = "/dev/console"
@@ -2025,7 +2020,6 @@ def main() -> int:
                    help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
     ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
-    ap.add_argument("--radio-mac", help="Same local unicast address as ramboot.py, for the paired Ganges identity")
     ap.add_argument("--dsp-firmware", type=Path, help="Private OxygenOS .402 ADSP files for the resident system disk")
     ap.add_argument("--pipeline-cache", type=Path, help="Verified backboardd.harvest from a preceding RAM boot")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
@@ -2037,8 +2031,6 @@ def main() -> int:
     args = ap.parse_args()
     if args.dsp_firmware and args.target == "helper":
         ap.error("--dsp-firmware belongs to the resident system disk")
-    if args.radio_mac and not args.radio_firmware:
-        ap.error("--radio-mac requires --radio-firmware")
     if (args.radio_firmware or args.pipeline_cache or args.gesture_test) and (args.core_jobs_only or args.target == "system"):
         ap.error("radio and pipeline options require a helper build with on-demand jobs")
     if args.camera_bridge and (args.core_jobs_only or args.target == "system"):
@@ -2072,7 +2064,7 @@ def main() -> int:
                 camera_bridge=args.camera_bridge,
                 display_audio_dir=args.display_audio_dir,
                 radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
-                gesture_test=args.gesture_test, radio_mac=args.radio_mac,
+                gesture_test=args.gesture_test,
             )
             write_apfs_from_vtree(
                 mkapfs,

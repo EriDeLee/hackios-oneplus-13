@@ -7,8 +7,8 @@ struct dodge_cam_board {
 	vm_offset_t core, owner, obs, out[2];
 	uint32_t apid[DCAM_COUNT], gpio[3], io[3];
 	uint8_t saved[2][6];
-	uint32_t ahb, cfg, cmd, clock, sleep_clock;
-	bool pins, mclk, branch, sleep_owned, b14_vote_only;
+	uint32_t ahb, xo, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
+	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only;
 };
 static const uint8_t dc_regs[] = {0x41, 0x42, 0x45, 0x40, 0x44, 0x46};
 static const uint32_t dc_pins[] = {90, 115, 116};
@@ -168,17 +168,31 @@ dc_claim(void *ctx, enum dodge_cam_resource key, const struct dodge_cam_request 
 		return DCAM_PARTIAL;
 	}
 	if (key == DCAM_TITAN) {
-		/* This bus path needs only the independent MCLK AHB gate. */
+		/* Like gcc_sun_probe, read back the AHB vote, not its halt
+		 * indication: this branch can idle between MMIO accesses. */
 		b->ahb = reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR);
-		if (b->ahb == UINT32_MAX) return DCAM_DENIED;
+		b->xo = reg_rd(gcc_base, GCC_CAMERA_XO_CBCR);
+		if (b->ahb == UINT32_MAX || b->xo == UINT32_MAX) return DCAM_DENIED;
 		b->branch = true;
-		if (!cbcr_enable(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, true)) return DCAM_PARTIAL;
+		bool enabled = cbcr_enable(gcc_base, GCC_CAMERA_XO_CBCR, true) &&
+		    cbcr_enable(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, false);
+		printf("dodge: camera clocks XO %#x AHB %#x ready %u\n", reg_rd(gcc_base, GCC_CAMERA_XO_CBCR),
+		    reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR), (unsigned)enabled);
+		if (!enabled) return DCAM_PARTIAL;
 		/* Sun's CAM_BIST_MCLK_CC_SLEEP_CLK is a critical branch. */
-		b->sleep_clock = reg_rd(mclkcc_base, 0x40f8);
-		if (b->sleep_clock == UINT32_MAX) return DCAM_PARTIAL;
+		b->sleep_clock = reg_rd(mclkcc_base, MCLKCC_SLEEP_CBCR);
+		b->sleep_cmd = reg_rd(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR);
+		b->sleep_cfg = reg_rd(mclkcc_base, MCLKCC_SLEEP_CFG_RCGR);
+		printf("dodge: camera sleep cmd %#x cfg %#x branch %#x\n", b->sleep_cmd, b->sleep_cfg, b->sleep_clock);
+		if (b->sleep_clock == UINT32_MAX || b->sleep_cfg == UINT32_MAX || (b->sleep_cmd & 1)) return DCAM_PARTIAL;
 		if (!(b->sleep_clock & 1)) {
+			if (!(b->sleep_cmd & 2)) {
+				b->sleep_root = true;
+				if (!cam_native_rcg_write(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR,
+				    (b->sleep_cfg & ~CAM_RCG_FIELDS) | 1, 2)) return DCAM_PARTIAL;
+			}
 			b->sleep_owned = true;
-			if (!cbcr_enable(mclkcc_base, 0x40f8, true)) return DCAM_PARTIAL;
+			if (!cbcr_enable(mclkcc_base, MCLKCC_SLEEP_CBCR, true)) return DCAM_PARTIAL;
 		}
 		return DCAM_HELD;
 	}
@@ -269,11 +283,15 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 	if (key == DCAM_TITAN && b->branch) {
 		bool ok = true;
 		if (b->sleep_owned) {
-			reg_wr(mclkcc_base, 0x40f8, b->sleep_clock);
-			ok = !(reg_rd(mclkcc_base, 0x40f8) & 1u);
+			reg_wr(mclkcc_base, MCLKCC_SLEEP_CBCR, b->sleep_clock);
+			ok = !(reg_rd(mclkcc_base, MCLKCC_SLEEP_CBCR) & 1u);
 		}
+		if (b->sleep_root) ok = cam_native_rcg_write(mclkcc_base, MCLKCC_SLEEP_CMD_RCGR,
+		    b->sleep_cfg, b->sleep_cmd) && ok;
 		reg_wr(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR, b->ahb);
-		return ok && !((reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) ^ b->ahb) & 1);
+		reg_wr(gcc_base, GCC_CAMERA_XO_CBCR, b->xo);
+		return ok && !((reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) ^ b->ahb) & 1) &&
+		    !((reg_rd(gcc_base, GCC_CAMERA_XO_CBCR) ^ b->xo) & 1);
 	}
 	return false;
 }

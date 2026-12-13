@@ -4,7 +4,7 @@
 enum {
 	DODGE_ERRORS = 0, DODGE_MAPPING = 6, DODGE_INFLIGHT = 18,
 	DODGE_RECOVERY = 36, DODGE_TERMINAL = 44, DODGE_EXITS = 45,
-	DODGE_CAMERA = 61, DODGE_MEMORY = 65, DODGE_LINES = 81
+	DODGE_CAMERA = 61, DODGE_RADIO = 65, DODGE_MEMORY = 73, DODGE_LINES = 89
 };
 static struct {
 	unsigned state;
@@ -35,7 +35,9 @@ dodge_record_runtime_event(const char *line)
 	} else if (DODGE_MATCH("dodge: display exit ")) {
 		dodge_save_record(DODGE_EXITS, DODGE_CAMERA, line);
 	} else if (DODGE_MATCH("dodge: camera exit ")) {
-		dodge_save_record(DODGE_CAMERA, DODGE_MEMORY, line);
+		dodge_save_record(DODGE_CAMERA, DODGE_RADIO, line);
+	} else if (DODGE_MATCH("dodge: radio exit ")) {
+		dodge_save_record(DODGE_RADIO, DODGE_MEMORY, line);
 	} else if (DODGE_MATCH("dodge: GPU peak ")) {
 		dodge_save_record(DODGE_MEMORY, DODGE_LINES, line);
 	} else if (DODGE_MATCH("GPU recovery ") || DODGE_MATCH("GPU allocation recovery ")) {

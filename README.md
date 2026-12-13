@@ -428,15 +428,33 @@ to evaluate sustained animation, separate from app launches and idle.
 `python tools/display_windows.py LOG --first 3 --last 8` shows the selected
 windows from one capture. Its total includes all pauses between presentations.
 
-### R15 native display and radio trial (hardware results pending)
+### Native display and radio trials
+
+On the PJZ110, R19 restored the Chinese home screen and moved the status
+bar below the camera hole. R21 showed the volume HUD after a simulated
+button press. The Ganges 2.0 controller switched from 115200 to 3000000
+baud, accepted the 942 firmware segments and 55 NVM segments, and answered
+HCI Reset. In that run `bluetoothd` exited before opening the UART.
+
+For the display comparison, start on the first home page and alternate
+40 left and right swipes. Count complete five-second windows inside the
+gesture sequence, excluding the initial partial window.
+
+| Trial | Confirmed frames | Seconds | Mean FPS |
+| --- | ---: | ---: | ---: |
+| R19 | 2,516 | 30.192455 | 83.33 |
+| R20 | 2,565 | 30.130633 | 85.13 |
+
+Both used protected copies at 1440×3168. The 120 Hz panel test measures
+the link. Use the confirmed frames above to judge animation speed.
 
 Build `macos-only` with Wi-Fi enabled. Use the matching kernel and graphics
 artifacts together. Keep board files, cache records and the generated helper
 under `local/`. For the PJZ110 5D0D / Sun v2 / bin 232 unit:
 
 ```text
-python tools/build_images.py --target helper --ipsw-dir IPSW_DIR --userland-dist GRAPHICS_DIR --xnu-userland SOURCE_DIR --gpu-firmware GPU_DIR --camera-bridge --radio-firmware RADIO_DIR --out-dir local/images/r15
-python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --direct-display --gpu-max-mhz 1100 --camera-id --radio-mac LOCAL_UNICAST_MAC --kernel KERNEL --helper-apfs local/images/r15/root26.apfs --out local/images/r15/oneplus-13.bin
+python tools/build_images.py --target helper --ipsw-dir IPSW_DIR --userland-dist GRAPHICS_DIR --xnu-userland SOURCE_DIR --gpu-firmware GPU_DIR --camera-bridge --radio-firmware RADIO_DIR --out-dir local/images/dodge
+python tools/ramboot.py build-payload --profile adaptive-display --ram-gib 16 --display-buffering double --adaptive-refresh --direct-display --gpu-max-mhz 1100 --camera-id --radio-mac LOCAL_UNICAST_MAC --kernel KERNEL --helper-apfs local/images/dodge/root26.apfs --out local/images/dodge/oneplus-13.bin
 ```
 
 Adaptive refresh requests `dl_max=1` for SpringBoard animations. After a
@@ -479,6 +497,25 @@ before selecting firmware and handing H4 to iOS. Check `dodge: Peach`,
 audio route separately. See the [OnePlus port](https://github.com/wuxianlin/hakios_devices_dodge/tree/a13be6f)
 for the BAR order and copy-engine sizes, and [Peach bring-up](https://github.com/Cube-Oakley/omarchy-mobile/tree/main/devices/oneplus13)
 for Ganges ELF and TME-Lite protocol references.
+
+The kernel derives a Bluetooth address from `--radio-mac` by flipping its
+last bit and publishes it in the device tree. For the clock, `--boot-utc`
+accepts Unix seconds at the expected
+XNU start time. Include the USB transfer time when preparing the payload.
+
+### Battery on the RAM profile
+
+For `.402` put the 54 `adsp` and `adsp_dtb` files (`.mdt` and `.bNN`)
+from the stock modem image into a private directory. Add `--dsp-firmware
+DIRECTORY` to the **system** build. Use `--battery-dsp` with the 16 GiB
+profile. The kernel uses the [OnePlus PMIC GLINK driver](https://github.com/wuxianlin/hakios_devices_dodge/tree/a13be6f/drivers/power)
+to request readings after 20 seconds. It leaves charger settings to the
+firmware. Look for `op13-battery: live sample` and `AnnibaleBattery:`.
+
+After `oem stop`, expect `returned-held` if the DSP transport started.
+Save the staged final log before issuing a normal `reboot`. This state
+reserves the DSP's memory until cold reset. Use a preceding clean
+`backboardd.harvest` for the next boot.
 
 ### Camera bring-up
 
