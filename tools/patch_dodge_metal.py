@@ -218,6 +218,45 @@ def patch_air(air: Path):
     bind = air / "air_metal_bind.inc"
     draw = air / "air_metal_render_draw.inc"
     compute = air / "air_metal_dispatch.inc"
+    # R53 sampled snprintf under the AIR draw lock. A successful draw
+    # needs none of these labels. Keep the original error text and sizes.
+    args = air / "air_metal_argbuf.inc"
+    change(args, """                 const char *what, char *why, size_t why_size)
+{
+   if (offset > b->size) {""", """                 const char *member, char *why, size_t why_size)
+{
+   if (offset <= b->size &&
+       (r->kind != AIR_RESOURCE_DEVICE_BUFFER || offset % device->ssbo_offset_align == 0))
+      return 0;
+   char what[192];
+   if (member)
+      snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
+                                   "Metal buffer index %u (member `%s`)", r->argbuf_id,
+               r->argbuf_set, member);
+   else
+      snprintf(what, 96, "buffer %u of %s", r->index, name);
+   if (offset > b->size) {""")
+    change(args, """      char what[192];
+
+      snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
+                                   "Metal buffer index %u (member `%s`)", r->argbuf_id,
+               r->argbuf_set, member);
+      if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what, why,""",
+           "      if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, member, why,")
+    change(bind, "            char what[96];\n\n            if (direct_buffer_offset(",
+           "            if (direct_buffer_offset(")
+    change(bind, """            snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
+            if (buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size) != 0)""",
+           "            if (buffer_offset_ok(b->device, r, b, moffset, name, NULL, why, why_size) != 0)")
+    change(draw, "      char what[48];\n      if (render->shape.color_format[i]", """      static const char *const labels[] = {
+         "colour attachment 0", "colour attachment 1", "colour attachment 2", "colour attachment 3",
+         "colour attachment 4", "colour attachment 5", "colour attachment 6", "colour attachment 7",
+      };
+      _Static_assert(PIPE_MAX_COLOR_BUFS <= ARRAY_SIZE(labels), "attachment labels");
+      if (render->shape.color_format[i]""")
+    change(draw, """      snprintf(what, sizeof(what), "colour attachment %u", i);
+      if (!attachment_shape_fits(t, samples, what, why, why_size))""",
+           "      if (!attachment_shape_fits(t, samples, labels[i], why, why_size))")
     # bind_stage allocates per stage. Render does not unbind the state
     # cache between draws, so it must release the temporary upload itself.
     # The caller zero-initializes each rwa_bound, including its inline area.
@@ -284,7 +323,7 @@ dodge_release_constants(const struct rwa_bound *bound)
 
 
 def patch_freedreno(fd: Path):
-    """Skip transfer of an untouched secondary attachment in a finished A830 batch."""
+    """Choose the A830 render path only after the last draw in a batch."""
     barrier = (fd / "a6xx/fd6_barrier.cc").read_text(encoding="utf-8")
     sampler = barrier.split("if (flags & PIPE_TEXTURE_BARRIER_SAMPLER) {", 1)[1].split("\n   }", 1)[0]
     if "pctx->flush(pctx, NULL, 0);\n      return;" not in sampler:
@@ -300,6 +339,44 @@ def patch_freedreno(fd: Path):
    batch->subpass->num_draws++;
    if (batch->framebuffer.nr_cbufs == 2 && !cbuf_written(ctx, 1))
       batch->dodge_masked_draws++;""")
+    # On this chip each native two-attachment pass takes six bins. For
+    # the single-output UI case, expand Mesa's five-draw bypass threshold.
+    # The ordinary sysmem path still applies all draws, barriers and blend
+    # state, including destination reads. Never bypass framebuffer fetch.
+    gmem = fd / "freedreno_gmem.c"
+    change(gmem, "void\nfd_gmem_render_tiles(struct fd_batch *batch)", """static bool
+dodge_native_sysmem(struct fd_batch *batch)
+{
+   const struct pipe_framebuffer_state *fb = &batch->framebuffer;
+   if (batch->ctx->screen->gen != 8 || batch->nondraw || batch->tessellation ||
+       batch->num_draws <= 5 || batch->num_draws > 48 || batch->cleared ||
+       batch->gmem_reason || fd_patch_num_elements(&batch->fb_read_patches) ||
+       batch->dodge_masked_draws != batch->num_draws ||
+       batch->resolve != PIPE_CLEAR_COLOR0 || !(batch->restore & PIPE_CLEAR_COLOR0) ||
+       fb->width != 1440 || fb->height != 3168 || fb->nr_cbufs != 2 ||
+       fb->samples != 1 || fb->zsbuf.texture ||
+       fb->cbufs[0].texture == fb->cbufs[1].texture ||
+       fb->cbufs[1].format != PIPE_FORMAT_R16G16B16A16_FLOAT)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      const struct pipe_surface *s = &fb->cbufs[i];
+      if (!s->texture || s->nr_samples || s->texture->nr_samples > 1 ||
+          s->first_layer != s->last_layer)
+         return false;
+   }
+   return true;
+}
+
+void
+fd_gmem_render_tiles(struct fd_batch *batch)""")
+    change(gmem, "      if (fd_autotune_use_bypass(&ctx->autotune, batch) && !FD_DBG(GMEM)) {",
+           """      if (!FD_DBG(GMEM) && dodge_native_sysmem(batch)) {
+         static unsigned reported;
+         if (!__atomic_load_n(&reported, __ATOMIC_RELAXED) &&
+             !__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
+            printf("dodge: native single-output sysmem %u draws\\n", batch->num_draws);
+         sysmem = true;
+      } else if (fd_autotune_use_bypass(&ctx->autotune, batch) && !FD_DBG(GMEM)) {""")
     change(fd / "a6xx/fd6_gmem.cc", """prepare_tile_setup(struct fd_batch *batch)
 {
    if (batch->restore) {""", """prepare_tile_setup(struct fd_batch *batch)

@@ -65,8 +65,11 @@ dd_trace_frame(uint32_t swap, uint64_t at, uint64_t submitted, uint64_t entered,
 	dd_timeline(at, swap, false);
 	/* Absolute times, not a sum of stalls: work on the next surface can
 	 * start before the previous transfer completes. No touch coordinates. */
+	/* R52 hit 512 records partway through the second of three scenes.
+	 * Cover the later contacts as well, including the first frame after
+	 * a long down-to-swap wait. Keep output bounded even on a stalled UI. */
 	if (previous && at > previous && micros(at - previous) >= 22000 && touch &&
-	    touch <= at && micros(at - touch) < 180000 && reported < 512) {
+	    touch <= at && micros(at - touch) < 350000 && reported < 8192) {
 		reported++;
 		annibale_tl("dodge: stages %u %llu %llu %llu %llu %llu %llu %llu\n", swap,
 		    (unsigned long long)micros(previous), (unsigned long long)micros(submitted),

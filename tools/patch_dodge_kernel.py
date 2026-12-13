@@ -263,17 +263,20 @@ def patch_display_memory(memory: Path) -> None:
 extern "C" uint32_t memorystatus_get_available_page_count(void);
 
 static uint64_t
-dodgeKeptBudget(bool displayClient)
+dodgeKeptBudget(bool displayClient, uint64_t retired = 0)
 {
 \tif (!platform_is_dodge()) return GPU_KEPT_BYTES;
 \tuint64_t available = (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE;
-\t/* R47: 279 byte-cap evictions in five seconds of Notification
-\t * Center while backboardd was on the 160 MiB tier. Reuse at most
-\t * half the headroom above 1 GiB, in 16 MiB steps, up to the
-\t * original per-client limit. No speculative allocations. */
+\t/* A return is already wired. Counting only free pages penalizes
+\t * the pool for its own reclaimable pages: R52 evicted 273 buffers
+\t * in five seconds. Count this client's retired bytes once, only
+\t * when the system still has at least 1 GiB available without them.
+\t * Give at most half that surplus to the 160 MiB base, in 16 MiB
+\t * steps. No extra live buffers, changes to the 64 MiB per-object
+\t * limit or credit for outstanding fences. */
 \tif (displayClient && available >= (1024ull << 20)) {
-\t\tuint64_t steps = (available - (1024ull << 20)) >> 25;
-\t\treturn steps >= 6 ? GPU_KEPT_BYTES : (160ull << 20) + (steps << 24);
+\t\tuint64_t steps = (available - (1024ull << 20) + retired) >> 25;
+\t\treturn steps >= 16 ? (416ull << 20) : (160ull << 20) + (steps << 24);
 \t}
 \tif (available < (384ull << 20)) return 0;
 \treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
@@ -297,7 +300,7 @@ dodgeTargetCapacity(uint64_t bytes, bool displayClient)
 /* Display-only counters, protected by gGPULock. */
 static struct {
 \tuint32_t hits, made, rounded, exact_retry;
-\tuint64_t extra, slowest, making, allocated;
+\tuint64_t extra, slowest, making, allocated, peak_budget;
 } dodgeTargets;
 
 static void
@@ -311,14 +314,15 @@ dodgeTargetReport(void)
 \t    dodgeTargets.rounded, dodgeTargets.exact_retry, (unsigned long long)(dodgeTargets.extra >> 10),
 \t    (unsigned long long)(ns / 1000));
 \tabsolutetime_to_nanoseconds(dodgeTargets.making, &ns);
-\tIOLog("dodge: target churn %llu MiB created in %llu us, reuse budget %llu MiB\\n",
+\tIOLog("dodge: target churn %llu MiB created in %llu us, peak return budget %llu MiB\\n",
 \t    (unsigned long long)(dodgeTargets.allocated >> 20), (unsigned long long)(ns / 1000),
-\t    (unsigned long long)(dodgeKeptBudget(true) >> 20));
+\t    (unsigned long long)(dodgeTargets.peak_budget >> 20));
 \tdodgeTargets = {};
 }""",
     )
     replace_once(memory, "\tif (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 ||",
-                 """\tuint64_t budget = dodgeKeptBudget(fDodgeDisplayClient);
+                 """\tuint64_t budget = dodgeKeptBudget(fDodgeDisplayClient, fKeptBytes + size);
+\tif (fDodgeDisplayClient && budget > dodgeTargets.peak_budget) dodgeTargets.peak_budget = budget;
 \tif (gGPUKeep == 0 || size > budget || size > GPU_KEPT_BYTES / 4 ||""")
     replace_once(memory, "\t\tif (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {",
                  "\t\tif (place != NULL && fKeptBytes + size <= budget) {")
@@ -438,7 +442,7 @@ dodgeTargetReport(void)
                   '\t\t    "%u buffers, %llu MB; %u completion interrupts; client %d, pending %u, kept %llu MiB, reuse budget %llu MiB\\n",')
     replace_once(submit, "\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen);",
                  """\t\t    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen,
-\t\t    fPid, fLeftCount, fKeptBytes >> 20, dodgeKeptBudget(fDodgeDisplayClient) >> 20);""")
+\t\t    fPid, fLeftCount, fKeptBytes >> 20, dodgeKeptBudget(fDodgeDisplayClient, fKeptBytes) >> 20);""")
 
 
 def patch_runtime_diagnostics(xfiles: Path, repo_root: Path) -> None:

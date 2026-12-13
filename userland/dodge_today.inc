@@ -20,6 +20,7 @@ typedef void (*TodayUpdateAction)(id, SEL, id);
 typedef void (*TodayCellAction)(id, SEL, NSInteger, NSIndexSet *, NSIndexSet *);
 static char today_key;
 static NSMapTable *today_owners;
+static id<DodgeTodayList> today_transition;
 
 static bool
 home_sidebar(id<DodgeToday> controller)
@@ -35,6 +36,81 @@ remember_today(id<DodgeToday> controller, id<DodgeTodayList> list)
 	if (!list || !home_sidebar(controller) || [controller rootIconListView] != list) return;
 	if (!today_owners) today_owners = [[NSMapTable weakToWeakObjectsMapTable] retain];
 	if ([today_owners objectForKey:list] != controller) [today_owners setObject:controller forKey:list];
+}
+
+/* The grid retains icon views, but 23G90 also tears down the stack's
+ * children on disappearance. Its layout consults forcesVisible only
+ * when offscreen. Keep an existing child in that layout if its own
+ * Home list is being prefetched. Leave the visibility, pause, editing
+ * and host-detach callbacks to SpringBoard. All references here are weak. */
+@protocol DodgeWidgetStack <NSObject>
+- (UIView *)viewIfLoaded;
+- (NSArray *)childViewControllers;
+- (NSUInteger)userVisibilityStatus;
+- (BOOL)isEditing;
+- (id)host;
+@end
+
+typedef void (*StackAppearance)(id, SEL, BOOL);
+static NSMapTable *today_stacks, *today_children;
+
+static id<DodgeTodayList>
+stack_list(id<DodgeWidgetStack> stack)
+{
+	for (UIView *v = [stack viewIfLoaded]; v; v = v.superview) {
+		id<DodgeToday> owner = [today_owners objectForKey:v];
+		if (owner && home_sidebar(owner) && [owner rootIconListView] == (id)v)
+			return (id<DodgeTodayList>)v;
+	}
+	return nil;
+}
+
+static void
+stack_leaving(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
+{
+	if ([NSThread isMainThread] && today_owners) {
+		/* The view can already be detached by the time of the layout. */
+		id<DodgeTodayList> list = stack_list(stack);
+		if (list) {
+			if (!today_stacks) today_stacks = [[NSMapTable weakToWeakObjectsMapTable] retain];
+			[today_stacks setObject:list forKey:stack];
+			note_once(StackLeaving, "Today stack leaving Home list");
+		} else [today_stacks removeObjectForKey:stack];
+	}
+	((StackAppearance)original[StackLeaving])(stack, cmd, animated);
+}
+
+static BOOL
+stack_keep(id<DodgeWidgetStack> stack, SEL cmd)
+{
+	BOOL preferred = ((BOOL (*)(id, SEL))original[StackKeep])(stack, cmd);
+	if (preferred || ![NSThread isMainThread] || !today_owners || !ready) return preferred;
+	id<DodgeTodayList> list = [today_stacks objectForKey:stack] ?: stack_list(stack);
+	if (!list || [stack isEditing] || ![stack host] || [stack userVisibilityStatus] != 1) return NO;
+	id<DodgeToday> owner = [today_owners objectForKey:list];
+	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) return NO;
+	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+	if (today_transition != list && (!ticket || [list cellVisibility] != 1 ||
+	    [list visibleGridCellIndexes].count || [list prefetchedGridCellIndexes] != ticket.firstObject)) return NO;
+	id child = [stack childViewControllers].firstObject;
+	if (!child) return NO;
+	if (!today_children) today_children = [[NSMapTable weakToWeakObjectsMapTable] retain];
+	[today_children setObject:child forKey:stack];
+	note_once(StackKeep, "Today stack kept for reversal");
+	return YES;
+}
+
+static void
+stack_returning(id<DodgeWidgetStack> stack, SEL cmd, BOOL animated)
+{
+	if ([NSThread isMainThread]) {
+		id child = [today_children objectForKey:stack];
+		if (child && [[stack childViewControllers] indexOfObjectIdenticalTo:child] != NSNotFound)
+			note_once(StackReturning, "Today stack reused existing child");
+		[today_children removeObjectForKey:stack];
+		[today_stacks removeObjectForKey:stack];
+	}
+	((StackAppearance)original[StackReturning])(stack, cmd, animated);
 }
 
 static void
@@ -104,7 +180,13 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 	}
 	/* Keep the *visible* set empty. 23G90 diffs the union for allocation
 	 * and uses visible cells alone for widget content visibility. */
-	apply(list, cmd, 1, [NSIndexSet indexSet], cells);
+	id<DodgeTodayList> previous = today_transition;
+	today_transition = list;
+	@try {
+		apply(list, cmd, 1, [NSIndexSet indexSet], cells);
+	} @finally {
+		today_transition = previous;
+	}
 	NSIndexSet *held = [list prefetchedGridCellIndexes];
 	if (!held.count || [list visibleGridCellIndexes].count || ![held isEqualToIndexSet:cells]) return;
 	ticket = @[held];
@@ -158,6 +240,23 @@ install_today(void)
 		    today_method(root, @selector(iconPageCount), "Q16@0:8"))
 			install(HomePages, "SBRootFolderView", false, "numberOfInitialPagesToPreferVisible",
 			    "Q16@0:8", (IMP)home_pages);
+	}
+	if (!original[StackKeep]) {
+		Class stack = objc_lookUpClass("SBHWidgetStackViewController");
+		if (stack && today_method(stack, @selector(viewIfLoaded), "@16@0:8") &&
+		    today_method(stack, @selector(childViewControllers), "@16@0:8") &&
+		    today_method(stack, @selector(userVisibilityStatus), "Q16@0:8") &&
+		    today_method(stack, @selector(isEditing), "B16@0:8") &&
+		    today_method(stack, @selector(host), "@16@0:8") &&
+		    today_method(stack, sel_registerName("_updateWidgetViewsWithAnimationUpdateMode:"), "v24@0:8q16")) {
+			install(StackLeaving, "SBHWidgetStackViewController", false, "viewWillDisappear:",
+			    "v20@0:8B16", (IMP)stack_leaving);
+			install(StackReturning, "SBHWidgetStackViewController", false, "viewWillAppear:",
+			    "v20@0:8B16", (IMP)stack_returning);
+			if (original[StackLeaving] && original[StackReturning])
+				install(StackKeep, "SBHWidgetStackViewController", false, "forcesVisible",
+				    "B16@0:8", (IMP)stack_keep);
+		}
 	}
 	if (original[TodayCleanup] && original[TodayUpdate]) return;
 	Class today = objc_lookUpClass("SBHTodayViewController"), list = objc_lookUpClass("SBIconListView");
