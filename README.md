@@ -605,6 +605,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R70 (display 77, R48 layout) | 31.86 | 11.62 | 95 | 157.33 ms |
 | R71 (display 77, normal layout) | 31.40 | 10.41 | 93 | 182.10 ms |
 | R72 (graphics 78, normal layout) | 36.94 | 17.69 | 93 | 107.61 ms |
+| R74 (graphics 79, normal layout) | 37.36 | 18.87 | 97 | 91.06 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -636,6 +637,7 @@ drag, with a return to the first home page between scenes.
 | R62 Notification Center | 20.95 (11) | 7.79 (2) | 215.21 ms | 72.97 ms | 63.05 |
 | R70 Notification Center | 19.12 (10) | 4.83 (1) | 206.97 ms | 74.89 ms | 62.35 |
 | R72 Notification Center | 36.28 (11) | 26.82 (2) | 41.40 ms | 253.84 ms | 63.17 |
+| R74 Notification Center | 18.84 (11) | 6.36 (2) | 240.02 ms | 72.64 ms | 62.99 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -643,6 +645,7 @@ drag, with a return to the first home page between scenes.
 | R62 Control Center | 13.58 (12) | 10.98 (2) | 91.06 ms | 188.74 ms | 69.89 |
 | R70 Control Center | 14.60 (13) | 10.84 (2) | 92.27 ms | 219.29 ms | 74.52 |
 | R72 Control Center | 14.66 (13) | 10.07 (2) | 107.58 ms | 226.35 ms | 76.43 |
+| R74 Control Center | 14.12 (13) | 6.53 (2) | 215.14 ms | 104.85 ms | 76.61 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -846,9 +849,19 @@ before SwapEnd. `desk-six` after the panels scored 18.94 FPS 1% Low.
 R73 ran both profilers, starting with Control Center. The 23 recorded
 returns to its 12-control page retained all 12 views and took a median
 0.62 ms. Of the 64 sampled first-pass clear reports across the boot,
-61 included a zero clear of just the second target. The next experiment
+61 included a zero clear of just the second target. R74
 leaves initialization pending if neither the current clear nor the draw
 touches that target. Every subsequent use is checked again.
+
+R74 confirmed deferral on the A830. The drag presented 4,566 frames.
+The longest gap started 996.71 ms after touch-down. On the first
+notification pull a frame completed at 23 ms, then the next took
+240.02 ms. The first Control Center pull showed a similar pattern:
+one completion at 2 ms followed by a 215.14 ms gap. The time before
+SwapEnd accounted for 215.50 and 196.68 ms of those gaps. R74's joined
+Control Center logs matched a complete single capture for all 1,288
+presentations and 404 in-contact stage records of 12 ms or longer.
+The subsequent `desk-six` recorded 27.87 FPS 1% Low on three samples.
 
 #### Frame stages and longer tests
 
@@ -899,6 +912,7 @@ direct transfers.
 | R70 (R48 layout) | — | — | 114.20 | 1 |
 | R71 | — | — | 115.59 | 0 |
 | R72 | — | — | 114.76 | 0 |
+| R74 | — | — | 114.67 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s

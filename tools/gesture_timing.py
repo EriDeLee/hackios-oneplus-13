@@ -41,7 +41,7 @@ def join_snapshots(snapshots):
     IDs, absolute time and deltas, then let capture validate continuity.
     """
     merged = []
-    prefix_stages = None
+    prefix_records = None
     for lines in snapshots:
         if not merged:
             merged = list(lines)
@@ -56,24 +56,27 @@ def join_snapshots(snapshots):
                    if (match := TRANSFER.search(line)) and match[1] == anchor]
         if len(overlap) != 1:
             raise ValueError("ambiguous or missing snapshot overlap")
-        # R72: the newest stage record appeared spliced onto a line in
-        # the loader's boot prefix, before the first transfer of the run.
-        # Its completion postdated the snapshot's *last* transfer. Only
-        # trim that misplaced suffix if an overlapping capture supplies
-        # the exact same eight fields in the tail after the anchor.
-        if prefix_stages is None:
+        # R72 and R74: a new stage or transfer batch was spliced onto
+        # an unrelated line in the first snapshot's boot prefix. Its
+        # timestamp is later than the last transfer in that snapshot.
+        # Trim only if a later tail contains the exact same record.
+        if prefix_records is None:
             last_us = sum(map(int, anchor.split()[4:]))
-            prefix_stages = {}
+            prefix_records = {}
             for i, line in enumerate(merged[:position]):
-                stage = STAGES.search(line)
-                if stage and stage.start() and int(stage[1].split()[6]) > last_us:
-                    prefix_stages.setdefault(stage[1], (i, stage.start()))
+                record = STAGES.search(line) or TRANSFER.search(line)
+                if not record or not record.start():
+                    continue
+                fields = record[1].split()
+                index = 6 if record.re is STAGES else 4
+                if len(fields) > index and int(fields[index]) > last_us:
+                    prefix_records.setdefault((record.re, record[1]), (i, record.start()))
         tail = lines[overlap[0] + 1:]
-        if prefix_stages:
+        if prefix_records:
             for line in tail:
-                stage = STAGES.search(line)
-                if stage and stage[1] in prefix_stages:
-                    i, start = prefix_stages.pop(stage[1])
+                record = STAGES.search(line) or TRANSFER.search(line)
+                if record and (record.re, record[1]) in prefix_records:
+                    i, start = prefix_records.pop((record.re, record[1]))
                     merged[i] = merged[i][:start]
         # The trailer of a live read can end halfway through a contact
         # record. Use only its fully captured copy from the next snapshot.

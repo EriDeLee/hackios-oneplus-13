@@ -121,6 +121,18 @@ class TimingTests(unittest.TestCase):
                 list(slow_frames(join_snapshots([first, bad]), touches))
         self.assertEqual(join_snapshots([first, [anchor]]), first)
 
+    def test_spliced_future_batch_does_not_inflate_or_hide_missing_frames(self):
+        lines = self.sample()
+        first = ["date prefix" + lines[4], *lines[:4]]
+        joined = join_snapshots([first, lines[1:]])
+        self.assertEqual(joined, ["date prefix", *lines])
+        self.assertEqual(capture(joined, 7, "desk-six"), capture(lines, 7, "desk-six"))
+        for late in (lines[1:4] + lines[5:],
+                     lines[1:4] + [lines[4].replace("16667", "16668")] + lines[5:],
+                     lines[1:5] + lines[4:]):
+            with self.assertRaises(ValueError):
+                capture(join_snapshots([first, late]), 7, "desk-six")
+
     def test_first_completion_cuts_off_idle_and_work_before_down(self):
         touches = [Touch(100_000, 120_000, (108_000,)), Touch(200_000, 250_000, ()),
                    Touch(400_000, 800_000, (686_210, 702_880))]
