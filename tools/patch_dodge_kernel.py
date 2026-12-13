@@ -999,6 +999,61 @@ def patch_display_pipeline(iokit: Path, repo_root: Path) -> None:
 \tbool inline_draw = fThreads <= 1 || fDiff ||""")
 
 
+def patch_interactive_clocks(bsd: Path) -> None:
+    """Use the existing governor wake, never change clocks from an input handler."""
+    hfi = bsd / "dev/adreno8/adreno8_hfi.c"
+    replace_once(hfi, "uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;",
+                 """extern bool platform_is_dodge(void);
+uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
+static bool dodge_preparing_gx;""")
+    replace_once(hfi.with_name("adreno8.c"),
+                 '\tPE_parse_boot_argn("adreno8_touch_ms", &adreno8_touch_ms, sizeof(adreno8_touch_ms));',
+                 '''\textern bool platform_is_dodge(void);
+\tif (!PE_parse_boot_argn("adreno8_touch_ms", &adreno8_touch_ms, sizeof(adreno8_touch_ms)) &&
+\t    platform_is_dodge()) adreno8_touch_ms = 800;''')
+    replace_once(hfi, "\t\tif (!interactive_boost || adreno8_speed_now > 1 || adreno8_speed_limit == 1) {",
+                 """\t\t/* A touch can also arrive between 100 ms samples while GX
+\t\t * sits at an intermediate gear. Do not accelerate thermal recovery. */
+\t\tbool early = platform_is_dodge() && touch_boost && adreno8_speed_limit == adreno8_speed_asked &&
+\t\t    adreno8_speed_now < adreno8_speed_limit;
+\t\tif (!interactive_boost || (adreno8_speed_now > 1 && !early) || adreno8_speed_limit == 1) {""")
+    replace_once(hfi, '\tif (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US)) {',
+                 '''\t/* Yield a speculative raise or a nonthermal downshift to
+\t * outstanding work instead of draining the ring under gGPULock. */
+\tbool optional = platform_is_dodge() && adreno8_speed_limit >= adreno8_speed_now &&
+\t    (dodge_preparing_gx || want < adreno8_speed_now);
+\tif (!adreno8_context_drained("GPU speed", optional ? 0 : SPEED_DRAIN_US)) {''')
+    replace_once(hfi, "\tif (adreno8_speed_now <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {",
+                 """\t/* The touch interrupt already woke the CPU governor. It calls
+\t * here only after a successful try-lock on a live GPU. Use that
+\t * opportunity before the first compositing command arrives. */
+\tif (platform_is_dodge() && touched && touched <= now && adreno8_speed_ticked &&
+\t    adreno8_speed_ticked <= now && adreno8_speed_now < adreno8_speed_limit &&
+\t    adreno8_speed_limit == adreno8_speed_asked && adreno8_speed_asked > 1) {
+\t\tuint64_t age;
+\t\tabsolutetime_to_nanoseconds(now - touched, &age);
+\t\tif (age < 50000000ull) {
+\t\t\tuint32_t before = adreno8_speed_now;
+\t\t\tdodge_preparing_gx = true;
+\t\t\tadreno8_speed_tick();
+\t\t\tdodge_preparing_gx = false;
+\t\t\tif (adreno8_speed_now > before) {
+\t\t\t\tstatic unsigned raised;
+\t\t\t\tif (raised++ < 12) printf("dodge: touch GX %u -> %u MHz at %llu us\\n",
+\t\t\t\t    adreno8_gx_hz[before] / 1000000, adreno8_gx_hz[adreno8_speed_now] / 1000000,
+\t\t\t\t    (unsigned long long)(age / 1000));
+\t\t\t}
+\t\t\treturn;
+\t\t}
+\t}
+\tif (adreno8_speed_now <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {""")
+    # Keep the touch floor through the spring animation. perf_want still
+    # clamps every tick to the sensor-based cap and the configured ceiling.
+    cpu = bsd / "dev/annibale/annibale_cpufreq.c"
+    replace_once(cpu, "#define BOOST_MS                300",
+                 "#define BOOST_MS                (platform_is_dodge() ? 550 : 300)")
+
+
 def patch_direct_display(iokit: Path, repo_root: Path) -> None:
     for name in ("DodgeScanout.inc", "DodgeRetirement.inc"):
         shutil.copy2(repo_root / "kernel/files/iokit/Kernel" / name, iokit / name)
@@ -2165,6 +2220,7 @@ annibale_camera_init(void)
 \t\t}
 \t\treturn;
 \t}""")
+    patch_interactive_clocks(xfiles / "bsd")
     patch_radio(kdir, repo_root)
     if len(sys.argv) >= 4:
         patch_power(kdir, Path(sys.argv[3]))

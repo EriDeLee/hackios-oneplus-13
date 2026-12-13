@@ -2006,6 +2006,8 @@ def build_helper_vtree(
         label = "org.hakios.dodge.gestures"
         job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-gestures"], "RunAtLoad": True,
                "UserName": "mobile", "StandardErrorPath": "/dev/console"}
+        if b"touch-worst-us" in data:
+            job["ProcessType"] = "Interactive"
         # R31/R32: launchd treats LONGIDLE_EXIT as an idle reclamation
         # even with conditional KeepAlive. Run the finite job once.
         job_dicts[label + ".plist"] = job

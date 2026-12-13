@@ -202,21 +202,31 @@ timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
 	int x = (int)x0, y = (int)y0;
 	uint64_t start = mach_absolute_time();
 	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
+	uint64_t worst = 0;
 	bool ok = true;
-	for (unsigned t = 8; ; t += 8) {
-		if (t > ms) t = ms;
-		uint64_t due = start + (uint64_t)t * 1000000ull * tb.denom / tb.numer;
-		if (mach_wait_until(due) != KERN_SUCCESS) { ok = false; break; }
-		x = (int)x0 + ((int)x1 - (int)x0) * (int)t / (int)ms;
-		y = (int)y0 + ((int)y1 - (int)y0) * (int)t / (int)ms;
+	uint64_t total = (uint64_t)ms * 1000;
+	for (uint64_t t = 8000; ; ) {
+		if (t > total) t = total;
+		uint64_t due = start + t * 1000 * tb.denom / tb.numer;
+		if (mach_absolute_time() < due && mach_wait_until(due) != KERN_SUCCESS) { ok = false; break; }
+		uint64_t elapsed = (mach_absolute_time() - start) * tb.numer / tb.denom / 1000;
+		if (elapsed > t && elapsed - t > worst) worst = elapsed - t;
+		if (worst > 120000) { ok = false; break; }
+		/* Never replay a burst of obsolete moves after being descheduled. */
+		uint64_t at = elapsed > t ? elapsed : t;
+		if (at > total) at = total;
+		x = (int)x0 + (int)(((int64_t)x1 - x0) * (int64_t)at / (int64_t)total);
+		y = (int)y0 + (int)(((int64_t)y1 - y0) * (int64_t)at / (int64_t)total);
 		if (!send_one(ANNIBALE_TOUCH_MOVE, 0, x, y)) { ok = false; break; }
-		if (t == ms) break;
+		if (at == total) break;
+		t = (at / 8000 + 1) * 8000;
 	}
 	bool released = send_one(ANNIBALE_TOUCH_UP, 0, x, y);
 	uint64_t end = mach_absolute_time();
 	note("down-us", (unsigned)(start * tb.numer / tb.denom / 1000));
 	note("up-us", (unsigned)(end * tb.numer / tb.denom / 1000));
-	return ok && released;
+	note("touch-worst-us", (unsigned)worst);
+	return ok && released && (end - start) * tb.numer / tb.denom / 1000 <= total + 120000;
 }
 
 static bool
@@ -272,6 +282,8 @@ run(const char *name)
 	if (!strcmp(name, "desk-six") || !strcmp(name, "library-six") ||
 	    !strcmp(name, "control-eight") || !strcmp(name, "notices-eight")) return scene(name);
 	if (!strcmp(name, "library-next")) return timed_swipe(55705, 36044, 9830, 36044, 250);
+	if (!strcmp(name, "library-cancel")) return tap(326, 71);
+	if (!strcmp(name, "edit-done")) return tap(321, 24);
 	if (!strcmp(name, "wifi-row-one")) return tap(117, 427);
 	if (!strcmp(name, "wifi-row-two")) return tap(117, 480);
 	if (!strcmp(name, "glide")) return glide();
