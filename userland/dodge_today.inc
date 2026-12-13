@@ -185,21 +185,12 @@ stack_list(id<DodgeWidgetStack> stack)
 
 @protocol DodgeWidgetHost <NSObject>
 - (BOOL)_hasScene;
-- (id)_scene;
-- (NSUInteger)visibility;
-- (void)prewarmContent;
 - (void)performBatchUpdate:(void (^)(void))action;
 @end
 
 @protocol DodgeWidgetContainer <NSObject>
 - (id<DodgeWidgetHost>)_widgetHostViewController;
-- (BOOL)isViewLoaded;
-- (BOOL)isBlockedForScreenTimeExpiration;
-- (NSUInteger)userVisibilityStatus;
 @end
-
-static NSMapTable *launch_scenes;
-static bool can_prime_scenes;
 
 /* 23G90 SBIconListView's visibility block has encoding
  * v32@?0@"SBIconView"8Q16^B24. It synchronously updates content (pause
@@ -238,9 +229,6 @@ grid_enumeration(id<DodgeTodayList> list, SEL cmd, GridVisitor visit)
 			visit(icon, index, stop);
 			return;
 		}
-		id scene = [launch_scenes objectForKey:host];
-		if (scene && [host _scene] == scene) note_once(SceneReuse, "Today scene reused after prewarm");
-		if (scene) [launch_scenes removeObjectForKey:host];
 		WidgetTimes *times = widget_times;
 		double start = times ? CACurrentMediaTime() : 0;
 		[host performBatchUpdate:^{ visit(icon, index, stop); }];
@@ -830,57 +818,6 @@ static bool launch_attempted;
 static NSHashTable *home_managers;
 static unsigned visibility_generation;
 
-/* R76's first reveal spent 28 ms setting presentation modes, with no batches.
- * Chrono's prewarmContent creates a background scene only when absent.
- * Recheck the original hidden list after the startup stacks have settled.
- * This one-shot task retains no manager, view, widget or scene. */
-static void
-prime_widget_scenes(unsigned generation)
-{
-	if (!can_prime_scenes || generation != home_generation || !ready) return;
-	id<DodgeHomeManager> manager = [home_managers anyObject];
-	id<DodgeTodayList> list = [launch_list anyObject];
-	if (!manager || !list || ![manager isRootFolderContentVisible] || [manager isEditing] ||
-	    [manager isRootFolderScrolling] || [manager isShowingOrTransitioningToLeadingCustomView] ||
-	    [manager isShowingModalInteraction]) return;
-	id<DodgeToday> owner = [today_owners objectForKey:list];
-	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
-	if (!home_sidebar(owner) || [manager leadingTodayViewController] != owner || [owner rootIconListView] != list ||
-	    [owner listModel] != [list model] || [list isEditing] || ticket.count != 2 ||
-	    [list cellVisibility] != 1 || [list visibleGridCellIndexes].count ||
-	    [list prefetchedGridCellIndexes] != ticket.firstObject || [list numberOfDisplayedIconViews] > 8) return;
-	GridEnumerationAction enumerate = (GridEnumerationAction)original[GridEnumeration];
-	__block unsigned seen = 0, eligible = 0, existing = 0, created = 0;
-	enumerate(list, sel_registerName("enumerateIconViewsUsingBlock:"),
-	    ^(id<DodgeControlIcon> icon, NSUInteger index, BOOL *stop) {
-		(void)index;
-		if (seen >= 8 || generation != home_generation || [launch_list anyObject] != list ||
-		    objc_getAssociatedObject(list, &today_key) != ticket) {
-			*stop = YES;
-			return;
-		}
-		seen++;
-		id<DodgeWidgetContainer> child = attached_widget(list, icon);
-		if (![child isViewLoaded] || [child userVisibilityStatus] != 1 ||
-		    [child isBlockedForScreenTimeExpiration]) return;
-		id<DodgeWidgetHost> host = [child _widgetHostViewController];
-		if (![host isKindOfClass:objc_lookUpClass("SBHWidgetViewController")] || [host visibility] != 0) return;
-		eligible++;
-		if ([host _hasScene]) { existing++; return; }
-		[host prewarmContent];
-		id scene = [host _scene];
-		if (scene && [host visibility] == 0) {
-			if (!launch_scenes) launch_scenes = [[NSMapTable weakToWeakObjectsMapTable] retain];
-			[launch_scenes setObject:scene forKey:host];
-			created++;
-		}
-	});
-	char line[108];
-	snprintf(line, sizeof(line), "Today scene prewarm %u icons %u hidden %u existing %u created",
-	    seen, eligible, existing, created);
-	note_once(ScenePrime, line);
-}
-
 /* R73: covering Home with Notification Center retired the adjacent
  * grid. Wait for a settled foreground Home, coalescing short reveals.
  * Only restore the hidden second grid, never replay the Today boot. */
@@ -978,12 +915,6 @@ prime_home(id<DodgeHomeManager> manager, id root)
 	char line[96];
 	snprintf(line, sizeof(line), "Today launch prefetched %lu cells", (unsigned long)count);
 	note_once(HomePrefetch, line);
-	if (can_prime_scenes) {
-		unsigned generation = home_generation;
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 14LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			prime_widget_scenes(generation);
-		});
-	}
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		release_launch_rows();
 	});
@@ -1019,7 +950,6 @@ home_leaving(id<DodgeHomeManager> manager, SEL cmd, id root)
 	if ([NSThread isMainThread] && [manager rootFolderController] == root) {
 		home_generation++;
 		[home_managers removeAllObjects];
-		[launch_scenes removeAllObjects];
 		release_launch_rows();
 		release_home_grids();
 	}
@@ -1326,11 +1256,4 @@ install_today(void)
 	if (original[HomeGridUpdate] && original[HomeEntering] && can_bridge && can_prime_pair)
 		install(HomeVisibility, "SBRootFolderView", false, "setContentVisibility:",
 		    "v24@0:8Q16", (IMP)home_visibility);
-	can_prime_scenes = original[HomeVisibility] && original[GridEnumeration] && original[GridContent] &&
-	    today_method(child, @selector(isViewLoaded), "B16@0:8") &&
-	    today_method(child, @selector(userVisibilityStatus), "Q16@0:8") &&
-	    today_method(child, @selector(isBlockedForScreenTimeExpiration), "B16@0:8") &&
-	    today_method(host, @selector(visibility), "Q16@0:8") &&
-	    today_method(host, @selector(_scene), "@16@0:8") &&
-	    today_method(host, @selector(prewarmContent), "v16@0:8");
 }

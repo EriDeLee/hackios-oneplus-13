@@ -54,7 +54,7 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     HomeBoundary, HomeGridDrop, ControlShape, ControlHeld, ControlReused, ControlExpired,
     HomeRest, HomeVisibility, HomeReprimed, ProfileMode, ProfileStatus, ProfilePause,
     ProfilePanel, ProfilePages, ProfileModule, ProfileOverlay, ProfileHost, ProfileCover,
-    GridEnumeration, TodayBatch, HomeBatch, ScenePrime, SceneReuse,
+    GridEnumeration, TodayBatch, HomeBatch,
     ProfileActive, ProfileAnimation, ProfilePanelState, ProfileCoverSetup, ProfileAppearance, ProfileGesture, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;

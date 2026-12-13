@@ -479,6 +479,99 @@ texture_can_purge(""")
            "   clear_bound_attachments(pipe, draw, &fb, render->dodge_unused_second && fragment_cso == render->fs_cso);")
 
 
+def bind_used_colors(air: Path):
+    """Keep both Metal attachments owned, but bind only the active output to Gallium."""
+    private = air / "air_metal_resource_private.h"
+    state = air / "air_metal_state.inc"
+    draw = air / "air_metal_render_draw.inc"
+    clear = air / "air_metal_clear.inc"
+    change(private, "   struct pipe_framebuffer_state fb;", """   struct pipe_framebuffer_state fb;
+   bool dodge_single_bound;""")
+    change(private, "   bool software;", "   bool software, dodge_window_server;")
+    change(air / "air_metal.c", "   device->software = software;", """   device->software = software;
+   device->dodge_window_server = !software && getprogname() && !strcmp(getprogname(), "backboardd");""")
+    change(air / "air_metal_reflect_vertex.inc", "   bool dodge_unused_second;",
+           "   bool dodge_unused_second, dodge_primary_output;")
+    change(air / "air_metal_render_create.inc", "   out.vertex_attribute_count = render->vstate.count;",
+           """   out.vertex_attribute_count = render->vstate.count;
+   /* A masked target alone says nothing about dual-source blending.
+    * Require a single first-color output in both AIR and NIR. */
+   if (device->dodge_window_server && render->dodge_unused_second &&
+       render->finfo.num_render_targets == 1 && !out.fragment_writes_depth &&
+       !shape->depth_format && !shape->stencil_format && shape->sample_count <= 1 &&
+       shape->color_format[0] == 80 && !shape->color_blend[1].blending_enabled) {
+      const struct rwa_color_blend *first = &shape->color_blend[0];
+      unsigned outputs = 0;
+      bool single = first->source_rgb_blend_factor < 15 && first->destination_rgb_blend_factor < 15 &&
+                    first->source_alpha_blend_factor < 15 && first->destination_alpha_blend_factor < 15;
+      nir_foreach_shader_out_variable(var, fs) {
+         if (var->data.location != FRAG_RESULT_DATA0 || var->data.index) single = false;
+         outputs++;
+      }
+      render->dodge_primary_output = single && outputs == 1;
+   }""")
+    change(clear, "/* Render-pass clears run without a pipeline or shader bindings. */", r"""/* Only the unused private FP16 auxiliary attachment may disappear
+ * from the physical layout. Keep the logical framebuffer intact for
+ * shape checks, state comparisons, surface accounting and teardown. */
+static bool
+dodge_primary_layout(struct rwa_device *device, const struct rwa_draw *draw,
+                     const struct pipe_framebuffer_state *fb)
+{
+   if (!device->dodge_window_server || fb->nr_cbufs != 2 || draw->color_count != 2 ||
+       fb->samples != 1 || draw->depth || fb->zsbuf.texture || draw->clear_depth || draw->clear_stencil ||
+       (draw->resolve && (draw->resolve[0] || draw->resolve[1])) ||
+       (draw->discard & 0x200u) || !draw->color[0] || !draw->color[1]) return false;
+   const struct rwa_texture *second = draw->color[1];
+   if (!second->dodge_needs_zero || second->imported || second->storage_owner ||
+       second->chroma || second->backing || second->device != device ||
+       draw->color[0]->device != device || draw->color[0]->res == second->res ||
+       fb->cbufs[0].format != PIPE_FORMAT_B8G8R8A8_UNORM ||
+       fb->cbufs[1].format != PIPE_FORMAT_R16G16B16A16_FLOAT) return false;
+   for (unsigned i = 0; i < 2; i++) {
+      const struct pipe_surface *surface = &fb->cbufs[i];
+      const struct pipe_resource *r = surface->texture;
+      if (!r || draw->color[i]->res != r || surface->format != r->format ||
+          r->target != PIPE_TEXTURE_2D || r->nr_samples > 1 || surface->nr_samples ||
+          surface->first_layer || surface->last_layer || surface->level ||
+          r->width0 != fb->width || r->height0 != fb->height ||
+          r->array_size != 1 || r->depth0 != 1 || r->last_level) return false;
+   }
+   return true;
+}
+
+/* Render-pass clears run without a pipeline or shader bindings. */""")
+    change(clear, "   state_framebuffer(device, &fb);",
+           "   state_framebuffer(device, &fb, mask == 1 && dodge_primary_layout(device, draw, &fb));")
+    change(draw, "   state_framebuffer(device, &fb);", """   state_framebuffer(device, &fb, render->dodge_primary_output && fragment_cso == render->fs_cso &&
+                     dodge_primary_layout(device, draw, &fb));""")
+    change(state, "state_framebuffer(struct rwa_device *device, const struct pipe_framebuffer_state *fb)",
+           "state_framebuffer(struct rwa_device *device, const struct pipe_framebuffer_state *fb, bool primary)")
+    # A later draw can use the second target. Take the same barrier and
+    # unbind path as any other framebuffer change, then stay wide until
+    # either attachment changes. Never narrow in the middle of a wide pass.
+    change(state, """   if (b->fb_set && util_framebuffer_state_equal(&b->fb, fb))
+      return;""", """   bool same = b->fb_set && util_framebuffer_state_equal(&b->fb, fb);
+   if (same && (!b->dodge_single_bound || primary))
+      return;""")
+    change(state, """   device->pipe->set_framebuffer_state(device->pipe, fb);
+   util_copy_framebuffer_state(&b->fb, fb);""", r"""   if (primary) {
+      struct pipe_framebuffer_state one = *fb;
+      one.nr_cbufs = 1;
+      one.cbufs[1] = (struct pipe_surface){0};
+      device->pipe->set_framebuffer_state(device->pipe, &one);
+   } else {
+      device->pipe->set_framebuffer_state(device->pipe, fb);
+   }
+   if (device->dodge_window_server && (primary || same)) {
+      static unsigned binds, widened;
+      if (same) widened++;
+      if (primary && (++binds & 2047u) == 1)
+         printf("dodge: AIR primary layout %u widened %u at %ux%u\n", binds, widened, fb->width, fb->height);
+   }
+   b->dodge_single_bound = primary;
+   util_copy_framebuffer_state(&b->fb, fb);""")
+
+
 def patch_air(air: Path):
     fold_initial_clear(air)
     bind = air / "air_metal_bind.inc"
@@ -585,7 +678,8 @@ dodge_release_constants(const struct rwa_bound *bound)
            """      if (device->software || !device->pipe->texture_barrier)
          device->pipe->flush(device->pipe, NULL, 0);
    }
-   device->pipe->set_framebuffer_state(device->pipe, fb);""")
+    device->pipe->set_framebuffer_state(device->pipe, fb);""")
+    bind_used_colors(air)
 
 
 def track_tile_inputs(fd: Path):
