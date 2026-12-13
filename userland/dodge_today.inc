@@ -69,14 +69,58 @@ grid_area(id list)
 	return controls && [list isKindOfClass:controls] ? "control" : NULL;
 }
 
+/* Measure the native work synchronously nested in one visibility
+ * change. Do not infer it from the next display completion. */
+typedef struct { double mode, status, pause; } WidgetTimes;
+static WidgetTimes *widget_times;
+
+static void
+profile_widget(unsigned slot, id obj, SEL cmd, NSUInteger value)
+{
+	WidgetTimes *times = [NSThread isMainThread] ? widget_times : NULL;
+	double start = times ? CACurrentMediaTime() : 0;
+	if (slot == ProfileMode) ((void (*)(id, SEL, NSInteger))original[slot])(obj, cmd, (NSInteger)value);
+	else ((void (*)(id, SEL, NSUInteger))original[slot])(obj, cmd, value);
+	if (times) {
+		double elapsed = CACurrentMediaTime() - start;
+		if (slot == ProfileMode) times->mode += elapsed;
+		else if (slot == ProfileStatus) times->status += elapsed;
+		else times->pause += elapsed;
+	}
+}
+
+static void profile_mode(id obj, SEL cmd, NSInteger mode) { profile_widget(ProfileMode, obj, cmd, mode); }
+static void profile_status(id obj, SEL cmd, NSUInteger status) { profile_widget(ProfileStatus, obj, cmd, status); }
+static void profile_pause(id obj, SEL cmd, NSUInteger reasons) { profile_widget(ProfilePause, obj, cmd, reasons); }
+
 static void
 profile_content(id<DodgeTodayList> list, SEL cmd, NSUInteger state)
 {
 	const char *area = [NSThread isMainThread] ? grid_area(list) : NULL;
-	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
-	double start = area ? CACurrentMediaTime() : 0;
-	((void (*)(id, SEL, NSUInteger))original[ProfileContent])(list, cmd, state);
-	if (area) grid_sample("content", area, start, state, count, [list numberOfDisplayedIconViews]);
+	typedef void (*Content)(id, SEL, NSUInteger);
+	Content update = (Content)original[ProfileContent];
+	if (!area) {
+		update(list, cmd, state);
+		return;
+	}
+	long count = [list numberOfDisplayedIconViews];
+	WidgetTimes local = {0}, *previous = widget_times;
+	double start = CACurrentMediaTime();
+	widget_times = &local;
+	@try {
+		update(list, cmd, state);
+	} @finally {
+		widget_times = previous;
+	}
+	grid_sample("content", area, start, state, count, [list numberOfDisplayedIconViews]);
+	static unsigned reports;
+	if (reports < 128 && (local.mode || local.status || local.pause)) {
+		reports++;
+		char line[132];
+		snprintf(line, sizeof(line), "dodge: widgets %s at %.0f state %lu mode %.0f status %.0f pause %.0f",
+		    area, start * 1e6, (unsigned long)state, local.mode * 1e6, local.status * 1e6, local.pause * 1e6);
+		sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
+	}
 }
 
 static bool
@@ -302,6 +346,7 @@ today_update(id<DodgeToday> controller, SEL cmd, id<DodgeTodayList> list)
 - (NSUInteger)contentVisibility;
 - (NSInteger)currentPageIndex;
 - (NSInteger)firstIconPageIndex;
+- (id<DodgeToday>)customViewControllerForPageAtIndex:(NSInteger)page;
 - (NSArray *)iconListViews;
 @end
 
@@ -362,9 +407,18 @@ home_list_active(id<DodgeTodayList> list)
 
 /* The current page can already refer to Today when the folder asks
  * to hide the second Home grid. R68 recorded 39 removals of 19 views.
- * Bridge only an existing allocation on that registered second grid.
- * Do not extend either the visible range or the set of eligible lists. */
-static bool can_bridge;
+ * R69 also lost the first grid at rest on Today. Bridge existing
+ * allocations only, without extending the visible range. */
+static bool can_bridge, can_rest;
+static bool
+resting_on_today(id<DodgeHomePages> root, NSInteger page, NSInteger first)
+{
+	if (!can_rest || first < 0 || page != first - 1 ||
+	    ([root contentVisibility] != 0 && [root contentVisibility] != 3)) return false;
+	id<DodgeToday> owner = [root customViewControllerForPageAtIndex:page];
+	return [owner isKindOfClass:objc_lookUpClass("SBHTodayViewController")] && home_sidebar(owner);
+}
+
 static bool
 home_boundary(id<DodgeTodayList> list, NSInteger mode)
 {
@@ -372,11 +426,14 @@ home_boundary(id<DodgeTodayList> list, NSInteger mode)
 	if (!can_bridge || !root || !ready || [root isVertical] || [root isEditing] || [root isRotating] ||
 	    [list isEditing] || ![list model] || ![list numberOfDisplayedIconViews]) return false;
 	NSArray *pages = [root iconListViews];
-	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 || pages[1] != list) return false;
+	if (![pages isKindOfClass:[NSArray class]] || pages.count < 2 ||
+	    (pages[0] != list && pages[1] != list)) return false;
 	NSInteger page = [root currentPageIndex], first = [root firstIconPageIndex];
-	if (first < 0 || page < first - 1 || page > first || ![root isScrolling]) return false;
+	if (first < 0 || page < first - 1 || page > first) return false;
+	if ((pages[0] == list || ![root isScrolling]) && !resting_on_today(root, page, first)) return false;
 	if (mode == 2) return [list contentVisibility] == 2;
-	return mode == 0 && [home_grids objectForKey:list] == [list prefetchedGridCellIndexes];
+	NSIndexSet *held = [home_grids objectForKey:list];
+	return mode == 0 && held && held == [list prefetchedGridCellIndexes];
 }
 
 static bool
@@ -415,8 +472,13 @@ home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *vi
 		if (!home_grids) home_grids = [[NSMapTable weakToStrongObjectsMapTable] retain];
 		[home_grids setObject:pending forKey:list];
 		note_once(HomeGridHeld, "Home adjacent grid prefetched");
-		if (boundary && [list numberOfDisplayedIconViews])
-			note_once(HomeBoundary, "Home held second grid across Today");
+		if (boundary && [list numberOfDisplayedIconViews]) {
+			id<DodgeHomePages> root = [home_roots objectForKey:list];
+			NSArray *pages = [root iconListViews];
+			if (pages.firstObject == list) note_once(HomeRest, "Home retained first grid under Today");
+			else if (pages.count >= 2 && pages[1] == list)
+				note_once(HomeBoundary, "Home held second grid across Today");
+		}
 	} else {
 		[home_grids removeObjectForKey:list];
 		if (accepted && held && shown.count) note_once(HomeGridReused, "Home adjacent grid reactivated");
@@ -533,7 +595,7 @@ control_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visi
 static bool can_prime_pair;
 
 static void
-prime_home_pair(id<DodgeRootController> controller)
+prime_home_pair(id<DodgeRootController> controller, bool returning)
 {
 	if (!can_prime_pair || !original[HomeGridUpdate] ||
 	    ![controller isKindOfClass:objc_lookUpClass("SBRootFolderController")] || ![controller isViewLoaded]) return;
@@ -552,6 +614,8 @@ prime_home_pair(id<DodgeRootController> controller)
 		snprintf(line, sizeof(line), "Home primed adjacent page %lu views",
 		    (unsigned long)[next numberOfDisplayedIconViews]);
 		note_once(HomeGridPrimed, line);
+		if (returning && [next numberOfDisplayedIconViews])
+			note_once(HomeReprimed, "Home restored adjacent grid after occlusion");
 	}
 }
 
@@ -677,6 +741,39 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
  * settles. No presentation or appearance callbacks and no Cover Sheet. */
 static unsigned home_generation;
 static bool launch_attempted;
+static NSHashTable *home_managers;
+static unsigned visibility_generation;
+
+/* R73: covering Home with Notification Center retired the adjacent
+ * grid. Wait for a settled foreground Home, coalescing short reveals.
+ * Only restore the hidden second grid, never replay the Today boot. */
+static void
+schedule_home_return(void)
+{
+	unsigned visibility = ++visibility_generation, generation = home_generation;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		if (visibility != visibility_generation || generation != home_generation || !ready) return;
+		id<DodgeHomeManager> manager = [home_managers anyObject];
+		if (![manager isRootFolderContentVisible] || [manager isEditing] || [manager isRootFolderScrolling] ||
+		    [manager isShowingOrTransitioningToLeadingCustomView] || [manager isShowingModalInteraction]) return;
+		id<DodgeRootController> controller = [manager rootFolderController];
+		if (![controller isKindOfClass:objc_lookUpClass("SBRootFolderController")] ||
+		    ![controller isViewLoaded]) return;
+		id<DodgeHomePages> root = [controller rootFolderView];
+		if ([root isKindOfClass:objc_lookUpClass("SBRootFolderView")] && [root contentVisibility] == 0 &&
+		    ![root isScrolling]) prime_home_pair(controller, true);
+	});
+}
+
+static void
+home_visibility(id<DodgeHomePages> root, SEL cmd, NSUInteger state)
+{
+	bool observe = [NSThread isMainThread] && ready && launch_attempted && [root contentVisibility] != state;
+	((void (*)(id, SEL, NSUInteger))original[HomeVisibility])(root, cmd, state);
+	if (!observe) return;
+	if (!state && [root contentVisibility] == 0) schedule_home_return();
+	else visibility_generation++;
+}
 
 static void
 release_launch_rows(void)
@@ -704,7 +801,7 @@ prime_home(id<DodgeHomeManager> manager, id root)
 		note_once(HomeSkipped, "Today launch skipped busy Home");
 		return;
 	}
-	prime_home_pair(root);
+	prime_home_pair(root, false);
 	id<DodgeToday> today = [manager leadingTodayViewController];
 	if (![today isKindOfClass:objc_lookUpClass("SBHTodayViewController")] ||
 	    [today location] != 1 || [today isEditing] || ![today listModel]) {
@@ -753,7 +850,14 @@ static void
 home_entering(id<DodgeHomeManager> manager, SEL cmd, id root)
 {
 	((TodayUpdateAction)original[HomeEntering])(manager, cmd, root);
-	if (![NSThread isMainThread] || launch_attempted || !root || [manager rootFolderController] != root) return;
+	if (![NSThread isMainThread] || !root || [manager rootFolderController] != root) return;
+	if (original[HomeVisibility]) {
+		if (!home_managers) home_managers = [[NSHashTable weakObjectsHashTable] retain];
+		[home_managers removeAllObjects];
+		[home_managers addObject:manager];
+		if (launch_attempted) schedule_home_return();
+	}
+	if (launch_attempted) return;
 	unsigned generation = ++home_generation;
 	note_once(HomeEntering, "Today launch scheduled");
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -771,6 +875,7 @@ home_leaving(id<DodgeHomeManager> manager, SEL cmd, id root)
 	((TodayUpdateAction)original[HomeLeaving])(manager, cmd, root);
 	if ([NSThread isMainThread] && [manager rootFolderController] == root) {
 		home_generation++;
+		[home_managers removeAllObjects];
 		release_launch_rows();
 		release_home_grids();
 	}
@@ -782,6 +887,91 @@ today_method(Class cls, SEL sel, const char *encoding)
 	Method method = class_getInstanceMethod(cls, sel);
 	const char *type = method ? method_getTypeEncoding(method) : NULL;
 	return type && !strcmp(type, encoding);
+}
+
+/* Only on the bounded motion profile. Activation walks the folder's
+ * displayed views. Count the callbacks that reach a prefetched page. */
+typedef struct { unsigned count, hidden; double total, held; } ModuleTimes;
+static ModuleTimes *module_times;
+
+static void
+profile_module(UIViewController *module, SEL cmd)
+{
+	ModuleTimes *times = [NSThread isMainThread] ? module_times : NULL;
+	bool held = false;
+	if (times) {
+		for (UIView *v = module.viewIfLoaded; v; v = v.superview) {
+			NSArray *ticket = [control_grids objectForKey:v];
+			if (ticket && control_owns((id)v, ticket)) { held = true; break; }
+		}
+	}
+	double start = times ? CACurrentMediaTime() : 0;
+	((TodayAction)original[ProfileModule])(module, cmd);
+	if (times) {
+		double elapsed = CACurrentMediaTime() - start;
+		times->count++;
+		times->total += elapsed;
+		if (held) { times->hidden++; times->held += elapsed; }
+	}
+}
+
+static void
+profile_pages(id pages, SEL cmd)
+{
+	TodayAction activate = (TodayAction)original[ProfilePages];
+	static unsigned reports;
+	if (![NSThread isMainThread] || reports >= 64) {
+		activate(pages, cmd);
+		return;
+	}
+	reports++;
+	ModuleTimes local = {0}, *previous = module_times;
+	double start = CACurrentMediaTime();
+	module_times = &local;
+	@try {
+		activate(pages, cmd);
+	} @finally {
+		module_times = previous;
+	}
+	char line[144];
+	snprintf(line, sizeof(line), "dodge: modules at %.0f us %.0f calls %u cost %.0f held %u cost %.0f",
+	    start * 1e6, (CACurrentMediaTime() - start) * 1e6, local.count, local.total * 1e6,
+	    local.hidden, local.held * 1e6);
+	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
+}
+
+static id
+profile_panel(id panel, SEL cmd, BOOL animated, BOOL interactive)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	id result = ((id (*)(id, SEL, BOOL, BOOL))original[ProfilePanel])(panel, cmd, animated, interactive);
+	if (start) grid_sample("begin", "control", start, interactive, 0, 0);
+	return result;
+}
+
+static id
+profile_overlay(id overlay, SEL cmd)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	id result = ((id (*)(id, SEL))original[ProfileOverlay])(overlay, cmd);
+	if (start) grid_sample("overlay", "control", start, 0, 0, 0);
+	return result;
+}
+
+static void
+profile_host(id host, SEL cmd)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	((TodayAction)original[ProfileHost])(host, cmd);
+	if (start) grid_sample("host", "control", start, 0, 0, 0);
+}
+
+static void
+profile_cover(id manager, SEL cmd, BOOL gesture)
+{
+	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
+	((StackAppearance)original[ProfileCover])(manager, cmd, gesture);
+	if (start) grid_sample("prepare", "cover", start, gesture, 0, 0);
 }
 
 /* Let the native root folder retain the first two icon grids. Its own
@@ -800,6 +990,20 @@ home_pages(id<DodgeHomePages> folder, SEL cmd)
 static void
 install_today(void)
 {
+	if (profile_grids) {
+		install(ProfilePanel, "CCUIMainViewController", false, "_beginPresentationAnimated:interactive:",
+		    "@24@0:8B16B20", (IMP)profile_panel);
+		install(ProfileOverlay, "CCUIOverlayStatusBarPresentationProvider", false, "prepareForPresentation",
+		    "@16@0:8", (IMP)profile_overlay);
+		install(ProfilePages, "CCUIPagingViewController", false, "willBecomeActive", "v16@0:8", (IMP)profile_pages);
+		Class module = objc_lookUpClass("CCUIContentModuleContainerViewController");
+		if (!original[ProfileModule] && module && today_method(module, @selector(viewIfLoaded), "@16@0:8"))
+			install(ProfileModule, "CCUIContentModuleContainerViewController", false, "willBecomeActive",
+			    "v16@0:8", (IMP)profile_module);
+		install(ProfileHost, "SBControlCenterController", false, "_willPresent", "v16@0:8", (IMP)profile_host);
+		install(ProfileCover, "SBCoverSheetPresentationManager", false, "_prepareForPresentationTransitionForUserGesture:",
+		    "v20@0:8B16", (IMP)profile_cover);
+	}
 	if (!original[HomePages]) {
 		Class root = objc_lookUpClass("SBRootFolderView");
 		if (root && today_method(root, @selector(isVertical), "B16@0:8") &&
@@ -869,6 +1073,7 @@ install_today(void)
 	bool view_count = today_method(list, @selector(numberOfDisplayedIconViews), "Q16@0:8");
 	bool inspect_list = view_count && today_method(list, @selector(contentVisibility), "Q16@0:8");
 	can_bridge = inspect_list && today_method(root, @selector(isScrolling), "B16@0:8");
+	can_rest = can_bridge && today_method(root, @selector(customViewControllerForPageAtIndex:), "@24@0:8q16");
 	Class icon = objc_lookUpClass("SBIconView");
 	can_hold_controls = inspect_list && icon &&
 	    today_method(list, @selector(displayedIconViewForIcon:), "@24@0:8@16") &&
@@ -880,6 +1085,9 @@ install_today(void)
 	if (!view_count) profile_grids = false;
 	if (profile_grids) {
 		install(ProfileContent, "SBIconListView", false, "setContentVisibility:", "v24@0:8Q16", (IMP)profile_content);
+		install(ProfileMode, "SBHWidgetStackViewController", false, "setPresentationMode:", "v24@0:8q16", (IMP)profile_mode);
+		install(ProfileStatus, "SBHWidgetStackViewController", false, "setUserVisibilityStatus:", "v24@0:8Q16", (IMP)profile_status);
+		install(ProfilePause, "SBHWidgetStackViewController", false, "setPauseReasons:", "v24@0:8Q16", (IMP)profile_pause);
 		if (original[StackKeep])
 			install(ProfileStack, "SBHWidgetStackViewController", false, "_updateWidgetViewsWithAnimationUpdateMode:",
 			    "v24@0:8q16", (IMP)profile_stack);
@@ -891,4 +1099,7 @@ install_today(void)
 	    today_method(root, @selector(iconListViews), "@16@0:8"))
 		install(HomeGridUpdate, "SBRootFolderView", false, "updateIconListIndexAndVisibility:",
 		    "v20@0:8B16", (IMP)home_grid_update);
+	if (original[HomeGridUpdate] && original[HomeEntering] && can_bridge && can_prime_pair)
+		install(HomeVisibility, "SBRootFolderView", false, "setContentVisibility:",
+		    "v24@0:8Q16", (IMP)home_visibility);
 }
