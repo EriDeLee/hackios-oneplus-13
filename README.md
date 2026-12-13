@@ -205,22 +205,22 @@ and the BGRA swap was 1440×3168 → 1440×3168. The artwork catalog ends at 3×
 The new `libdodge-display.dylib` asks for the available logo, calendar and
 clock-face artwork at 3× while preserving the 4× layout.
 
-### Single camera hole and volume controls (pending device verification)
+### Single camera hole and volume controls
 
 R13 used the iPhone's dynamic split layout. A SpringBoard scene could
 still draw a capsule over the first icon row even with the kernel mask
-empty. The new helper uses the stock OxygenOS `.402` centre cutout
-reservation (76×160 pixels, 19×40 points at 4×) for both SpringBoard and
-UIKit. It selects the fixed status bar and requests banners for activities.
-Check `dodge-display:` for `system single hole`, `app single hole` and
-`no island scene`.
+empty. Starting with R19, SpringBoard creates its aperture scene, then
+suppresses it once the main workspace exists. The helper shifts the
+portrait status row down 10 points on the 360-point layout. Check
+`dodge-display:` for `system single hole`, `app single hole` and
+`aperture suppressed after workspace`.
 
 R13 delivered both volume keys to backboardd but lacked the audio service
 and plug-in. The new helper installs `AnnibaleAudio.driver` at the target
 of the existing HAL symlink and registers `com.apple.audiomxd` on demand.
 Check `annibale: audio: the speaker is with the HAL` and
-`annibale-audio: the volume:` while pressing the buttons. Physical speaker
-output still needs a OnePlus audio backend.
+`annibale-audio: the volume:` while pressing the buttons. For output on the
+phone, use the [OnePlus stereo profile](#stereo-playback-trial).
 
 With an older `--userland-dist`, extract the `display-audio-only` artifact
 separately and pass `--display-audio-dir PATH` to `tools/build_images.py`
@@ -459,13 +459,24 @@ pool and skipped commands that predated the helper process.
 | R19 | 2,516 | 30.192455 | 83.33 |
 | R20 | 2,565 | 30.130633 | 85.13 |
 | R23 | 2,285 | 30.084560 | 75.95 |
+| R24 | 2,404 | 30.190935 | 79.63 |
 
 R19 and R20 used protected copies at 1440×3168. R23 passed the splash
 transfer and restore test on the empty CB3 bank and presented every frame
 in this sample by direct scanout. Across all seven interior windows R23
-confirmed 2,581 direct frames and reported zero failed transfers. The
-120 Hz panel test measures the link. The lower frame rate and extra pauses
-in R23 leave more work on pacing.
+confirmed 2,581 direct frames and reported zero failed transfers.
+
+R25 raised the presenter and retirement threads to priority 92. Both
+40-swipe runs contained five whole windows. Over the same first five
+windows R24 averaged 79.10 FPS. R25 delivered 2,833 frames in 25.067238 s
+(113.02 FPS) and 2,836 in 25.085067 s (113.06 FPS). 96.6% of the
+intervals in each run were under 10 ms. Neither run had a transfer failure.
+The 120 Hz panel test measures the link, not sustained iOS frame rate.
+
+For a RAM test, pass `--gesture-test` to both the helper builder and the
+direct-display payload builder. The test helper accepts `pages` for the
+comparison above or `glide` for 40 seconds of continuous contact. Keep
+these measurements separate: `pages` includes the time between swipes.
 
 Build `macos-only` with Wi-Fi enabled. Use the matching kernel and graphics
 artifacts together. Keep board files, cache records and the generated helper
@@ -549,8 +560,11 @@ stock ODM as the camera modules. The Awinic driver comes from the
 with the [OnePlus changes](https://github.com/wuxianlin/hakios_devices_dodge/blob/a13be6fe2fc40fbb902229fea040fef010f9b9d7/patches/kernel-common.patch).
 The driver shares the battery's GLINK session and maps a separate read-only
 PCM buffer for LPASS. It requires an acknowledged silent period before
-configuring the two amplifiers. Check the iOS volume events, the DMA
-completion count and the amplifier state before testing audible output.
+configuring the two amplifiers. On R25 both chips returned ID `0x2308`
+and reported clock lock. With an active iOS playback session the mixer
+delivered 2.02 s of non-silent audio. Both amplifiers entered playback
+and returned to standby. The final count was 818 completed periods out
+of 818 submitted, including silence. A listening check is still needed.
 
 ### Camera bring-up
 

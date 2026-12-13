@@ -584,6 +584,20 @@ def patch_wifi(kdir: Path):
 
 def patch_qmi(kdir: Path):
     qmi = kdir / "xnu-deps/build/ath12k/src/ath12k/qmi.c"
+    # Linux does not populate the optional range, so its original table
+    # omits the member description. Enabling TLV 1f without it made the
+    # XNU encoder return EINVAL before a single byte reached WLFW (R26).
+    anchor = "static const struct qmi_elem_info qmi_wlanfw_host_cap_req_msg_v01_ei[] = {"
+    change(qmi, anchor, """static const struct qmi_elem_info dodge_host_range_ei[] = {
+\t{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(u64),
+\t  .array_type = NO_ARRAY, .offset = offsetof(struct qmi_wlanfw_host_ddr_range, start) },
+\t{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(u64),
+\t  .array_type = NO_ARRAY, .offset = offsetof(struct qmi_wlanfw_host_ddr_range, size) },
+\t{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+};
+
+""" + anchor)
+    change(qmi, "ddr_range),\n\t},", "ddr_range),\n\t\t.ei_array = dodge_host_range_ei,\n\t},")
     change(qmi, "\tret = ath12k_host_cap_parse_mlo(ab, &req);\n\tif (ret < 0)\n\t\tgoto out;",
            """\tret = ath12k_host_cap_parse_mlo(ab, &req);
 \tif (ret < 0)

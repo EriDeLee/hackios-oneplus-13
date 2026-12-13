@@ -256,8 +256,16 @@ def main_control(tree: dict, paths: dict, route: dict) -> dict:
     active = strings(node["pinctrl-names"]).index("cam_default")
     mclk_pin, reset_pin = (paths[h] for h in cells(node[f"pinctrl-{active}"]))
     mux = tree[mclk_pin + "/mux"]
+    pad = tree[mclk_pin + "/config"]
+    mclk = tree[paths[clk]]
+    require(strings(mclk["compatible"])[0] in ("qcom,sun-cambistmclkcc", "qcom,sun-cambistmclkcc-v2") and
+            cells(mclk["reg"]) == (0x1760000, 0x6000) and
+            strings(mclk["clock-names"]) == ["bi_tcxo", "sleep_clk", "iface"] and
+            link(mclk, "vdd_mx-supply") == link(tree[camcc], "vdd_mx-supply"),
+            "unexpected MCLK controller or shared MX supply")
     require(route["mclk"] == dict(controller=mclk_pin.rsplit("/", 1)[0], pin=90, flags=0) and
             text(mux, "pins") == "gpio90" and text(mux, "function") == "cam_mclk" and
+            text(pad, "pins") == "gpio90" and one(pad, "drive-strength") == 4 and "bias-disable" in pad and
             route["reset"] == dict(controller=pmic, pin=5, flags=0), "main clock/reset pin mismatch")
     reset = pmic_output(reset_pin, 5)
 
@@ -303,7 +311,8 @@ def main_control(tree: dict, paths: dict, route: dict) -> dict:
             dict(cam_vana=None, cam_v_custom2="ldob14", cam_v_custom1="ldom6",
                  cam_vdig="ldom2", cam_vio="ldom5", cam_vaf="ldom7"), "main supply routing")
     return dict(bus=route["bus"], standard_timing=timing, cci_clocks=clocks,
-                mclk=dict(controller=paths[clk], index=index, frequency=route["mclk_hz"], gpio=90),
+                mclk=dict(controller=paths[clk], index=index, frequency=route["mclk_hz"], gpio=90,
+                          drive_ma=one(pad, "drive-strength"), supply=link(mclk, "vdd_mx-supply")),
                 reset=reset, rails=rails, shared_domain=dict(path=domain, parents=votes),
                 phy=route["phy"], phy_base=route["phy_base"])
 
