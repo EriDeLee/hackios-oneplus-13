@@ -61,6 +61,56 @@ def index_render_cache(driver: Path):
            "\t\t\tmine = e;\n\t\t\tdodge_pipe_unlink(e);\n\t\t\trw_pipes_idle--;")
 
 
+def scene_prewarm(driver: Path):
+    """Replay the UI interaction tail before the already busy startup prefix."""
+    file = driver / "annibalemetal_prewarm.inc"
+    # R60's first publication had 108 SpringBoard records and 13 widget
+    # records. The 14 and 60 added during motion are at the other end of
+    # the files. Do not hard-code counts or rewrite the append-only files.
+    change(file, "static void *\nrw_prewarm_thread(void *arg)", r"""static unsigned
+dodge_replay_order(const char *client, const uint8_t *bytes, size_t size, uint32_t *offsets)
+{
+	if (!client || (strcmp(client, "SpringBoard") && strcmp(client, "WidgetRenderer_Default")) ||
+	    size > (16u << 20) || size < sizeof(struct rw_harvest_header)) return 0;
+	unsigned count = 0;
+	size_t at = sizeof(struct rw_harvest_header);
+	while (at < size) {
+		if (count >= RW_HARVEST_MAX_RECORDS || size - at < RW_HARVEST_FIXED + 4 ||
+		    rw_harvest_u32(bytes + at) != RW_HARVEST_REC_MAGIC) return 0;
+		uint32_t length = rw_harvest_u32(bytes + at + 4);
+		if (length < RW_HARVEST_FIXED + 4 || length > size - at ||
+		    rw_harvest_fnv1a(bytes + at, length - 4) != rw_harvest_u32(bytes + at + length - 4))
+			return 0;
+		offsets[count++] = (uint32_t)at;
+		at += length;
+	}
+	return count;
+}
+
+static void *
+rw_prewarm_thread(void *arg)""")
+    change(file, """\t\twhile ((size_t)(end - at) >= RW_HARVEST_FIXED + 4) {
+\t\t\tstruct rw_harvest_rec rec;""", r"""		uint32_t offsets[RW_HARVEST_MAX_RECORDS];
+		unsigned pending = dodge_replay_order(getprogname(), bytes, (size_t)size, offsets);
+		bool scene_first = pending != 0;
+		if (scene_first) rw_print("dodge: scene-first Metal replay %u records\n", pending);
+		while (scene_first ? pending != 0 : (size_t)(end - at) >= RW_HARVEST_FIXED + 4) {
+			if (scene_first) at = bytes + offsets[--pending];
+			struct rw_harvest_rec rec;""")
+    # A foreground build owns its key. Skip ahead rather than spending
+    # the utility worker's time waiting for a result it will not use.
+    change(file, "\t\t\tif (!rw_pipe_inflight_enter(job->device, key)) {", r"""			bool claimed = scene_first ? rw_pipe_inflight_try_enter(job->device, key)
+			    : rw_pipe_inflight_enter(job->device, key);
+			if (!claimed) {""")
+    change(file, "\t\t\tstruct rwa_render_info info = { 0 };", r"""			if (scene_first && rw_pipe_present(job->device, key)) {
+				rw_pipe_inflight_leave(job->device, key);
+				cached++;
+				rw_harvest_free_rec(&rec);
+				continue;
+			}
+			struct rwa_render_info info = { 0 };""")
+
+
 def compact_work(driver: Path):
     command = driver / "annibalemetal_commandbuffer.inc"
     submit = driver / "annibalemetal_commandbuffer_submit.inc"
@@ -551,6 +601,7 @@ def patch(driver: Path) -> None:
     file.write_text(text, encoding="utf-8")
     fast_submit(driver)
     index_render_cache(driver)
+    scene_prewarm(driver)
     compact_work(driver)
 
 

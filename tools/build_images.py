@@ -1792,6 +1792,7 @@ def build_helper_vtree(
         v_put_bytes(root, "etc/rc.jobs", rc_jobs.read_bytes().replace(b"\r\n", b"\n"), mode=0o644)
     v_put_bytes(root, "etc/motd", b"Darwin on OnePlus 13 (dodge) Phase 1 RAM-boot\n", mode=0o644)
     skeleton = _generate_var_skel(os_vol, userland_dir)
+    seeds = {}
     if pipeline_cache:
         if pipeline_cache.stat().st_size > 16 << 20:
             raise ValueError("pipeline cache exceeds the loader outbox")
@@ -2053,7 +2054,9 @@ def build_helper_vtree(
         v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if collect_ui_pipelines and (not cache_tool.is_file() or b"dodge: staged UI pipelines" not in cache_tool.read_bytes()):
         raise ValueError("UI pipeline export needs an updated dodge-cache helper")
-    if cache_tool.is_file():
+    # A replay boot has the complete UI packet already. Do not relaunch
+    # the background exporter every minute unless explicitly training.
+    if cache_tool.is_file() and (len(seeds) <= 1 or collect_ui_pipelines):
         v_put_host_file(root, "bin/dodge-cache", cache_tool, mode=0o755)
         label = "org.hakios.dodge.pipeline-cache"
         job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-cache"], "StartInterval": 60,
