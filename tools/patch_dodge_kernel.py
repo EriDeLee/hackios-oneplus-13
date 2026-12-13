@@ -297,11 +297,56 @@ dodgeTargetCapacity(uint64_t bytes, bool displayClient)
 \treturn (bytes + step - 1) & ~(step - 1);
 }
 
+/* In a blur sweep, smaller targets come back just before the next
+ * upswing. Evicting by age alone drops the only backing large enough
+ * for the return trip. Group sizes within the existing 25% fit test.
+ * These are eviction preferences, never allocation or match rules. */
+static unsigned
+dodgeTargetBand(uint64_t size)
+{
+\tif (size < DODGE_LARGE_TARGET || size > (36ull << 20)) return 7;
+\tif (size <= (10ull << 20)) return 0;
+\tif (size <= (25ull << 19)) return 1;
+\tif (size <= (31ull << 19)) return 2;
+\tif (size <= (19ull << 20)) return 3;
+\tif (size <= (47ull << 19)) return 4;
+\tif (size <= (29ull << 20)) return 5;
+\treturn 6;
+}
+
 /* Display-only counters, protected by gGPULock. */
 static struct {
 \tuint32_t hits, made, rounded, exact_retry;
+\tuint32_t hit_band[8], new_band[8], redirected, low_budget;
 \tuint64_t extra, slowest, making, allocated, peak_budget;
 } dodgeTargets;
+
+/* Prefer evicting a redundant capacity, oldest first. Keep up to
+ * two of the largest members per band while there is room. The seven
+ * maxima total 145.5 MiB. The caller still enforces all byte, entry
+ * and teardown limits and always has the original victim as fallback. */
+static gpu_kept *
+dodgeRedundantTarget(gpu_kept *pool, uint32_t flags, uint64_t budget)
+{
+\tgpu_kept *best[7][2] = {};
+\tgpu_kept *oldest = NULL;
+\tunsigned copies = budget >= (320ull << 20) ? 2 : 1;
+\tfor (unsigned i = 0; i < GPU_KEPT; i++) {
+\t\tgpu_kept *k = &pool[i];
+\t\tif (!k->memory || k->flags != flags) continue;
+\t\tunsigned band = dodgeTargetBand(k->size);
+\t\tif (band >= 7) continue;
+\t\tfor (unsigned n = 0; k && n < copies; n++) {
+\t\t\tgpu_kept *prior = best[band][n];
+\t\t\tif (!prior || k->size > prior->size || (k->size == prior->size && k->since > prior->since)) {
+\t\t\t\tbest[band][n] = k;
+\t\t\t\tk = prior;
+\t\t\t}
+\t\t}
+\t\tif (k && (!oldest || k->since < oldest->since)) oldest = k;
+\t}
+\treturn oldest;
+}
 
 static void
 dodgeTargetReport(void)
@@ -317,6 +362,10 @@ dodgeTargetReport(void)
 \tIOLog("dodge: target churn %llu MiB created in %llu us, peak return budget %llu MiB\\n",
 \t    (unsigned long long)(dodgeTargets.allocated >> 20), (unsigned long long)(ns / 1000),
 \t    (unsigned long long)(dodgeTargets.peak_budget >> 20));
+\tconst uint32_t *h = dodgeTargets.hit_band, *m = dodgeTargets.new_band;
+\tIOLog("dodge: target bands hits %u/%u/%u/%u/%u/%u/%u/%u new %u/%u/%u/%u/%u/%u/%u/%u "
+\t    "redirected %u low budget %u\\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+\t    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], dodgeTargets.redirected, dodgeTargets.low_budget);
 \tdodgeTargets = {};
 }""",
     )
@@ -326,6 +375,20 @@ dodgeTargetReport(void)
 \tif (gGPUKeep == 0 || size > budget || size > GPU_KEPT_BYTES / 4 ||""")
     replace_once(memory, "\t\tif (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {",
                  "\t\tif (place != NULL && fKeptBytes + size <= budget) {")
+    replace_once(memory, "\t\tvictim = victim != NULL ? victim : oldest;",
+                 """\t\tvictim = victim != NULL ? victim : oldest;
+\t\tif (fDodgeDisplayClient && place && size >= DODGE_LARGE_TARGET) {
+\t\t\tif (budget < (160ull << 20)) {
+\t\t\t\tdodgeTargets.low_budget++;
+\t\t\t} else if (victim && victim->flags == flags && dodgeTargetBand(victim->size) < 7 &&
+\t\t\t    dodgeTargetBand(size) < 7) {
+\t\t\t\tgpu_kept *extra = dodgeRedundantTarget(fKept, flags, budget);
+\t\t\t\tif (extra && extra != victim) {
+\t\t\t\t\tvictim = extra;
+\t\t\t\t\tdodgeTargets.redirected++;
+\t\t\t\t}
+\t\t\t}
+\t\t}""")
     replace_once(
         memory,
         "\tstruct gpu_kept * found = NULL;\n\tuint64_t old;",
@@ -359,7 +422,10 @@ dodgeTargetReport(void)
                  "k->memory != NULL && began > k->since && began - k->since > old && expired < GPU_EXPIRE_BUDGET")
     replace_once(memory, "\t\t\tgGPUStat.given_again++;",
                  """\t\t\tgGPUStat.given_again++;
-\t\t\tif (fDodgeDisplayClient && size >= DODGE_LARGE_TARGET) dodgeTargets.hits++;""")
+\t\t\tif (fDodgeDisplayClient && size >= DODGE_LARGE_TARGET) {
+\t\t\t\tdodgeTargets.hits++;
+\t\t\t\tdodgeTargets.hit_band[dodgeTargetBand(size)]++;
+\t\t\t}""")
     # Only after a cache miss, before the old allocation path drops
     # gGPULock and flushes garbage. Do not wait on in-flight work or move
     # an object into another client. Drop at most one bounded batch.
@@ -428,6 +494,7 @@ dodgeTargetReport(void)
 \t\tif (fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET) {
 \t\t\tuint64_t cost = mach_absolute_time() - began;
 \t\t\tdodgeTargets.made++;
+\t\t\tdodgeTargets.new_band[dodgeTargetBand(requested)]++;
 \t\t\tdodgeTargets.rounded += size != requested;
 \t\t\tdodgeTargets.exact_retry += size != capacity;
 \t\t\tdodgeTargets.extra += size - requested;

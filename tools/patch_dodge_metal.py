@@ -525,6 +525,59 @@ texture_can_purge(""")
            "   clear_bound_attachments(pipe, draw, &fb, render->dodge_unused_second && fragment_cso == render->fs_cso);")
 
 
+def plan_color_runs(driver: Path):
+    """Veto a narrow start if the same commit already contains a wider draw."""
+    # This is an optional, read-only query on the retained compiled pipeline.
+    # A second output can be *read* even if its write mask is zero.
+    mesa = driver / "annibalemetal_mesa.inc"
+    change(mesa, "\tvoid (*render_destroy)(struct rwa_render *);",
+           "\tbool (*dodge_primary)(const struct rwa_render *);\n\tvoid (*render_destroy)(struct rwa_render *);")
+    change(mesa, '\t*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");',
+           '''\t*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
+\t*(void **)&mesa.dodge_primary = dlsym(mesa.handle, "rwa_dodge_primary");''')
+    # Low eight bits are the Metal load actions, the next eight are the
+    # explicit clears. Bit 16 is a veto only; the public ABI stays identical.
+    change(driver / "annibalemetal.m", "struct rwa_draw {",
+           "#define RWA_KEEP_PAIR (1u << 16)\nstruct rwa_draw {")
+    change(driver / "annibalemetal_work_private.h", "\tBOOL clears;",
+           "\tBOOL clears;\n\tBOOL dodgePair;  /* scheduling hint, written only under rw_commit_lock */")
+    command = driver / "annibalemetal_commandbuffer.inc"
+    change(command, "#define RW_TRACE_COMMITS 16", """#define RW_TRACE_COMMITS 16
+
+/* The first work can be a pass clear. Bind the original pair there
+ * instead of cutting a batch and loading it again on the first fetch.
+ * No inference across copies, events, dispatches or attachment changes. */
+static inline AnnibaleMetalWork *
+dodge_pair_step(AnnibaleMetalWork *first, AnnibaleMetalWork *item)
+{
+\tbool clear = item->copyKind == RW_COPY_CLEAR;
+\tif ((!clear && (item->copyKind != RW_COPY_NONE || !item->render)) ||
+\t    item->colorCount != 2 || !item->color[0] || !item->color[1] || item->depth)
+\t\treturn NULL;
+\tif (!first || first->color[0] != item->color[0] || first->color[1] != item->color[1])
+\t\tfirst = item;
+\tif (!first->dodgePair && (item->resolve[0] || item->resolve[1] ||
+\t    item->clearsDepth || item->clearsStencil || (item->discards & 0x200u) ||
+\t    (!clear && !mesa.dodge_primary([item->render render]))))
+\t\tfirst->dodgePair = YES;
+\treturn first;
+}""")
+    submit = driver / "annibalemetal_commandbuffer_submit.inc"
+    change(submit, "\tstatic BOOL dodge_all, dodge_deferred;",
+           "\tstatic BOOL dodge_all, dodge_deferred, dodge_plan;")
+    change(submit, '\t\tconst char *setting = getenv("DODGE_PRESENT_SYNC");',
+           '''\t\tconst char *setting = getenv("DODGE_PRESENT_SYNC");
+\t\tconst char *client = getprogname();
+\t\tdodge_plan = client && !strcmp(client, "backboardd") && mesa.dodge_primary != NULL;''')
+    change(submit, "\tfor (AnnibaleMetalWork *mark in _work) {",
+           """\tAnnibaleMetalWork *dodge_first = nil;
+\tfor (AnnibaleMetalWork *mark in _work) {
+\t\tif (dodge_plan) dodge_first = dodge_pair_step(dodge_first, mark);""")
+    for path in (command, driver / "annibalemetal_blit.inc"):
+        change(path, ".discard = work->discards,",
+               ".discard = work->discards | (work->dodgePair ? RWA_KEEP_PAIR : 0),")
+
+
 def bind_used_colors(air: Path):
     """Keep both Metal attachments owned, but bind only the active output to Gallium."""
     private = air / "air_metal_resource_private.h"
@@ -558,7 +611,19 @@ def bind_used_colors(air: Path):
       }
       render->dodge_primary_output = single && outputs == 1;
    }""")
-    change(clear, "/* Render-pass clears run without a pipeline or shader bindings. */", r"""/* Only the unused private FP16 auxiliary attachment may disappear
+    change(clear, "/* Render-pass clears run without a pipeline or shader bindings. */", r"""/* The driver can request the ordinary two-target binding, never force
+ * a narrow one. Keep the independent runtime shader and surface checks. */
+#define RWA_KEEP_PAIR (1u << 16)
+__attribute__((visibility("default")))
+bool rwa_dodge_primary(const struct rwa_render *render);
+
+bool
+rwa_dodge_primary(const struct rwa_render *render)
+{
+   return render && render->dodge_primary_output;
+}
+
+/* Only the unused private FP16 auxiliary attachment may disappear
  * from the physical layout. Keep the logical framebuffer intact for
  * shape checks, state comparisons, surface accounting and teardown. */
 static bool
@@ -587,6 +652,14 @@ dodge_primary_layout(struct rwa_device *device, const struct rwa_draw *draw,
           surface->first_layer || surface->last_layer || surface->level ||
           r->width0 != fb->width || r->height0 != fb->height ||
           r->array_size != 1 || r->depth0 != 1 || r->last_level) return false;
+   }
+   if (draw->discard & RWA_KEEP_PAIR) {
+      if (device->dodge_layout_profile) {
+         static unsigned pairs;
+         if ((++pairs & 1023u) == 1)
+            printf("dodge: AIR planned pairs %u at %ux%u\n", pairs, fb->width, fb->height);
+      }
+      return false;
    }
    return true;
 }
@@ -987,6 +1060,7 @@ def patch(driver: Path) -> None:
             raise RuntimeError("unexpected Metal flush path")
         text = text.replace(anchor, anchor + extra)
     file.write_text(text, encoding="utf-8")
+    plan_color_runs(driver)
     fast_submit(driver)
     index_render_cache(driver)
     scene_prewarm(driver)

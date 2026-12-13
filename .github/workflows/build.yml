@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['tools/patch_dodge_metal.py']
   workflow_dispatch:
     inputs:
       image:
@@ -243,8 +246,11 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R84 ')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -377,7 +383,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -396,7 +402,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -518,6 +524,7 @@ jobs:
             grep -aq "dodge_timing" "$kernel"
             grep -aq "dodge: touch GX" "$kernel"
             grep -aq "dodge: target churn " "$kernel"
+            grep -aq "dodge: target bands hits " "$kernel"
             grep -aq "peak return budget" "$kernel"
             grep -aq "dodge: GPU leaf" "$kernel"
             grep -aq "dodge: GPU recovery failed" "$kernel"
@@ -694,6 +701,7 @@ jobs:
               grep -aq "dodge: Metal interactive completion and compact bindings" "$metal"
               grep -aq "dodge: Metal UI producer completion" "$metal"
               grep -aq "dodge: scene-first Metal replay" "$metal"
+              grep -aq "rwa_dodge_primary" "$metal"
               grep -aq "indexed render cache" "$metal"
             done
 
@@ -729,6 +737,8 @@ jobs:
             grep -aq 'dodge: AIR untouched FP16 still pending' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR primary layout' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR native 8192' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR planned pairs' "$dist/libannibaleair.dylib"
+            nm -gU "$dist/libannibaleair.dylib" | grep ' _rwa_dodge_primary$'
             if grep -aq 'dodge: native single-output sysmem' "$dist/libannibaleair.dylib"; then exit 1; fi
             cp "$tree/air-build-record.json" "$dist/"
 
@@ -775,7 +785,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -785,7 +795,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log
