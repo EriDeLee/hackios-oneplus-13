@@ -426,23 +426,107 @@ dodge_release_constants(const struct rwa_bound *bound)
    device->pipe->set_framebuffer_state(device->pipe, fb);""")
 
 
+def track_tile_inputs(fd: Path):
+    """Prove which color attachments a completed A830 batch can leave in memory."""
+    # fd6_image reserves descriptors for ALL the attachments on any fetch.
+    # The lowered texture operand, not the number of descriptors, identifies
+    # the attachment this shader actually reads. Accumulate every fetch in
+    # the variant's serialized fragment state. Dynamic indices veto both.
+    ir3 = fd.parents[2] / "freedreno/ir3"
+    change(ir3 / "ir3_shader.h", "         enum gl_frag_depth_layout depth_layout;\n      } fs;",
+           """         enum gl_frag_depth_layout depth_layout;
+         uint8_t dodge_fb_reads;
+      } fs;""")
+    compiler = ir3 / "ir3_compiler_nir.c"
+    change(compiler, """         nir_src tex_src = tex->src[base_index].src;
+
+         if (nir_src_is_const(tex_src)) {
+            texture = create_immed_typed(b,""", """         nir_src tex_src = tex->src[base_index].src;
+
+         if (nir_src_is_const(tex_src)) {
+            uint64_t target = nir_src_as_uint(tex_src);
+            ctx->so->fs.dodge_fb_reads |= target < 2 ? (1u << target) : 3u;
+            texture = create_immed_typed(b,""")
+    change(compiler, """            texture = create_immed_typed(
+               b, ctx->compiler->options.bindless_fb_read_slot, TYPE_U32);""",
+           """            ctx->so->fs.dodge_fb_reads = 3;
+            texture = create_immed_typed(
+               b, ctx->compiler->options.bindless_fb_read_slot, TYPE_U32);""")
+    change(compiler, "         /* Otherwise append a sampler to be patched into the texture",
+           """         ctx->so->fs.dodge_fb_reads = 3;
+         /* Otherwise append a sampler to be patched into the texture""")
+    change(fd / "freedreno_batch.h", "   bool prev_draw_read_fb;", """   bool prev_draw_read_fb;
+   unsigned dodge_masked_draws[2], dodge_known_draws, dodge_reads;""")
+    draw = fd / "freedreno_draw.c"
+    if "if (!cbuf_written(ctx, i)) {" not in draw.read_text(encoding="utf-8"):
+        raise RuntimeError("expected the upstream per-attachment write mask patch")
+    change(draw, "   batch->num_draws++;\n   batch->subpass->num_draws++;", """   batch->num_draws++;
+   batch->subpass->num_draws++;
+   if (batch->framebuffer.nr_cbufs == 2) {
+      for (unsigned i = 0; i < 2; i++)
+         batch->dodge_masked_draws[i] += !cbuf_written(ctx, i);
+   }""")
+    # Count the actual variant for every draw, including when it did not
+    # change. An aborted draw cannot contribute positive evidence.
+    change(fd / "a6xx/fd6_draw.cc", "   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;", """   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
+   if (CHIP == A8XX && ctx->batch->framebuffer.nr_cbufs == 2) {
+      unsigned reads = emit.fs->fs.dodge_fb_reads;
+      if (emit.fs->fb_read == (reads != 0) && emit.fs->fb_read == emit.fs->fs.uses_fbfetch_output) {
+         ctx->batch->dodge_known_draws++;
+         ctx->batch->dodge_reads |= reads;
+      }
+   }""")
+    change(fd / "a6xx/fd6_gmem.cc", """prepare_tile_setup(struct fd_batch *batch)
+{
+   if (batch->restore) {""", """prepare_tile_setup(struct fd_batch *batch)
+{
+   /* Do not alter stores, fetch descriptors, barriers or ownership.
+    * A missing resolve bit alone does not rule out a prior write. */
+   const struct pipe_framebuffer_state *fb = &batch->framebuffer;
+   const bool fetch = batch->dodge_reads != 0;
+   if (CHIP == A8XX && batch->num_draws && batch->dodge_known_draws == batch->num_draws &&
+       batch->dodge_reads < 3 && fetch == !!(batch->gmem_reason & FD_GMEM_FB_READ) &&
+       fetch == !!fd_patch_num_elements(&batch->fb_read_patches) &&
+       fb->nr_cbufs == 2 && fb->samples == 1 && !fb->zsbuf.texture &&
+       !fb->cbufs[0].nr_samples && !fb->cbufs[1].nr_samples &&
+       fb->cbufs[0].texture && fb->cbufs[1].texture &&
+       fb->cbufs[0].texture != fb->cbufs[1].texture &&
+       fd_resource(fb->cbufs[0].texture)->bo != fd_resource(fb->cbufs[1].texture)->bo &&
+       fb->cbufs[0].texture->nr_samples <= 1 && fb->cbufs[1].texture->nr_samples <= 1 &&
+       (fb->cbufs[0].format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+        fb->cbufs[0].format == PIPE_FORMAT_R16G16B16A16_FLOAT ||
+        fb->cbufs[0].format == PIPE_FORMAT_R16G16_UINT) &&
+       fb->cbufs[1].format == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      for (unsigned i = 0; i < 2; i++) {
+         const unsigned bit = PIPE_CLEAR_COLOR0 << i;
+         if (!(batch->restore & bit) || (batch->dodge_reads & (1u << i)) ||
+             batch->dodge_masked_draws[i] != batch->num_draws ||
+             ((batch->resolve | batch->cleared) & bit) ||
+             !(batch->resolve & (PIPE_CLEAR_COLOR0 << (1u - i)))) continue;
+         batch->restore &= ~bit;
+         static unsigned reported;
+         const unsigned flag = 1u << (i + 2u * fetch);
+         if (!(__atomic_load_n(&reported, __ATOMIC_RELAXED) & flag) &&
+             !(__atomic_fetch_or(&reported, flag, __ATOMIC_RELAXED) & flag)) {
+            if (i)
+               printf("dodge: skipped unused FP16 tile load %ux%u reads %u\\n",
+                      fb->width, fb->height, batch->dodge_reads);
+            else
+               printf("dodge: skipped masked color0 tile load %ux%u reads %u\\n",
+                      fb->width, fb->height, batch->dodge_reads);
+         }
+      }
+   }
+   if (batch->restore) {""")
+
+
 def patch_freedreno(fd: Path):
     """Choose the A830 render path only after the last draw in a batch."""
     barrier = (fd / "a6xx/fd6_barrier.cc").read_text(encoding="utf-8")
     sampler = barrier.split("if (flags & PIPE_TEXTURE_BARRIER_SAMPLER) {", 1)[1].split("\n   }", 1)[0]
     if "pctx->flush(pctx, NULL, 0);\n      return;" not in sampler:
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
-    draw = fd / "freedreno_draw.c"
-    if "if (!cbuf_written(ctx, i)) {" not in draw.read_text(encoding="utf-8"):
-        raise RuntimeError("expected the upstream per-attachment write mask patch")
-    # A resolve bit can also disappear through a later invalidation. Require
-    # positive evidence from every draw in this batch, not just the last.
-    change(fd / "freedreno_batch.h", "   bool prev_draw_read_fb;",
-           "   bool prev_draw_read_fb;\n   unsigned dodge_masked_draws;")
-    change(draw, "   batch->num_draws++;\n   batch->subpass->num_draws++;", """   batch->num_draws++;
-   batch->subpass->num_draws++;
-   if (batch->framebuffer.nr_cbufs == 2 && !cbuf_written(ctx, 1))
-      batch->dodge_masked_draws++;""")
+    track_tile_inputs(fd)
     # R55's expanded sysmem path increased GPU wait on the Today turn.
     # Keep the standard tuner. Elide an identical vertex fetch descriptor
     # only when the driver already tracks this resource in this draw batch.
@@ -458,30 +542,6 @@ def patch_freedreno(fd: Path):
        !(ctx->dirty & (FD_DIRTY_VTXSTATE | FD_DIRTY_VTXBUF)) &&
        !needs_dirty_resource(ctx, vb[0].buffer.resource, false))
       return;""")
-    change(fd / "a6xx/fd6_gmem.cc", """prepare_tile_setup(struct fd_batch *batch)
-{
-   if (batch->restore) {""", """prepare_tile_setup(struct fd_batch *batch)
-{
-   /* Keep resource hazard tracking and all resolves. Only the redundant
-    * system-to-tile load goes away. A framebuffer fetch by ANY fragment
-    * program still requires its old pixels, regardless of write masks. */
-   const unsigned aux = PIPE_CLEAR_COLOR0 << 1;
-   const struct pipe_framebuffer_state *fb = &batch->framebuffer;
-   if (CHIP == A8XX && (batch->restore & aux) && batch->num_draws &&
-       batch->dodge_masked_draws == batch->num_draws &&
-       !((batch->resolve | batch->cleared) & aux) && !(batch->gmem_reason & FD_GMEM_FB_READ) &&
-       !fd_patch_num_elements(&batch->fb_read_patches) &&
-       fb->nr_cbufs == 2 && fb->samples <= 1 && !fb->zsbuf.texture &&
-       fb->cbufs[0].texture && fb->cbufs[1].texture &&
-       fb->cbufs[0].texture != fb->cbufs[1].texture &&
-       fb->cbufs[1].format == PIPE_FORMAT_R16G16B16A16_FLOAT) {
-      batch->restore &= ~aux;
-      static unsigned reported;
-      if (!__atomic_load_n(&reported, __ATOMIC_RELAXED) &&
-          !__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
-         printf("dodge: skipped unused FP16 tile load %ux%u\\n", fb->width, fb->height);
-   }
-   if (batch->restore) {""")
 
 
 def optimize_targets(file: Path):
