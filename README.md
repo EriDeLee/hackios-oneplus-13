@@ -5,9 +5,9 @@ iOS 26.6.2 (`23G90`) from RAM at 1440×3168 with a 4× interface.
 
 On PJZ110 we have tested the display, Adreno 830, Synaptics S3910 touch,
 buttons and live battery readings. Settings lists nearby Wi-Fi networks
-and Bluetooth devices. The main camera reported its expected sensor ID
-twice. Internet access, Bluetooth headphone playback and camera preview
-still need device verification.
+and Bluetooth devices. The main camera passed sensor ID, standby timing
+and receiver identity checks. Internet access, Bluetooth headphone
+playback and camera preview still need device verification.
 
 ## Build names and outputs
 
@@ -463,6 +463,7 @@ pool and skipped commands that predated the helper process.
 | R24 | 2,404 | 30.190935 | 79.63 |
 | R26 | 2,481 | 30.125807 | 82.35 |
 | R30 | 3,370 | 30.044244 | 112.17 |
+| R31 | 3,374 | 30.047344 | 112.29 |
 
 R19 and R20 used protected copies at 1440×3168. R23 passed the splash
 transfer and restore test on the empty CB3 bank and presented every frame
@@ -487,13 +488,49 @@ Today View and delivered 2,953 frames in 30.049293 s (98.27 FPS) with
 R30 repeated the page test at 112.15 FPS over the first five windows
 (2,808 frames in 25.036799 s). Across all six windows no transfers
 failed, and 95.8% of intervals were under 10 ms. The first six continuous
-drag windows averaged 98.49 FPS with 31 pauses.
+drag windows averaged 98.49 FPS with 31 pauses. R31 recorded 95.94 FPS
+and 30 pauses in the corresponding drag windows.
+
+R32 contained five full page windows. Compared over those windows, R31
+averaged 112.14 FPS and R32 111.44 FPS (2,792 frames in 25.053865 s).
+The first six R32 drag windows averaged 97.03 FPS, including 30 pauses.
+R34 delivered 2,808 direct frames over five page windows in 25.051227 s
+(112.09 FPS), with no pauses or transfer failures. Over six drag windows
+after wake it delivered 2,904 frames in 30.064842 s (96.59 FPS) with
+30 pauses, all direct and with no transfer failures.
 The 120 Hz panel test measures the link, not sustained iOS frame rate.
 
 For a RAM test, pass `--gesture-test` to both the helper builder and the
 direct-display payload builder. The test helper accepts `pages` for the
 comparison above or `glide` for 40 seconds of continuous contact. Keep
 these measurements separate: `pages` includes the time between swipes.
+`done` closes the helper. In R31 and R32 iOS reclaimed the test process
+on wake after a long idle period, even with conditional `KeepAlive`.
+Check for a matching `dodge-test: complete` before using a measurement.
+The helper skips any command already in the mailbox on startup. It
+accepts new commands only within the first 20 minutes of uptime.
+The iOS session continues after the helper exits.
+
+On R30 one CPU cluster stayed at 2.4 GHz for entire 30-second windows
+after the display blanked. The PJZ110 governor now limits both clusters
+to levels at or below 1.41 GHz after one second with the screen off and
+no swaps or touch, or six seconds without display activity if the power
+callback is absent. SpringBoard also refreshes a stationary home screen
+about ten times per second. R33 applies the idle ceiling after two seconds
+at that slow cadence. A touch, power-on or burst of frames ends the limit.
+The thermal limit still applies. Check `dodge: panel idle` and the two
+`cpufreq: domain` histograms after screen-off and after wake.
+R31 held 1,363 and 1,401 MHz through four complete screen-off windows.
+After wake the clusters reached 2,400 and 2,438 MHz. On this PC's USB
+port the median reported discharge current for the first 20 samples
+after blanking fell from 300 mA (R30) to 88 mA (R31). R32 measured
+92 mA and woke back to the first home page. These are short measurements
+on USB, not estimates of battery life.
+
+With the home screen still **on** at roughly 10 FPS after the page test,
+the median discharge current was 335 mA on R32 and 156.5 mA on R34.
+Both samples use readings 3 through 12 after the completion marker.
+Battery temperatures differed (37.7–38.0 °C and 33.3–33.7 °C respectively).
 
 Build `macos-only` with Wi-Fi enabled. Use the matching kernel and graphics
 artifacts together. Keep board files, cache records and the generated helper
@@ -567,6 +604,8 @@ points in 5.16 s, later scans reported up to 15, and iOS displayed the
 network list. R30 reproduced the list, with 8 then 12 access points on
 successive full scans. The firmware rejected two country updates. Association,
 DHCP and Internet access still need a test on a selected network.
+On R34 the first limited scan timed out. The following two full scans
+reported six and seven access points and Settings showed a network list.
 
 ### Battery on the RAM profile
 
@@ -610,6 +649,28 @@ periods completed and both amplifiers returned to standby. R30 reproduced
 the same media levels and completed all 687 periods. Physical
 button response and listening quality still need a hands-on check.
 
+On R33 iOS completed all eight audio buffers, but the amplifier at
+`0x34` did not acknowledge a status read during muted startup. Both
+chips shut down and the mixer reported lost samples. The driver now
+allows one retry of this read only if the bus returned to idle and the
+chip still reports the expected muted control word. It does not retry
+a reported hardware fault.
+R34 completed the playback check with 2.02 seconds of sound in the
+mixer, 752/752 PCM periods, 50% → 45% → 50% and both amplifiers back
+in standby. The retry was exercised in simulation; the R34 hardware
+run did not need it.
+
+Use one log covering `playback` through the final drain. For example:
+
+```text
+python tools/playback_check.py LOG --gesture-sequence 1
+```
+
+The [checker](tools/playback_check.py) verifies the volume direction and
+restoration, both clocks, amplifier startup and shutdown, non-silent
+mixer output and the final PCM counts. It rejects incomplete or repeated
+command records.
+
 ### Camera bring-up
 
 The iOS 26.6.2 system disk includes `Camera.app`. Its home-screen tag is
@@ -646,6 +707,10 @@ enable needs 135 µs in addition to the module delays.
 Titan domain and the IFE stream ID `0x1c00`. Both CSID-lite0 and IFE-lite0
 use `0xad6d000` in `reg` even though the node names end in `@ad6c000`.
 The device tree does not specify which live translation bank owns the stream.
+For mode 7, the estimated 685.7 Mbit/s per trio falls just above the
+684 Mbit/s bracket. The inspector resolves the PHY 5 relocation in stock
+`camera.ko` to rate index 4 (798 Mbit/s), checks the 36 register records
+and reports the table digest. This estimate has not been measured on CSI.
 
 The [main chip-ID probe](kernel/files/bsd/dev/dodge/dodge_camera_probe.inc)
 uses CCI0 master 1, queue 1 at 100 kHz. It reads two bytes at `0x0016` from
@@ -672,6 +737,22 @@ the sensor. R30 confirmed frame length 2,380, line length 14,976, three
 lanes, `stream 0` and `dodge: camera standby verified 1 pending 0`. The
 program omits stream-on; receiving a frame over CSI PHY 5 and showing
 Camera preview are later steps.
+
+`--camera-receiver-check` adds a check of the two lite hardware versions
+and the idle paths and writers. It requires the same mode 7 helper.
+The [receiver check](kernel/files/bsd/dev/dodge/dodge_camera_receiver.inc)
+borrows the clock roots only if they are parked with no inherited enable
+votes, then restores its changes before releasing the Titan domain.
+R31 stopped at CORE_AHB (`0x11360`), which read `0x08000000`. The stock
+`camcc-sun.ko` marks that one branch for a 10 µs delay rather than a halt
+check. R32 still expected an enable bit after this delay. The branch
+read `0x08000000` again. R33 checks the parent and CPAS clocks in that
+exact state and requires both hardware versions and an idle pipe.
+The other five branches still require a stopped clock on entry.
+On R33 the hardware reported CSID `0x30000004`, IFE `0x20050000`,
+`idle 1` and `camera receiver verified 1 pending 0`. The IFE stream had
+no inherited translation. R34 repeated all three main camera checks.
+The test does not submit an image buffer.
 
 To test the power transaction and the separate CCI queue path on a host:
 

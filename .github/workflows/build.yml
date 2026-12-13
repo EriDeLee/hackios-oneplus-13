@@ -1,10 +1,7 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets || (startsWith(github.event.head_commit.message, '[display]') && 'display-audio-only' || 'kernel-only') }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
 
 on:
-  push:
-    branches: [main]
-    paths: ['userland/**', 'kernel/**', 'tools/patch_dodge*.py', '.github/workflows/build.yml']
   workflow_dispatch:
     inputs:
       image:
@@ -246,17 +243,13 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: >-
-      (github.event_name == 'push' && (startsWith(github.event.head_commit.message, '[display]') ||
-      startsWith(github.event.head_commit.message, '[kernel]'))) ||
-      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
-      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image || 'xcode-27' }}
+    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON((inputs.targets == 'display-audio-only' || startsWith(github.event.head_commit.message, '[display]')) && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || github.event_name == 'push') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -296,7 +289,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image || 'xcode-27' }}
+          IMAGE: ${{ inputs.image }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -384,7 +377,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
+        if: matrix.part == 'kernel' && inputs.wifi
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -403,7 +396,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
+          WITH_WIFI: ${{ inputs.wifi }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -475,15 +468,25 @@ jobs:
             grep -aq "dodge: .402 ADSP PMIC reader started" "$kernel"
             grep -aq "OnePlus LPASS read-only PCM" "$kernel"
             grep -aq "OnePlus 13 stereo ready" "$kernel"
+            grep -aq "speaker: muted status retry" "$kernel"
+            grep -aq "amplifier startup failed; playback stopped" "$kernel"
             grep -aq "dodge: Ganges peripheral rate sent before HCI" "$kernel"
             grep -aq "AA569 frame retirement" "$kernel"
             grep -aq "dodge: direct stopped" "$kernel"
             grep -aq "dodge: direct %u confirmed" "$kernel"
             grep -aq "dodge: Ganges 2.0 verified on SE14" "$kernel"
             grep -aq "dodge: main camera GPIO115/116" "$kernel"
+            grep -aq "dodge: camera standby verified" "$kernel"
+            grep -aq "dodge: camera receiver verified" "$kernel"
+            grep -aq "dodge: panel idle " "$kernel"
+            grep -aq "dodge: test exit" "$kernel"
             grep -aq "dodge: Peach v2 17cb:110e" "$kernel"
             grep -aq "dodge: Peach v2 RC0 SID 1401" "$kernel"
-            if [ "$WITH_WIFI" = true ]; then grep -aq "OnePlus 13 Peach v2" "$kernel"; fi
+            if [ "$WITH_WIFI" = true ]; then
+              grep -aq "OnePlus 13 Peach v2" "$kernel"
+              grep -aq "dodge: Peach UMAC awake" "$kernel"
+              grep -aq "dodge: Peach config " "$kernel"
+            fi
             grep -aq "dodge: AA569 fixed demand verified" "$kernel"
             grep -aq "dodge: AA569 automatic fallback measured" "$kernel"
             grep -aq "dodge: AA569 120 Hz confirmed" "$kernel"
@@ -537,6 +540,7 @@ jobs:
             grep -aq 'system single hole 76x160' "dist-out/$display"
             grep -aq 'aperture suppressed after workspace' "dist-out/$display"
             grep -aq 'dodge-test:' dist-out/dodge-gestures
+            grep -aq 'window-left' dist-out/dodge-gestures
             grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
             grep -aq '/dev/annibale-audio' "$audio/AnnibaleAudio"
             python3 - "dist-out/$display" "$audio/AnnibaleAudio" <<'PY'
@@ -691,7 +695,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -701,7 +705,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log
