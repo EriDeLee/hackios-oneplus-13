@@ -1,0 +1,179 @@
+/* Compile against the patched station header. No radio, user data or network. */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "annibale_sta.h"
+#if __STDC_HOSTED__
+#include <string.h>
+#else
+void *memcpy(void *, const void *, size_t);
+int memcmp(const void *, const void *, size_t);
+void *memset(void *, int, size_t);
+#endif
+#include "../kernel/files/bsd/dev/dodge/dodge_wifi.h"
+
+#define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
+
+static int
+networks(void)
+{
+	static const uint8_t open[] = { 0, 1, 'a', 1, 1, 0x82 };
+	static const uint8_t old[] = { 221, 4, 0, 0x50, 0xf2, 1 };
+	uint8_t eap[] = { 48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 1, 0x80, 0 };
+	uint8_t both[] = { 48, 24, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 2, 0,
+	                   0, 15, 172, 2, 0, 15, 172, 1, 0, 0 };
+	uint8_t out[24] = { 0 };
+	CHECK(dodge_wifi_mode(1, 0, 0, 0) == ANNIBALE_STA_OPEN);
+	CHECK(dodge_wifi_mode(1, 4, 0, 0) == ANNIBALE_STA_WPA2_EAP);
+	CHECK(dodge_wifi_mode(1, 8, 10, 8) == ANNIBALE_STA_WPA2_PSK);
+	CHECK(dodge_wifi_mode(1, 8, 6, 32) == ANNIBALE_STA_WPA2_PSK);
+	CHECK(dodge_wifi_mode(1, 8, 0, 0) < 0 && dodge_wifi_mode(1, 4, 10, 12) < 0);
+	CHECK(dodge_wifi_mode(1, 12, 0, 0) < 0 && dodge_wifi_mode(2, 0, 0, 0) < 0);
+	CHECK(dodge_auth_upper(ANNIBALE_STA_WPA2_EAP) == 4 && dodge_auth_upper(ANNIBALE_STA_OPEN) == 0);
+	CHECK(dodge_wifi_compatible(ANNIBALE_STA_OPEN, 1, open, sizeof(open)));
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_OPEN, 17, open, sizeof(open)));
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_OPEN, 1, old, sizeof(old)));
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_OPEN, 1, eap, sizeof(eap)));
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_OPEN, 1, open, sizeof(open) - 1));
+	CHECK(dodge_wifi_rsn(ANNIBALE_STA_OPEN, out) == 0);
+	CHECK(dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, eap, sizeof(eap)));
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_WPA2_PSK, 17, eap, sizeof(eap)));
+	CHECK(dodge_wifi_compatible(ANNIBALE_STA_WPA2_PSK, 17, both, sizeof(both)));
+	CHECK(dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, both, sizeof(both)));
+	CHECK(dodge_wifi_rsn(ANNIBALE_STA_WPA2_EAP, out) == 22 && !memcmp(out, eap, 20));
+	CHECK(dodge_wifi_rsn(ANNIBALE_STA_WPA2_PSK, out) == 22 && out[19] == 2);
+	for (unsigned i = 0; i < sizeof(eap); i++)
+		CHECK(!dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, eap, i));
+	eap[20] |= 0x40;
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, eap, sizeof(eap)));
+	eap[20] = 0;
+	eap[14] = 2;
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, eap, sizeof(eap)));
+	eap[14] = 1;
+	eap[7] = 2;
+	CHECK(!dodge_wifi_compatible(ANNIBALE_STA_WPA2_EAP, 17, eap, sizeof(eap)));
+	return 0;
+}
+
+static int
+frames(void)
+{
+	const int mode = ANNIBALE_STA_WPA2_EAP;
+	uint8_t ap[6] = { 2, 0, 0, 0, 0, 1 }, own[6] = { 2, 0, 0, 0, 0, 2 };
+	uint8_t f[113] = { 0 };
+#define ROUTE(tx, up, len) dodge_frame_route(mode, true, up, tx, f, len, ap, own)
+	f[12] = 8;
+	CHECK(ROUTE(false, false, 60) == DODGE_DROP && ROUTE(true, false, 60) == DODGE_DROP);
+	CHECK(ROUTE(false, true, 60) == DODGE_IP && ROUTE(true, true, 60) == DODGE_IP);
+	CHECK(dodge_frame_route(ANNIBALE_STA_OPEN, true, true, true, f, 60, ap, own) == DODGE_IP);
+	memcpy(f, own, 6);
+	memcpy(f + 6, ap, 6);
+	f[12] = 0x88; f[13] = 0x8e; f[14] = 2; f[17] = 4; f[18] = 3; f[21] = 4;
+	CHECK(ROUTE(false, false, 22) == DODGE_EAP);
+	CHECK(dodge_frame_route(ANNIBALE_STA_WPA2_PSK, true, false, false, f, 22, ap, own) == DODGE_DROP);
+	CHECK(dodge_frame_route(ANNIBALE_STA_OPEN, true, true, false, f, 22, ap, own) == DODGE_DROP);
+	for (unsigned i = 0; i < 22; i++) CHECK(ROUTE(false, false, i) == DODGE_DROP);
+	f[11] ^= 1;
+	CHECK(ROUTE(false, false, 22) == DODGE_DROP);
+	f[11] ^= 1;
+	f[15] = 3; f[17] = 95;
+	CHECK(ROUTE(false, false, 113) == DODGE_KEY && ROUTE(false, false, 112) == DODGE_DROP);
+	memcpy(f, ap, 6);
+	memcpy(f + 6, own, 6);
+	CHECK(ROUTE(true, false, 113) == DODGE_DROP);
+	f[15] = 1; f[17] = 0;
+	CHECK(ROUTE(true, false, 18) == DODGE_EAP);
+	CHECK(dodge_frame_route(mode, false, false, true, f, 18, ap, own) == DODGE_DROP);
+	struct dodge_eap_key k = { .version = 1, .length = 64, .cipher = 9 };
+	CHECK(dodge_eap_key_valid(&k) && offsetof(struct dodge_eap_key, msk) == 16);
+	k.cipher = 7;
+	CHECK(!dodge_eap_key_valid(&k));
+	k.cipher = 9; k.length = 63;
+	CHECK(!dodge_eap_key_valid(&k));
+#undef ROUTE
+	return 0;
+}
+
+/* Drive the real station wait with a deterministic scheduler. No real
+ * key material: authorize() only records which branch was taken. */
+enum { ENOTCONN = 57, EALREADY = 37, ETIMEDOUT = 60, ECANCELED = 89, ECONNRESET = 54 };
+enum { SUCCESS, TIMEOUT, LOST, LEAVE, REPLACE, OFF, DETACH, KEY_FAILURE, CLEAR };
+static unsigned scenario, accepted, left, event_count, tick, failed;
+static int events[3];
+static const struct annibale_sta_ops *sta_ops;
+static bool sta_on, asked_leave, asked_join, asked_power, asked_power_on;
+typedef void *event_t;
+#define NSEC_PER_SEC 1
+#define THREAD_UNINT 0
+#define LCK_SLEEP_DEFAULT 0
+#define lck_mtx_lock(p) ((void)0)
+#define lck_mtx_unlock(p) ((void)0)
+#define thread_wakeup(p) ((void)0)
+#define clock_interval_to_deadline(n, unit, out) (*(out) = (n) * (unit))
+#define mach_absolute_time() tick
+#define memset_s(p, capacity, value, count) memset(p, value, count)
+#define annibale_wifi_tell(...) ((void)0)
+static void drive(void);
+#define lck_mtx_sleep_deadline(...) drive()
+static void
+annibale_apple80211_event(enum annibale_sta_event event, int status)
+{
+	if (event_count >= 3) failed++;
+	else events[event_count++] = event * 1000 + status;
+}
+#include "../kernel/files/bsd/dev/dodge/dodge_eap.inc"
+
+static void
+drive(void)
+{
+	uint8_t fixture[64] = { 0 };
+	uint64_t id = annibale_sta_eap_generation();
+	if (!id || annibale_sta_eap_key(id - 1, fixture) != ENOTCONN) failed++;
+	tick = 90;
+	switch (scenario) {
+	case TIMEOUT: break;
+	case LOST: dodge_eap.lost = true; break;
+	case LEAVE: asked_leave = true; break;
+	case REPLACE: asked_join = true; break;
+	case OFF: sta_on = false; break;
+	case DETACH: sta_ops = NULL; break;
+	default:
+		if (annibale_sta_eap_key(id, fixture) || annibale_sta_eap_key(id, fixture) != EALREADY) failed++;
+		if (scenario == CLEAR && annibale_sta_eap_key(id, NULL)) failed++;
+	}
+}
+
+static int authorize(const uint8_t *p) { accepted += !!p; return scenario == KEY_FAILURE ? 80 : 0; }
+static int leave(void) { left++; return 0; }
+
+static int
+sessions(void)
+{
+	static const struct annibale_sta_ops ops = { .authorize = authorize, .leave = leave };
+	for (scenario = SUCCESS; scenario <= CLEAR; scenario++) {
+		accepted = left = event_count = tick = 0;
+		asked_leave = asked_join = dodge_eap.lost = false;
+		sta_on = true; sta_ops = &ops;
+		int result = dodge_eap_associated(&ops);
+		CHECK(!failed && !annibale_sta_eap_generation() && !dodge_eap.ready);
+		CHECK(event_count == 3 && events[0] == ANNIBALE_STA_JOIN_DONE * 1000 &&
+		    events[1] == ANNIBALE_STA_LINK * 1000 + 1);
+		CHECK(accepted == (scenario == SUCCESS || scenario == KEY_FAILURE));
+		CHECK(left == (scenario != SUCCESS));
+		if (scenario == SUCCESS) {
+			CHECK(!result && events[2] == ANNIBALE_STA_RSN_DONE * 1000);
+		} else {
+			CHECK(result && events[2] == ANNIBALE_STA_LINK * 1000 + result);
+		}
+	}
+	return 0;
+}
+
+int
+main(void)
+{
+	int result = networks();
+	if (!result) result = frames();
+	if (!result) result = sessions();
+	return result;
+}

@@ -2,6 +2,7 @@
 from pathlib import Path
 import shutil
 import sys
+from patch_dodge_wifi import patch_peach, patch_station
 
 
 def change(file: Path, old: str, new: str):
@@ -369,6 +370,7 @@ static bool peach_ipcr_buffers(void);
 
 
 def patch_radio(kdir: Path, repo: Path):
+    patch_station(kdir, repo, change)
     dev = kdir / "xnu/files/bsd/dev"
     mhi = dev / "mhi"
     ann = dev / "annibale"
@@ -551,6 +553,7 @@ bt_default_address(uint8_t out[6])
 
 
 def patch_wifi(kdir: Path):
+    patch_peach(kdir, change)
     bus = kdir / "wifi/lx/ath12k/lx_pci.c"
     change(bus, "#define WCN7850_WINDOW_REG\t0x310c", "#define WCN7850_WINDOW_REG\t0x3278")
     change(bus, "iowrite32(WINDOW_ENABLE_BIT | window, bus.mem + WCN7850_WINDOW_REG);",

@@ -2,8 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,9 +19,12 @@
 - (CGFloat)_scale;
 @end
 
-@protocol DodgeBar <NSObject>
-- (CALayer *)layer;
-- (CGRect)bounds;
+@protocol DodgeOnboarding <NSObject>
+- (NSUInteger)type;
+- (NSUInteger)templateTypeForBoundsWidth:(CGFloat)width;
+- (UIView *)headerView;
+- (UITableView *)tableView;
+- (void)setForceCenterAlignment:(BOOL)center;
 @end
 
 @protocol DodgeWorkspace <NSObject>
@@ -39,9 +44,10 @@ typedef CGImageRef (*Logo)(id, SEL, const char *, int, int);
 typedef id (*Artwork)(id, SEL, IconInfo, id, id, NSUInteger);
 
 enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer, LeafImage,
-    IslandScene, IslandHidden, SystemLayout, AppLayout, Count };
+    IslandScene, IslandHidden, SystemLayout, AppLayout, SystemBattery, AppBattery,
+    ProgressClass, ScreenTemplate, JoinInsets, JoinHeader, JoinLayout, JoinKeyboard, Count };
 static IMP original[Count];
-static bool springboard, backboard, suppress, ready;
+static bool springboard, backboard, preferences, suppress, ready;
 static unsigned shift = 10;
 
 static void
@@ -80,30 +86,33 @@ static Class app_bar(id self, SEL cmd, id<DodgeScreen> screen, id info)
 	return provider(AppBar, self, cmd, screen, info);
 }
 
-/* The .402 exclusion is 76 x 160 px. R18 placed the status text at
- * y=41 px. Translate the rendered row to y=81, leaving all safe-area
- * calculations, indicator widths and status-bar input regions to UIKit. */
+#include "dodge_compact_layout.inc"
+
+/* Keep the R19 vertical offset for the .402 single-hole panel. */
 static void
-layout_bar(unsigned slot, id<DodgeBar> bar, SEL cmd)
+layout_bar(unsigned slot, UIView *bar, SEL cmd)
 {
+	restore_trailing(bar);
 	((void (*)(id, SEL))original[slot])(bar, cmd);
-	if (!shift || (springboard && !ready)) return;
+	if (springboard && !ready) return;
 	CALayer *layer = [bar layer];
 	CGSize size = [bar bounds].size;
 	if (!layer) return;
 	CATransform3D offset = CATransform3DMakeTranslation(0, shift, 0);
 	bool portrait = size.width == 360 && size.height >= 19 && size.height <= 65;
 	CATransform3D current = layer.sublayerTransform;
-	if (portrait ? !CATransform3DIsIdentity(current) : !CATransform3DEqualToTransform(current, offset)) return;
+	if (!CATransform3DIsIdentity(current) && !CATransform3DEqualToTransform(current, offset)) return;
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
-	layer.sublayerTransform = portrait ? offset : CATransform3DIdentity;
+	if (portrait) place_trailing(bar, slot == SystemLayout ? SystemBattery : AppBattery);
+	CATransform3D next = portrait ? offset : CATransform3DIdentity;
+	if (!CATransform3DEqualToTransform(current, next)) layer.sublayerTransform = next;
 	[CATransaction commit];
 	if (portrait) note_once(slot, slot == SystemLayout ? "system single hole 76x160" : "app single hole 76x160");
 }
 
-static void system_layout(id self, SEL cmd) { layout_bar(SystemLayout, self, cmd); }
-static void app_layout(id self, SEL cmd) { layout_bar(AppLayout, self, cmd); }
+static void system_layout(UIView *self, SEL cmd) { layout_bar(SystemLayout, self, cmd); }
+static void app_layout(UIView *self, SEL cmd) { layout_bar(AppLayout, self, cmd); }
 
 /* Retain a native suppression assertion only after the main workspace
  * exists. Do not skip either scene or replace SBApplication capabilities. */
@@ -134,12 +143,24 @@ static void single_hole_scene(id self, SEL cmd, id config)
 	    ^{ after_workspace(self, 0); });
 }
 
+/* ProgressUI 23G90 uses the same D5x art for classes 30, 31, 36, 37
+ * and 39. Only supply the compact class when Gestalt has no answer. */
+static int
+progress_class(id self, SEL cmd)
+{
+	int value = ((int (*)(id, SEL))original[ProgressClass])(self, cmd);
+	if (value != -1) return value;
+	note_once(ProgressClass, "compact ProgressUI class 30");
+	return 30;
+}
+
 static CGImageRef
 logo(id self, SEL cmd, const char *name, int scale, int height)
 {
 	/* ProgressUI constructs literal @Nx PNG paths. The V57 bundle ends at
 	 * @3x; let ProgressUI handle suffixes, decoding and image ownership. */
-	if (scale == 4 && name && (!strcmp(name, "apple-logo") || !strcmp(name, "apple-logo-black"))) {
+	if (scale == 4 && name && (!strcmp(name, "apple-logo") || !strcmp(name, "apple-logo-black") ||
+	    !strcmp(name, "apple-logo-d5x") || !strcmp(name, "apple-logo-black-d5x"))) {
 		scale = 3;
 		note_once(ProgressLogo, "ProgressUI logo: V57 @3x");
 	}
@@ -195,6 +216,7 @@ image_added(const struct mach_header *header, intptr_t slide)
 	(void)header;
 	(void)slide;
 	if (backboard) {
+		install(ProgressClass, "PUIEnvironment", false, "mainScreenClass", "i16@0:8", (IMP)progress_class);
 		install(ProgressLogo, "PUIProgressWindow", false, "_createImageWithName:scale:displayHeight:",
 		    "^{CGImage=}32@0:8r*16i24i28", (IMP)logo);
 		return;
@@ -202,6 +224,14 @@ image_added(const struct mach_header *header, intptr_t slide)
 	const char *bar = "visualProviderSubclassForScreen:visualProviderInfo:";
 	install(AppBar, "_UIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)app_bar);
 	install(AppLayout, "_UIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)app_layout);
+	install(ScreenTemplate, "OBDevice", false, "templateType", "Q16@0:8", (IMP)screen_template);
+	if (preferences) {
+		install(JoinInsets, "OBBaseWelcomeController", false, "insetsForTemplateType:",
+		    "{NSDirectionalEdgeInsets=dddd}24@0:8Q16", (IMP)join_insets);
+		install(JoinHeader, "WFOtherNetworkViewController", false, "viewDidLoad", "v16@0:8", (IMP)join_header);
+		install(JoinLayout, "OBTableWelcomeController", false, "viewDidLayoutSubviews", "v16@0:8", (IMP)join_layout);
+		install(JoinKeyboard, "WFOtherNetworkViewController", false, "keyboardShown:", "v24@0:8@16", (IMP)join_keyboard);
+	}
 	if (!springboard) return;
 	install(SystemBar, "STUIStatusBarVisualProvider_iOS", true, bar, "#32@0:8@16@24", (IMP)system_bar);
 	install(SystemLayout, "STUIStatusBar", false, "layoutSubviews", "v16@0:8", (IMP)system_layout);
@@ -231,6 +261,7 @@ dodge_display_start(void)
 	    (arg[strlen(key)] && arg[strlen(key)] != ' ')) return;
 	springboard = !strcmp(name, "SpringBoard");
 	backboard = !strcmp(name, "backboardd");
+	preferences = !strcmp(name, "Preferences");
 	suppress = !strstr(args, "dodge_keep_aperture=1");
 	const char *dy = strstr(args, "dodge_status_y=");
 	if (dy) {

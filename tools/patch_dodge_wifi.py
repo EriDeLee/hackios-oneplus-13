@@ -1,0 +1,371 @@
+"""23G90 Apple80211 + Peach station, applied before XNU exports its headers."""
+from pathlib import Path
+import shutil
+
+
+def replace_section(file, first, after, replacement):
+    text = file.read_text(encoding="utf-8")
+    if text.count(first) != 1:
+        raise ValueError(f"unexpected {file.name} context: {first!r}")
+    a = text.index(first)
+    b = text.index(after, a)
+    file.write_text(text[:a] + replacement + text[b:], encoding="utf-8")
+    return text[a:b]
+
+
+def patch_apple(apple, change):
+    change(apple, '#include <sys/annibale_sta.h>',
+           '#include <sys/annibale_sta.h>\n#include <sys/vnode.h>\n#include "dodge_wifi.h"')
+    change(apple, 'static const char name[256] = "annibale: ath12k for the WCN7850";',
+           'static const char name[256] = "OnePlus 13: ath12k for Peach v2";')
+    change(apple, 'EVENT_SCAN_DONE = 10, EVENT_LQM_CHANGED = 39',
+           'EVENT_SCAN_DONE = 10, EVENT_RSN_DONE = 20, EVENT_LQM_CHANGED = 39')
+    change(apple, 'case ANNIBALE_STA_SCAN_DONE:\n\t\tlck_mtx_lock',
+           '''case ANNIBALE_STA_RSN_DONE:
+\t\tpost(EVENT_RSN_DONE, NULL, 0);
+\t\tbreak;
+\tcase ANNIBALE_STA_SCAN_DONE:
+\t\tlck_mtx_lock''')
+    # eapolclient registers a second listener. Keep wifid's filter, avoid
+    # replaying link-up on every listener and deliver RSN completion once.
+    change(apple, '\tif (!event_allowed(code)) {', '\tif (code != EVENT_RSN_DONE && !event_allowed(code)) {')
+    change(apple, '\tproc_selfname(who, sizeof(who));\n\terror = is_set ?',
+           '''\tproc_selfname(who, sizeof(who));
+\tif (is_set && request->req_type == 564 && !strcmp(who, "eapolclient")) return 0;
+\terror = is_set ?''')
+    change(apple, '/* how it was joined: open system, then WPA2 with a passphrase */',
+           '/* AUTH_TYPE: report the mode of this association */')
+    change(apple, '.lower = 1, .upper = 8', '.lower = 1, .upper = dodge_auth_upper(state->security)')
+    change(apple, 'if (error == 0) {\n\t\tasked->version = sent->version;',
+           '''if (!error && (sent->auth_lower > 0xffff || sent->auth_upper > 0xffff)) error = ENOTSUP;
+\tif (error == 0) {
+\t\tasked->version = sent->version;''')
+    replace_section(apple, '\tif (asked->key_length == 0) {', '\t{\n\t\tclock_sec_t sec = 0;',
+                    '''\twhat->security = dodge_wifi_mode(asked->auth_lower, asked->auth_upper,
+\t    asked->key_cipher, asked->key_length);
+\tif (what->security < 0) {
+\t\terror = ENOTSUP;
+\t\tgoto out;
+\t}
+\tif (what->security == ANNIBALE_STA_WPA2_PSK) {
+\t\tif (asked->key_cipher == CIPHER_PASSPHRASE) {
+\t\t\twhat->passphrase_length = (uint8_t)asked->key_length;
+\t\t\tmemcpy(what->passphrase, asked->key, asked->key_length);
+\t\t} else {
+\t\t\tmemcpy(what->pmk, asked->key, sizeof(what->pmk));
+\t\t}
+\t}
+\tannibale_wifi_tell("dodge: Peach association mode %d\\n", what->security);
+''')
+    change(apple, '\tcase 5:                                 /* POWERSAVE */\n\t\tsnprintf',
+           r'''	case 3: {                               /* CIPHER_KEY: 23G90 eapolclient */
+		struct dodge_eap_key key = { 0 };
+		if (request->req_len != sizeof(key)) return EINVAL;
+		uint64_t generation = annibale_sta_eap_generation();
+		if (!generation) return ENOTCONN;
+		/* Bind the handoff to the system client's executable, not a
+		 * display name or UID (it can drop privileges after launch). */
+		vnode_t expected = NULLVP;
+		if (vnode_lookup("/System/Library/SystemConfiguration/EAPOLController.bundle/eapolclient",
+		    0, &expected, vfs_context_kernel())) return EPERM;
+		proc_t p = proc_self();
+		vnode_t exe = p ? proc_getexecutablevnode(p) : NULLVP;
+		bool trusted = exe && exe == expected;
+		if (exe) vnode_put(exe);
+		if (p) proc_rele(p);
+		vnode_put(expected);
+		if (!trusted) return EPERM;
+		int error = copyin(request->req_data, &key, sizeof(key));
+		if (!error && !dodge_eap_key_valid(&key)) error = ENOTSUP;
+		if (!error) error = annibale_sta_eap_key(generation, key.length ? key.msk : NULL);
+		memset_s(&key, sizeof(key), 0, sizeof(key));
+		return error;
+	}
+	case 5:                                 /* POWERSAVE */
+		snprintf''')
+
+
+def patch_worker(sta, header, change):
+    change(header, 'ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK };',
+           'ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_WPA2_EAP };')
+    change(header, 'struct annibale_sta_state {', 'struct annibale_sta_state {\n\tint security;')
+    change(header, 'int (*leave)(void);', '''/* EINPROGRESS from enterprise join: associated, EAPOL only. */
+\tint (*authorize)(const uint8_t *pmk);
+\tint (*leave)(void);''')
+    change(header, '};\n\n#ifdef KERNEL', '\tANNIBALE_STA_RSN_DONE,\n};\n\n#ifdef KERNEL')
+    change(header, 'int      annibale_sta_ask_leave(void);',
+           '''uint64_t annibale_sta_eap_generation(void);
+int      annibale_sta_eap_key(uint64_t generation, const uint8_t *msk);
+int      annibale_sta_ask_leave(void);''')
+    change(sta, 'static void\nheard_one(', '#include "dodge_eap.inc"\n\nstatic void\nheard_one(')
+    change(sta, '\t\t\tjoin = asked_join_what;', '\t\t\tjoin = asked_join_what;\n\t\t\tdodge_eap.lost = false;')
+    change(sta, '\tannibale_apple80211_event(ANNIBALE_STA_LINK, error != 0 ? error : ECONNRESET);',
+           '''\tlck_mtx_lock(&sta_lock);
+\tdodge_eap.lost = true;
+\tbool waiting = dodge_eap.waiting;
+\tlck_mtx_unlock(&sta_lock);
+\tthread_wakeup((event_t)&sta_ops);
+\tif (!waiting) annibale_apple80211_event(ANNIBALE_STA_LINK, error != 0 ? error : ECONNRESET);''')
+    change(sta, '\t\t\terror = ops->join(&join);\n\t\t\tfor (unsigned r = 0; r < 2 && error != 0 && sta_wait_for_join_retry(ops); r++) {',
+           '''\t\t\tbool enterprise = join.security == ANNIBALE_STA_WPA2_EAP;
+\t\t\terror = ops->join(&join);
+\t\t\tbool reported = enterprise && error == EINPROGRESS && ops->authorize;
+\t\t\tif (reported) error = dodge_eap_associated(ops);
+\t\t\tfor (unsigned r = 0; !enterprise && r < 2 && error != 0 && error != ENOTSUP &&
+\t\t\t    sta_wait_for_join_retry(ops); r++) {''')
+    # The system owns enterprise reauthentication. No native EAP result,
+    # open SSID or campus autojoin policy goes into wifi.standing.
+    replace_section(sta, '\t\t\tlck_mtx_lock(&sta_lock);\n\t\t\tif (error == 0) {\n\t\t\t\tstanding = join;',
+                    '\t\t\tbzero(&join, sizeof(join));',
+                    '''\t\t\tif (!error && join.security == ANNIBALE_STA_WPA2_PSK) {
+\t\t\t\tlck_mtx_lock(&sta_lock);
+\t\t\t\tstanding = join;
+\t\t\t\tlck_mtx_unlock(&sta_lock);
+\t\t\t\tsta_save_standing(&join);
+\t\t\t}
+''')
+    change(sta, '\t\t\tannibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, error);\n\t\t\tif (error == 0) {',
+           '''\t\t\tif (!reported) annibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, error);
+\t\t\tif (!reported && error == 0) {''')
+    change(sta, 'if (error != 0 && fallback.ssid_length != 0 && !asked_join',
+           'if (!enterprise && error != 0 && fallback.ssid_length != 0 && !asked_join')
+
+
+def patch_queue(lx, change):
+    # The native supplicant needs active media. During its handshake,
+    # reject ordinary traffic before it can queue behind authentication.
+    change(lx, 'struct lx_frame {\n\tuint16_t length;',
+           'struct lx_frame {\n\tuint32_t generation;\n\tuint16_t length;')
+    change(lx, 'static uint64_t lx_queue_dropped;',
+           'static uint64_t lx_queue_dropped;\nstatic uint32_t lx_generation;\nstatic int lx_port;')
+    change(lx, '\t\tlck_mtx_unlock(&lx_queue_lock);\n\t\tlx_transmit(frame->bytes, frame->length);',
+           '''\t\tbool active = lx_port && frame->generation == lx_generation;
+\t\tlck_mtx_unlock(&lx_queue_lock);
+\t\tif (active) lx_transmit(frame->bytes, frame->length);
+\t\tif (frame->length >= 14 && frame->bytes[12] == 0x88 && frame->bytes[13] == 0x8e)
+\t\t\tmemset_s(frame->bytes, sizeof(frame->bytes), 0, frame->length);''')
+    change(lx, '\tframe->length = (uint16_t)length;', '''\tif (!lx_port || (lx_port == 2 && (length < 18 || frame->bytes[12] != 0x88 || frame->bytes[13] != 0x8e))) {
+\t\tlck_mtx_unlock(&lx_queue_lock);
+\t\treturn false;
+\t}
+\tframe->generation = lx_generation;
+\tframe->length = (uint16_t)length;''')
+    change(lx, '\t\tannibale_net_link_state(up != 0);',
+           '''\t\tlck_mtx_lock(&lx_queue_lock);
+\t\tif (!up) lx_generation++;
+\t\tlx_port = up;
+\t\tlck_mtx_unlock(&lx_queue_lock);
+\t\tannibale_net_link_state(up != 0);''')
+
+
+def patch_frames(rx, header, change):
+    change(header, '#include "lx_wpa.h"', '#include "lx_wpa.h"\n#include "dodge_wifi.h"')
+    change(header, '\tstruct lx_wpa wpa;', '''\tstruct lx_wpa wpa;
+\tint security;
+\tuint8_t wanted_peer[ETH_ALEN];
+\tbool selecting, port_active, eap_control, accept_keys, processing_key;
+\tunsigned port_users;''')
+    change(rx, 'length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {',
+           '''length - 36 <= ELEMENTS_MOST && radio->sta == NULL && radio->selecting &&
+\t    (is_zero_ether_addr(radio->wanted_peer) || !memcmp(radio->wanted_peer, frame + 16, ETH_ALEN)) &&
+\t    dodge_wifi_compatible(radio->security, frame[34] | frame[35] << 8, elements, length - 36)) {''')
+    replace_section(rx, 'static void\nethernet_received(', '/*\n * A management frame from the access point',
+                    '#include "dodge_peach_port.inc"\n\n')
+    change(rx, '\t\tif (radio->joined) {\n\t\t\tradio->joined = false;',
+           '''\t\tlx_os_lock();
+\t\tbool was_up = radio->joined || radio->eap_control;
+\t\tradio->joined = radio->port_active = radio->eap_control = false;
+\t\tradio->answer = ANSWER_GONE;
+\t\tlx_os_wakeup(&radio->handshake);
+\t\tlx_os_unlock();
+\t\tif (was_up) {''')
+
+
+def patch_join(join, change):
+    change(join, 'request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)',
+           'request_elements(struct lx_radio *radio, uint8_t *out)')
+    replace_section(join, '\tradio->rsn[0] = 48;', '\tif (lx_element(target->elements, target->elements_length, 45)',
+                    '''\tradio->wpa.rsn_length = dodge_wifi_rsn(radio->security, radio->rsn);
+\tmemcpy(at, radio->rsn, radio->wpa.rsn_length);
+\tat += radio->wpa.rsn_length;
+''')
+    replace_section(join, '/*\n * What kind of protection the access point offers', '/* A key for the driver', '')
+    change(join, '\tif (radio->joined) {\n\t\tradio->joined = false;\n\t\tlx_os_net_link(0);\n\t}',
+           '''\tlx_os_lock();
+\tbool was_up = radio->joined || radio->eap_control;
+\tradio->joined = radio->port_active = radio->eap_control = radio->accept_keys = false;
+\twhile (radio->port_users) lx_os_sleep(&radio->port_users, 1000000ull);
+\tradio->pending_eapol_len = 0;
+\texplicit_bzero(radio->pending_eapol, sizeof(radio->pending_eapol));
+\tlx_os_unlock();
+\tif (was_up) lx_os_net_link(0);''')
+    change(join, '\tconst char *obstacle;\n\tunsigned long long began;\n\tunsigned group_cipher = 0, length;',
+           '\tunsigned length;')
+    replace_section(join, '\tif (what->security != ANNIBALE_STA_WPA2_PSK) {', '\tif (radio->sta != NULL && radio->joined',
+                    '''\tif (what->security != ANNIBALE_STA_OPEN && what->security != ANNIBALE_STA_WPA2_EAP &&
+\t    what->security != ANNIBALE_STA_WPA2_PSK) return ENOTSUP;
+''')
+    change(join, 'radio->sta != NULL && radio->joined && radio->want_length == name_length',
+           'radio->sta != NULL && radio->joined && radio->security == what->security && radio->want_length == name_length')
+    change(join, '\tmemcpy(radio->want, name, name_length);',
+           '''\tradio->security = what->security;
+\tmemcpy(radio->wanted_peer, what->bssid, ETH_ALEN);
+\tmemcpy(radio->want, name, name_length);''')
+    change(join, '(!target->found || network->signal > target->signal)) {',
+           '''(!target->found || network->signal > target->signal) &&
+\t\t    dodge_wifi_compatible(what->security, network->capability, network->elements, network->elements_length)) {''')
+    change(join, '\tlx_os_unlock();\n\tfor (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {',
+           '''\tradio->selecting = !target->found;
+\tlx_os_unlock();
+\tfor (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {''')
+    change(join, '\tif (!target->found) {\n\t\tlx_tell("lx: THE NETWORK',
+           '''\tlx_os_lock();
+\tradio->selecting = false;
+\tlx_os_unlock();
+\tif (!target->found) {
+\t\tlx_tell("lx: THE NETWORK''')
+    replace_section(join, '\tobstacle = protection(target, &group_cipher);',
+                    '\tmemcpy(radio->wpa.own, vif->addr, ETH_ALEN);',
+                    '''\tif (!channel || (channel->flags & IEEE80211_CHAN_DISABLED) ||
+\t    !dodge_wifi_compatible(what->security, target->capability, target->elements, target->elements_length))
+\t\treturn ENOTSUP;
+\tlx_tell("dodge: Peach matched %s at %u MHz\\n", what->security == ANNIBALE_STA_OPEN ?
+\t    "open" : what->security == ANNIBALE_STA_WPA2_EAP ? "802.1X" : "WPA2 personal", channel->center_freq);
+\tbzero(&radio->wpa, sizeof(radio->wpa));
+\tif (what->security == ANNIBALE_STA_WPA2_PSK) {
+\t\tif (what->passphrase_length)
+\t\t\tlx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
+\t\telse
+\t\t\tmemcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
+\t}
+''')
+    replace_section(join, '\tradio->wpa.rsn_length = 22;', '\t/* the access point\'s address, and its channel',
+                    '''\tradio->handshake = LX_WPA_NOTHING;
+\tradio->eapol = 0;
+\tradio->pending_eapol_len = 0;
+
+''')
+    change(join, '\t/* association: what we can do, and that we want its protection */',
+           '''\t/* Allow early EAPOL-Key to be queued, never data. */
+\tlx_os_lock();
+\tradio->port_active = true;
+\tlx_os_unlock();''')
+    change(join, '0x01 | 0x10 | (target->capability & 0x20)',
+           '0x01 | (target->capability & 0x30)')
+    change(join, 'request_elements(radio, frame + 4, group_cipher)', 'request_elements(radio, frame + 4)')
+    # One authorization path for all three modes. Enterprise resumes here
+    # on the station thread only after the native supplicant supplies a key.
+    handshake = replace_section(join, '\tlx_pause_ms(25);', 'out:\n\tstation_leave(radio);',
+                                '''\tif (radio->security == ANNIBALE_STA_WPA2_EAP) {
+\t\tlx_os_lock();
+\t\tif (!radio->port_active || radio->answer == ANSWER_GONE) {
+\t\t\tlx_os_unlock();
+\t\t\terror = ECONNRESET;
+\t\t\tgoto out;
+\t\t}
+\t\tradio->eap_control = true;
+\t\tlx_os_unlock();
+\t\tlx_os_net_link(2);
+\t\tlx_tell("dodge: Peach 802.1X control port active\\n");
+\t\treturn EINPROGRESS;
+\t}
+\terror = station_authorize(radio);
+\tif (!error) return 0;
+''')
+    helper = '''static int
+station_authorize(struct lx_radio *radio)
+{
+\tstruct lx_target *target = &radio->target;
+\tunsigned long long began;
+\tint ret = 0, error;
+
+\tif (radio->security == ANNIBALE_STA_OPEN) goto authorize;
+''' + handshake + '''out:
+\treturn error;
+}
+
+static int
+boundary_authorize(const uint8_t *pmk)
+{
+\tstruct lx_radio *radio = the_radio;
+\tif (!radio || radio->security != ANNIBALE_STA_WPA2_EAP || !radio->eap_control ||
+\t    radio->reached != IEEE80211_STA_ASSOC || radio->answer == ANSWER_GONE) return ENOTCONN;
+\tmemcpy(radio->wpa.pmk, pmk, sizeof(radio->wpa.pmk));
+\tint error = station_authorize(radio);
+\tradio->last_error = error;
+\treturn error;
+}
+
+'''
+    anchor = '/*\n * Join the network of that name'
+    change(join, anchor, helper + anchor)
+    change(join, '\tif (radio->pending_eapol_len != 0) {',
+           '''\tradio->accept_keys = true;
+\tif (radio->pending_eapol_len != 0) {
+\t\tradio->processing_key = true;''')
+    change(join, '\t\tlx_handshake_message(radio, pending, pending_len);',
+           '''\t\tlx_handshake_message(radio, pending, pending_len);
+\t\texplicit_bzero(pending, sizeof(pending));
+\t\tlx_os_lock();
+\t\tradio->processing_key = false;
+\t\tlx_os_unlock();''')
+    change(join, '\tif (ret != 0 || (ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {',
+           '''authorize:
+\tif (radio->answer == ANSWER_GONE || !radio->port_active) return ECONNRESET;
+\tif (ret != 0 || (ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {''')
+    change(join, '\tradio->joined = true;\n\tlx_os_net_link(1);',
+           '''\tlx_os_lock();
+\tif (!radio->port_active || radio->answer == ANSWER_GONE) {
+\t\tlx_os_unlock();
+\t\treturn ECONNRESET;
+\t}
+\tradio->joined = true;
+\tradio->eap_control = false;
+\tlx_os_unlock();
+\tlx_os_net_link(1);''')
+    change(join, '\tif (radio == NULL || !radio->joined) {\n\t\treturn (ENETDOWN);\n\t}\n'
+           '\treturn (lx_ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);',
+           '''\tif (!radio || length > 1514) return ENETDOWN;
+\tlx_os_lock();
+\tenum dodge_frame_route route = dodge_frame_route(radio->security, radio->eap_control,
+\t    radio->joined, true, frame, (unsigned)length, radio->target.address, radio->wpa.own);
+\tif (route != DODGE_IP && route != DODGE_EAP) {
+\t\tlx_os_unlock();
+\t\treturn ENETDOWN;
+\t}
+\tradio->port_users++;
+\tlx_os_unlock();
+\tbool sent = lx_ethernet_send(radio, frame, (unsigned)length);
+\tlx_os_lock();
+\tradio->port_users--;
+\tlx_os_unlock();
+\treturn sent ? 0 : ENOBUFS;''')
+    change(join, 'if (error == EAUTH && radio->handshake',
+           'if (what->security == ANNIBALE_STA_WPA2_PSK && error == EAUTH && radio->handshake')
+    change(join, '\tradio->last_error = error;\n\tradio->joining = false;',
+           '\tradio->last_error = error == EINPROGRESS ? 0 : error;\n\tradio->joining = false;')
+    change(join, 'state->phase = radio->joined ? ANNIBALE_STA_JOINED',
+           'state->security = radio->security;\n\tstate->phase = radio->joined || radio->eap_control ? ANNIBALE_STA_JOINED')
+    change(join, 'if ((radio->joined || radio->joining) && radio->target.found)',
+           'if ((radio->joined || radio->eap_control || radio->joining) && radio->target.found)')
+    change(join, '\t.join = boundary_join,', '\t.join = boundary_join,\n\t.authorize = boundary_authorize,')
+
+
+def patch_station(kdir: Path, repo: Path, change):
+    files = repo / "kernel/files/bsd/dev/dodge"
+    bsd = kdir / "xnu/files/bsd"
+    ann = bsd / "dev/annibale"
+    shutil.copy2(files / "dodge_wifi.h", ann)
+    shutil.copy2(files / "dodge_eap.inc", ann)
+    patch_apple(ann / "annibale_apple80211.c", change)
+    patch_worker(ann / "annibale_sta.c", bsd / "sys/annibale_sta.h", change)
+    patch_queue(ann / "annibale_lx.c", change)
+
+
+def patch_peach(kdir: Path, change):
+    files = Path(__file__).resolve().parents[1] / "kernel/files/bsd/dev/dodge"
+    src = kdir / "wifi/lx/src"
+    shutil.copy2(files / "dodge_wifi.h", src)
+    shutil.copy2(files / "dodge_peach_port.inc", src)
+    patch_frames(src / "lx_80211.c", src / "lx_80211.h", change)
+    patch_join(src / "lx_join.c", change)

@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-display' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['tools/patch_dodge_wifi.py']
   workflow_dispatch:
     inputs:
       image:
@@ -243,13 +246,16 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[kernel] R35 ')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["kernel","display-audio"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -377,7 +383,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -396,7 +402,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -411,6 +417,9 @@ jobs:
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_kernel.py" "$PWD" \
               --power-source "$GITHUB_WORKSPACE/dodge-reference/drivers/power" \
               --speaker-source "$GITHUB_WORKSPACE/speaker-reference/drivers/audio/hakios.speaker.c"
+            xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -Ixnu/files/bsd/sys \
+              "$GITHUB_WORKSPACE/repo/tools/test_dodge_wifi.c" -o "$RUNNER_TEMP/test-dodge-wifi"
+            "$RUNNER_TEMP/test-dodge-wifi"
             bash xnu26/apply.sh
             git -C xnu-src/xnu-12377.121.6 diff --check -- osfmk/kern/zalloc.c bsd/kern/ubc_subr.c
             bash xnu26/deps-macos.sh --stage1
@@ -486,6 +495,9 @@ jobs:
               grep -aq "OnePlus 13 Peach v2" "$kernel"
               grep -aq "dodge: Peach UMAC awake" "$kernel"
               grep -aq "dodge: Peach config " "$kernel"
+              grep -aq "dodge: Peach matched " "$kernel"
+              grep -aq "dodge: Peach 802.1X control port active" "$kernel"
+              grep -aq "dodge: native 802.1X result " "$kernel"
             fi
             grep -aq "dodge: AA569 fixed demand verified" "$kernel"
             grep -aq "dodge: AA569 automatic fallback measured" "$kernel"
@@ -539,6 +551,15 @@ jobs:
             grep -aq 'dodge-display:' "dist-out/$display"
             grep -aq 'system single hole 76x160' "dist-out/$display"
             grep -aq 'aperture suppressed after workspace' "dist-out/$display"
+            grep -aq 'compact ProgressUI class 30' "dist-out/$display"
+            grep -aq 'compact onboarding template 360' "dist-out/$display"
+            grep -aq 'trailing region right' "dist-out/$display"
+            grep -aq 'Wi-Fi header margins active' "dist-out/$display"
+            grep -aq 'Wi-Fi rows above keyboard' "dist-out/$display"
+            if xcrun otool -L "dist-out/$display" | grep -q '/UIKit.framework/'; then
+              echo "ProgressUI must not pull UIKit into backboardd"
+              exit 1
+            fi
             grep -aq 'dodge-test:' dist-out/dodge-gestures
             grep -aq 'window-left' dist-out/dodge-gestures
             grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
@@ -695,7 +716,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -705,7 +726,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

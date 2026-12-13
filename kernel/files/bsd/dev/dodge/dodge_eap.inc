@@ -1,0 +1,93 @@
+/* Included in annibale_sta.c. The station thread owns the association.
+ * The ioctl thread may deliver one result, but never calls ath12k.
+ * Wait on the same event as leave, replacement, power-off and detach. */
+static struct {
+	bool waiting, ready, lost;
+	uint64_t generation;
+	uint8_t pmk[32];
+} dodge_eap;
+
+static bool
+dodge_eap_current(void)
+{
+	return dodge_eap.waiting && !dodge_eap.lost && sta_ops && sta_on &&
+	    !asked_leave && !asked_join && !(asked_power && !asked_power_on);
+}
+
+uint64_t
+annibale_sta_eap_generation(void)
+{
+	lck_mtx_lock(&sta_lock);
+	uint64_t generation = dodge_eap_current() ? dodge_eap.generation : 0;
+	lck_mtx_unlock(&sta_lock);
+	return generation;
+}
+
+int
+annibale_sta_eap_key(uint64_t generation, const uint8_t *msk)
+{
+	int error = 0;
+	lck_mtx_lock(&sta_lock);
+	if (!dodge_eap_current() || generation != dodge_eap.generation) {
+		error = ENOTCONN;
+	} else if (!msk) {
+		/* A clear before EAP starts is normal. Do not reuse a pending key. */
+		memset_s(dodge_eap.pmk, sizeof(dodge_eap.pmk), 0, sizeof(dodge_eap.pmk));
+		dodge_eap.ready = false;
+	} else if (dodge_eap.ready) {
+		error = EALREADY;
+	} else {
+		memcpy(dodge_eap.pmk, msk, sizeof(dodge_eap.pmk));
+		dodge_eap.ready = true;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (!error) thread_wakeup((event_t)&sta_ops);
+	return error;
+}
+
+static int
+dodge_eap_associated(const struct annibale_sta_ops *ops)
+{
+	uint64_t deadline;
+	uint8_t pmk[32] = { 0 };
+	int error = 0;
+	clock_interval_to_deadline(90, NSEC_PER_SEC, &deadline);
+	lck_mtx_lock(&sta_lock);
+	dodge_eap.generation++;
+	dodge_eap.waiting = true;
+	dodge_eap.ready = false;
+	bool active = dodge_eap_current() && sta_ops == ops;
+	lck_mtx_unlock(&sta_lock);
+
+	if (active) {
+		/* wifid starts the native supplicant after association. The
+		 * restricted link passes only its EAPOL frames at this point. */
+		annibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, 0);
+		annibale_apple80211_event(ANNIBALE_STA_LINK, 1);
+	}
+	lck_mtx_lock(&sta_lock);
+	while (active && dodge_eap_current() && !dodge_eap.ready && sta_ops == ops) {
+		if (mach_absolute_time() >= deadline) {
+			error = ETIMEDOUT;
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT, deadline);
+	}
+	if (!active || !dodge_eap_current() || sta_ops != ops) {
+		error = dodge_eap.lost ? ECONNRESET : ECANCELED;
+	}
+	if (!error) memcpy(pmk, dodge_eap.pmk, sizeof(pmk));
+	memset_s(dodge_eap.pmk, sizeof(dodge_eap.pmk), 0, sizeof(dodge_eap.pmk));
+	dodge_eap.waiting = dodge_eap.ready = false;
+	lck_mtx_unlock(&sta_lock);
+	if (!error) error = ops->authorize(pmk);
+	memset_s(pmk, sizeof(pmk), 0, sizeof(pmk));
+	if (error) {
+		ops->leave();
+		if (active) annibale_apple80211_event(ANNIBALE_STA_LINK, error);
+	} else {
+		annibale_apple80211_event(ANNIBALE_STA_RSN_DONE, 0);
+	}
+	annibale_wifi_tell("dodge: native 802.1X result %d\n", error);
+	return error;
+}

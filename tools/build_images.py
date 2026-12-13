@@ -1351,7 +1351,7 @@ DISPLAY_COMPAT_LIB = "libdodge-display.dylib"
 # Each app draws its own status bar. Only backboardd owns ProgressUI, and
 # only SpringBoard needs the dynamic icon artwork adapters.
 DISPLAY_PROCESSES = (
-    "SpringBoard backboardd Preferences MobileSafari MobileSMS MobilePhone MobileMail "
+    "SpringBoard backboardd Preferences WebSheet MobileSafari MobileSMS MobilePhone MobileMail "
     "MobileCal MobileTimer MobileNotes Photos Camera Weather FaceTime Reminders AppStore "
     "AppleTV Passbook Music Files Maps Calculator Shortcuts Health Home Compass Stocks"
 )
@@ -1977,10 +1977,22 @@ def build_helper_vtree(
             on_demand_count += 1
 
     if radio_firmware:
-        needed = set(RADIO_JOBS) | {"com.apple.configd", "com.apple.mDNSResponder"}
+        needed = set(RADIO_JOBS) | {"com.apple.configd", "com.apple.mDNSResponder", "com.apple.captiveagent",
+                                    "com.apple.securityd", "com.apple.trustd", "com.apple.certui.relay"}
         missing = sorted(label for label in needed if label + ".plist" not in job_dicts)
         if missing:
             raise ValueError(f"missing radio jobs: {missing}")
+        config = job_dicts["com.apple.configd.plist"].get("MachServices", {})
+        if not all(config.get(s) for s in ("com.apple.network.EAPOLController", "com.apple.network.IPConfiguration",
+                                           "com.apple.networking.captivenetworksupport")):
+            raise ValueError("missing configd Wi-Fi authentication endpoints")
+        for path in ("/System/Library/SystemConfiguration/EAPOLController.bundle/EAPOLController",
+                     "/System/Library/SystemConfiguration/EAPOLController.bundle/eapolclient",
+                     "/System/Library/SystemConfiguration/IPConfiguration.bundle/IPConfiguration",
+                     "/System/Library/SystemConfiguration/CaptiveNetworkSupport.bundle/Info.plist",
+                     "/usr/libexec/captiveagent", "/Applications/WebSheet.app/WebSheet"):
+            if not program_present(path):
+                raise ValueError(f"missing iOS Wi-Fi service: {path}")
     cache_tool = userland_dist / "dodge-cache"
     if gesture_test:
         tool = audio / "dodge-gestures"
