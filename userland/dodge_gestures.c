@@ -245,7 +245,14 @@ main(void)
 	    !strstr(args, "dodge_gestures=1") || !strstr(args, "dodge_ui_scale=4") ||
 	    !strstr(args, "rootdev=md0") || strstr(args, "root_apfs=") || strstr(args, "ufs=")) return 0;
 	speaker_test = strstr(args, "dodge_sound=1") && strstr(args, "batt_dsp=4");
-	if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom) return 1;
+	if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom || tb.denom > 1000000) return 0;
+	/* iOS may reclaim an idle test job (R30: LONGIDLE_EXIT). All
+	 * instances share the same boot-relative deadline. This limits only
+	 * command intake, never the lifetime of the desktop. */
+	uint64_t second = 1000000000ull * tb.denom / tb.numer;
+	uint64_t deadline = 1200 * second;
+	uint64_t now = mach_absolute_time();
+	if (!second || now >= deadline) return 0;
 	fd = open(ANNIBALE_TOUCH_DEVICE, O_WRONLY);
 	if (fd < 0) return 1;
 	unsigned long long last = 0;
@@ -253,19 +260,23 @@ main(void)
 	 * request that predates this instance, including a partial swipe run. */
 	char existing[160] = {0};
 	size = sizeof(existing);
-	if (!sysctlbyname("kern.annibale.cmd", existing, &size, NULL, 0) && size < sizeof(existing)) {
-		char *end = NULL;
-		last = strtoull(existing, &end, 10);
-		if (last && !strcmp(end, " dodge-test done")) {
-			close(fd);
-			return 0;
-		}
+	if (sysctlbyname("kern.annibale.cmd", existing, &size, NULL, 0) || size >= sizeof(existing)) {
+		close(fd);
+		return 1;
 	}
+	char *end = NULL;
+	last = strtoull(existing, &end, 10);
+	if (last && !strcmp(end, " dodge-test done")) {
+		close(fd);
+		return 0;
+	}
+	note("window-left", (unsigned)((deadline - now) / second));
 	note("ready", 1);
-	for (unsigned tick = 0; tick < 12000; tick++) {
+	for (;;) {
 		char line[160] = {0}, *end = NULL;
 		size = sizeof(line);
 		usleep(100000);
+		if (mach_absolute_time() >= deadline) break;
 		if (sysctlbyname("kern.annibale.cmd", line, &size, NULL, 0) || size >= sizeof(line)) continue;
 		unsigned long long seq = strtoull(line, &end, 10);
 		if (!seq || seq == last) continue;

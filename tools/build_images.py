@@ -1992,6 +1992,9 @@ def build_helper_vtree(
         label = "org.hakios.dodge.gestures"
         job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-gestures"], "RunAtLoad": True,
                "UserName": "mobile", "StandardErrorPath": "/dev/console"}
+        # Only the new helper enforces one deadline across process restarts.
+        if b"window-left\0" in data:
+            job.update(KeepAlive={"SuccessfulExit": False}, ThrottleInterval=10)
         job_dicts[label + ".plist"] = job
         v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if cache_tool.is_file():
