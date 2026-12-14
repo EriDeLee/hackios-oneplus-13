@@ -707,19 +707,22 @@ release_home_grids(void)
 	}
 }
 
-static void
+/* Keep the decision alongside a motion profile's before/after sets. */
+enum RowAction { RowOther, RowNative, RowShow, RowRepeat, RowIneligible, RowDeclined, RowHeld };
+
+static enum RowAction
 apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
 	TodayCellAction apply = (TodayCellAction)original[TodayCells];
 	id<DodgeToday> owner = [NSThread isMainThread] ? [today_owners objectForKey:list] : nil;
 	if (!owner && [NSThread isMainThread] && home_roots &&
-	    home_grid_cells(list, cmd, mode, visible, prefetch)) return;
+	    home_grid_cells(list, cmd, mode, visible, prefetch)) return RowOther;
 	if (!owner && can_hold_controls && [NSThread isMainThread] &&
 	    object_getClass(list) == objc_lookUpClass("CCUIIconListView") &&
-	    control_cells(list, cmd, mode, visible, prefetch)) return;
+	    control_cells(list, cmd, mode, visible, prefetch)) return RowOther;
 	if (!owner || !home_sidebar(owner) || [owner rootIconListView] != list) {
 		apply(list, cmd, mode, visible, prefetch);
-		return;
+		return RowNative;
 	}
 	/* Mode 0 shows all cells. Mode 1 takes two sets and folds to mode 2
 	 * (remove all) when both are empty. Never replace native prefetches. */
@@ -736,7 +739,7 @@ apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 			if (reuse) note_once(TodayReused, "Today rows reactivated");
 		}
 		apply(list, cmd, mode, visible, prefetch);
-		return;
+		return RowShow;
 	}
 	NSIndexSet *cells = [list visibleGridCellIndexes];
 	NSIndexSet *pending = [list prefetchedGridCellIndexes];
@@ -750,12 +753,12 @@ apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 	}
 	if (ticket && !cells.count && pending == ticket.firstObject && [list cellVisibility] == 1) {
 		/* The later cleanup is the same disappearance. Don't extend it. */
-		apply(list, cmd, 1, [NSIndexSet indexSet], pending);
-		return;
+		apply(list, cmd, 1, cells ?: [NSIndexSet indexSet], pending);
+		return RowRepeat;
 	}
 	if (!can_prefetch(list, cells, pending)) {
 		apply(list, cmd, mode, visible, prefetch);
-		return;
+		return RowIneligible;
 	}
 	/* Keep the *visible* set empty. 23G90 diffs the union for allocation
 	 * and uses visible cells alone for widget content visibility. */
@@ -767,7 +770,7 @@ apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 		today_transition = previous;
 	}
 	NSIndexSet *held = [list prefetchedGridCellIndexes];
-	if (!held.count || [list visibleGridCellIndexes].count || ![held isEqualToIndexSet:cells]) return;
+	if (!held.count || [list visibleGridCellIndexes].count || ![held isEqualToIndexSet:cells]) return RowDeclined;
 	ticket = @[held];
 	objc_setAssociatedObject(list, &today_key, ticket, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 	note_once(TodayCells, "Today cells prefetched");
@@ -780,18 +783,51 @@ apply_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 			note_once(TodayExpired, "Today prefetch retired");
 		}
 	});
+	return RowHeld;
+}
+
+/* R105 consumed every slot on the same 7 -> 7 hidden call in 834 ms.
+ * Count unchanged calls without printing. Reserve 32 of the 128 lines
+ * for actual losses even if the first reversal has many transitions. */
+typedef struct { unsigned changes, losses, quiet; } RowBudget;
+
+static bool
+row_record(RowBudget *budget, bool changed, bool lost)
+{
+	if (lost && budget->losses < 32) {
+		budget->losses++;
+		return true;
+	}
+	if ((changed || lost) && budget->changes < 96) {
+		budget->changes++;
+		return true;
+	}
+	if (budget->quiet != UINT32_MAX) budget->quiet++;
+	return false;
+}
+
+static unsigned
+row_hold(id list, NSIndexSet *pending)
+{
+	NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+	return !ticket ? 0 : pending == ticket.firstObject ? 1 :
+	    [pending isEqualToIndexSet:ticket.firstObject] ? 2 : 3;
 }
 
 static void
 today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
 	const char *area = profile_grids && [NSThread isMainThread] ? grid_area(list) : NULL;
-	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
+	if (!area) {
+		apply_cells(list, cmd, mode, visible, prefetch);
+		return;
+	}
+	long count = (long)[list numberOfDisplayedIconViews];
 	/* A second disappearance in the same reversal can start with
 	 * prefetched rows but no visible rows. Record both partitions and
 	 * the hold's identity before a removal, not just expensive setters. */
-	static unsigned reports;
-	bool probe = area && !strcmp(area, "today") && ready && reports < 128;
+	static RowBudget budget;
+	bool probe = !strcmp(area, "today") && ready && budget.changes + budget.losses < 128;
 	long prior = 0;
 	NSUInteger shown = 0, waiting = 0;
 	unsigned held = 0;
@@ -800,24 +836,31 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 		shown = [list visibleGridCellIndexes].count;
 		NSIndexSet *pending = [list prefetchedGridCellIndexes];
 		waiting = pending.count;
-		NSArray *ticket = objc_getAssociatedObject(list, &today_key);
-		held = !ticket ? 0 : pending == ticket.firstObject ? 1 :
-		    [pending isEqualToIndexSet:ticket.firstObject] ? 2 : 3;
+		held = row_hold(list, pending);
 	}
-	double start = area ? CACurrentMediaTime() : 0;
-	apply_cells(list, cmd, mode, visible, prefetch);
-	if (area) grid_sample("cells", area, start, mode, count, [list numberOfDisplayedIconViews]);
-	if (probe && start < 1200 && reports < 128) {
-		reports++;
-		char line[196];
+	double start = CACurrentMediaTime();
+	enum RowAction action = apply_cells(list, cmd, mode, visible, prefetch);
+	long after = (long)[list numberOfDisplayedIconViews];
+	grid_sample("cells", area, start, mode, count, after);
+	if (probe && start < 1200) {
+		long now = [list cellVisibility];
+		NSUInteger current = [list visibleGridCellIndexes].count;
+		NSIndexSet *pending = [list prefetchedGridCellIndexes];
+		unsigned next = row_hold(list, pending);
+		bool changed = prior != now || shown != current || waiting != pending.count ||
+		    held != next || count != after || action == RowDeclined;
+		if (!row_record(&budget, changed, count > after)) return;
+		static const char *const paths[] = {"other", "native", "show", "repeat", "ineligible", "declined", "held"};
+		char line[228];
 		snprintf(line, sizeof(line), "dodge: rows %.0f request %ld/%lu/%lu prior %ld/%lu/%lu hold %u "
-		    "now %ld/%lu/%lu views %ld/%lu", start * 1e6, (long)mode, (unsigned long)visible.count,
-		    (unsigned long)prefetch.count, prior, (unsigned long)shown, (unsigned long)waiting, held,
-		    (long)[list cellVisibility], (unsigned long)[list visibleGridCellIndexes].count,
-		    (unsigned long)[list prefetchedGridCellIndexes].count, count, (unsigned long)[list numberOfDisplayedIconViews]);
+		    "now %ld/%lu/%lu views %ld/%ld path %s next %u quiet %u", start * 1e6, (long)mode,
+		    (unsigned long)visible.count, (unsigned long)prefetch.count, prior, (unsigned long)shown,
+		    (unsigned long)waiting, held, now, (unsigned long)current, (unsigned long)pending.count,
+		    count, after, paths[action], next, budget.quiet);
+		budget.quiet = 0;
 		sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 	}
-	if (area && count && ![list numberOfDisplayedIconViews] && [home_roots objectForKey:list] && can_bridge) {
+	if (count && !after && [home_roots objectForKey:list] && can_bridge) {
 		id<DodgeHomePages> root = [home_roots objectForKey:list];
 		char line[110];
 		snprintf(line, sizeof(line), "Home drop %ld page %ld first %ld root %lu list %lu scrolling %d",

@@ -1971,6 +1971,8 @@ def build_helper_vtree(
             job["EnvironmentVariables"]["ANNIBALE_SB_METAL"] = "1"
         if label == "com.apple.SpringBoard" and record_air_variants:
             job["EnvironmentVariables"]["DODGE_AIR_INDEX"] = "1"
+        if collect_ir3 and label in ("com.apple.SpringBoard", "com.apple.backboardd"):
+            job["EnvironmentVariables"]["DODGE_VIEW_STATS"] = "1"
         if ir3_seed and label in ir3_cache.CLIENTS:
             job["EnvironmentVariables"].update(ir3_cache.ENV)
         if "fontservices" in label or "WebContent" in label:

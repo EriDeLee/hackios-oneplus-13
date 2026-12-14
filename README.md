@@ -1328,6 +1328,25 @@ opts both extensions into the native read-only cache when the helper
 contains both files. In a motion profile, `dodge: rows` reports the
 requested, prior and resulting visible and prefetched cell counts.
 
+R105 confirmed both extension paths. The last reported hit/store counts
+were 64/0 for WidgetRenderer and 8/0 for the wallpaper. Neither logged
+an IR3 wait. This was a diagnostic boot with seven Today widgets.
+All 128 row samples described the same hidden set of 36 cells. The last
+was 834 ms into the drag, before the first reversal. The trace now counts
+unchanged requests between transitions and reserves 32 slots for drops
+in the number of displayed views. `path` names the decision, `next` the
+resulting prefetch ownership and `quiet` the number of omitted calls.
+
+The same first reversal sampled SpringBoard walking the texture cache
+in `fd6_sampler_view_update`. The [view index](userland/dodge_view_index.inc)
+counts references under Mesa's screen lock. An unused view needs no
+walk. For a single reference, the driver checks the current table slot
+and full view ID before removal. A stale hint, multiple references or
+an out-of-range ID uses Mesa's original walk. The [host test](tools/test_dodge_view_index.cpp)
+compares the lookup with a full walk across 262,144 mixed operations.
+`--collect-ir3` enables counters for SpringBoard and backboardd. Record
+a new private seed whenever the AIR library UUID changes.
+
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
 * `modem`: `image/tmel_peach_20.elf`, plus `amss20.bin`, `phy_ucode20.elf`,
