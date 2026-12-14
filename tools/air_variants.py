@@ -10,6 +10,7 @@ RECORD = re.compile(
     rb"say \d+ SpringBoard: dodge: AIR variant v2 (\d{1,16}) (\d{1,10}) ([125]) (\d{1,7}) "
     rb"([0-9a-f]{64}) ([0-9a-f]{64})\r?\n"
 )
+DOWN = re.compile(rb"say \d+ dodge-gestures: dodge-test: down-us ([1-9]\d{0,9})\r?\n")
 
 
 def _modules(blob: bytes):
@@ -64,22 +65,36 @@ def variant_seeds(verified_springboard: bytes, logs: list[Path]) -> dict[str, by
             modules[stage, len(body), hashlib.sha256(body).hexdigest().encode()] = body
     matched = {}
     costs = {}
+    first_down = None
     for path in logs:
         if path.stat().st_size > 2 << 20:
             raise ValueError("expected a bounded RAM boot log")
         with path.open("rb") as stream:
             for line in stream:
+                down = DOWN.fullmatch(line)
+                if down:
+                    # The helper writes the down timestamp *after* release.
+                    # Earlier snapshots may already contain the whole stall.
+                    stamp = int(down[1])
+                    first_down = stamp if first_down is None else min(first_down, stamp)
+                    continue
                 record = RECORD.fullmatch(line)
                 if not record:
                     continue
-                _, us, stage, size, key, digest = record.groups()
+                at, us, stage, size, key, digest = record.groups()
                 identity = int(stage), int(size), digest
                 if matched.setdefault(key, identity) != identity:
                     raise ValueError("ambiguous AIR specialization")
-                costs[key] = max(costs.get(key, 0), int(us))
+                costs[key, int(at)] = max(costs.get((key, int(at)), 0), int(us))
+    # R94: startup occupied 32 out of 36 slots, missing 16 of 20
+    # functions requested during gestures. Rank the two periods separately.
+    priority = {}
+    for (key, at), cost in costs.items():
+        rank = (first_down is not None and at >= first_down, cost)
+        priority[key] = max(priority.get(key, rank), rank)
     selected = {}
     total = 0
-    for key in sorted(matched, key=lambda k: (-costs[k], k)):
+    for key in sorted(matched, key=lambda k: (not priority[k][0], -priority[k][1], k)):
         body = modules.get(matched[key])
         if not body or total + len(body) > 2 << 20:
             continue

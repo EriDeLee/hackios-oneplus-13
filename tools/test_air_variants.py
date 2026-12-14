@@ -59,3 +59,15 @@ class VariantTests(unittest.TestCase):
         self.path.write_bytes(b"".join(self.event(i, self.vertex, 1, i) for i in range(47)))
         files = variant_seeds(self.seed, [self.path])
         self.assertEqual([int(key, 16) for key in files], list(range(46, 10, -1)))
+
+    def test_interaction_beats_startup_even_when_contact_is_logged_later(self):
+        startup = b"".join(self.event(i, self.vertex, 1, 100 + i) for i in range(40))
+        drag = self.event(40, self.fragment, 2, 25).replace(b" 1234 ", b" 2000 ")
+        panel = self.event(41, self.linked, 5, 10).replace(b" 1234 ", b" 3500 ")
+        self.path.write_bytes(startup + drag + panel)
+        later = self.path.with_name("later.log")
+        later.write_bytes(panel + b"say 40 dodge-gestures: dodge-test: down-us 2000\n"
+                          b"say 40 dodge-gestures: dodge-test: down-us 3000\n")
+        for logs in ([self.path, later], [later, self.path]):
+            files = variant_seeds(self.seed, logs)
+            self.assertEqual([int(key, 16) for key in files], [40, 41, *range(39, 5, -1)])

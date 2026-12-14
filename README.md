@@ -615,6 +615,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R89 (graphics 87, normal layout) | 44.75 | 19.40 | 100 | 107.60 ms |
 | R90 (graphics 88, R48 layout) | 45.02 | 19.49 | 97 | 74.48 ms |
 | R92 (graphics 88, normal layout) | 41.95 | 15.11 | 90 | 107.56 ms |
+| R95 (graphics 89, normal layout) | 48.07 | 21.47 | 104 | 99.31 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -653,6 +654,7 @@ drag, with a return to the first home page between scenes.
 | R85 Notification Center | 19.43 (10) | 4.83 (1) | 206.91 ms | 89.76 ms | 62.33 |
 | R87 Notification Center | 28.09 (10) | 20.15 (1) | 49.62 ms | 253.06 ms | 61.74 |
 | R92 Notification Center | 35.11 (11) | 24.17 (2) | 49.65 ms | 242.44 ms | 66.92 |
+| R95 Notification Center | 36.04 (11) | 26.44 (2) | 49.65 ms | 215.78 ms | 67.75 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -667,6 +669,7 @@ drag, with a return to the first home page between scenes.
 | R85 Control Center | 12.78 (13) | 9.67 (2) | 107.55 ms | 227.19 ms | 74.51 |
 | R87 Control Center | 13.08 (13) | 10.99 (2) | 91.05 ms | 210.34 ms | 74.69 |
 | R92 Control Center | 12.17 (13) | 7.55 (2) | 165.46 ms | 108.27 ms | 74.94 |
+| R95 Control Center | 16.38 (13) | 12.08 (2) | 82.78 ms | 221.03 ms | 75.83 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -1059,6 +1062,7 @@ direct transfers.
 | R89 | — | — | 115.03 | 0 |
 | R90 (R48 layout) | — | — | 115.08 | 0 |
 | R92 | — | — | 114.64 | 2 |
+| R95 | — | — | 115.33 | 1 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
@@ -1229,7 +1233,30 @@ during the drag.
 
 R93 captured 12 SpringBoard main-thread samples in synchronous Metal function specialization during the first drag. Function specialization happens before the driver looks up the render pipeline. To record the native lookup and result digests, use `--record-air-variants` with `--gesture-test` and the four-client `--pipeline-cache`. Save the overlapping logs locally. This training boot is excluded from scores.
 
-For replay, pass the same UI packet and `--air-variant-log LOG` once per capture from that training boot. The builder selects up to 36 expensive specializations (2 MiB total), matching stage, length and SHA-256 to shader bytes already in the verified SpringBoard seed. It copies the matched functions directly into the helper image for Metal's existing v2 cache. Keep the logs and cache private. New or unmapped requests still go through the native compiler.
+For replay, pass the same UI packet and `--air-variant-log LOG` once per
+capture from that training boot. Include the capture after the first
+release: this is when the helper reports the first down timestamp.
+The builder prefers requests starting at or after that timestamp and
+ranks each group by the longest observed wait. It matches stage, length
+and SHA-256 to shader bytes in the verified SpringBoard seed and puts
+up to 36 functions (2 MiB total) into the helper for Metal's v2 cache.
+Keep the logs and cache private. Unmapped requests use the native compiler.
+
+On R94, ranking by cost alone would have selected 32 startup functions
+and only four of the 20 requested during gestures. R95 included all
+15 from the drag (267.50 ms of aggregate native calls) and five from
+Notification Center (62.03 ms). The 36 files totaled 281,776 bytes.
+SpringBoard reached the 32nd file read during the drag. The final six
+desktop swipes scored 25.89 FPS 1% Low versus 40.29 on R92. On the
+first Control Center pull, R92 had a 165.46 ms gap after a first
+completion at 39.30 ms. R95 waited 221.03 ms for the first completion,
+outside the interval score.
+
+The R96 motion profile sampled zero synchronous Metal specialization
+waits in 29 slow main-thread samples on the drag, down from 13 on R94.
+The first Today View activation took 28.79 ms. A separate 149.01 ms
+gap at 3.09 s included 129.49 ms before the next swap. Five samples
+during that gap showed SpringBoard waiting in QuartzCore.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
