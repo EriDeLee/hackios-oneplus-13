@@ -70,7 +70,8 @@ ir3_export(const char *uuid)
 	}
 	unsigned char *data = malloc(IR3_LIMIT);
 	if (!data) { close(root); return 1; }
-	struct ir3_header h = {.magic = "DODGIR31"};
+	struct ir3_header h = {0};
+	memcpy(h.magic, "DODGIR31", sizeof(h.magic));
 	memcpy(h.uuid, uuid, sizeof(h.uuid));
 	size_t used = sizeof(h);
 	unsigned skipped = 0;
