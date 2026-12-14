@@ -787,9 +787,36 @@ today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visibl
 {
 	const char *area = profile_grids && [NSThread isMainThread] ? grid_area(list) : NULL;
 	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
+	/* A second disappearance in the same reversal can start with
+	 * prefetched rows but no visible rows. Record both partitions and
+	 * the hold's identity before a removal, not just expensive setters. */
+	static unsigned reports;
+	bool probe = area && !strcmp(area, "today") && ready && reports < 128;
+	long prior = 0;
+	NSUInteger shown = 0, waiting = 0;
+	unsigned held = 0;
+	if (probe) {
+		prior = [list cellVisibility];
+		shown = [list visibleGridCellIndexes].count;
+		NSIndexSet *pending = [list prefetchedGridCellIndexes];
+		waiting = pending.count;
+		NSArray *ticket = objc_getAssociatedObject(list, &today_key);
+		held = !ticket ? 0 : pending == ticket.firstObject ? 1 :
+		    [pending isEqualToIndexSet:ticket.firstObject] ? 2 : 3;
+	}
 	double start = area ? CACurrentMediaTime() : 0;
 	apply_cells(list, cmd, mode, visible, prefetch);
 	if (area) grid_sample("cells", area, start, mode, count, [list numberOfDisplayedIconViews]);
+	if (probe && start < 1200 && reports < 128) {
+		reports++;
+		char line[196];
+		snprintf(line, sizeof(line), "dodge: rows %.0f request %ld/%lu/%lu prior %ld/%lu/%lu hold %u "
+		    "now %ld/%lu/%lu views %ld/%lu", start * 1e6, (long)mode, (unsigned long)visible.count,
+		    (unsigned long)prefetch.count, prior, (unsigned long)shown, (unsigned long)waiting, held,
+		    (long)[list cellVisibility], (unsigned long)[list visibleGridCellIndexes].count,
+		    (unsigned long)[list prefetchedGridCellIndexes].count, count, (unsigned long)[list numberOfDisplayedIconViews]);
+		sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
+	}
 	if (area && count && ![list numberOfDisplayedIconViews] && [home_roots objectForKey:list] && can_bridge) {
 		id<DodgeHomePages> root = [home_roots objectForKey:list];
 		char line[110];

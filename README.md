@@ -618,6 +618,7 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R95 (graphics 89, normal layout) | 48.07 | 21.47 | 104 | 99.31 ms |
 | R98 (display 90, normal layout) | 39.38 | 12.32 | 83 | 165.54 ms |
 | R100 (display 90, radio link down) | 16.50 | 9.29 | 99 | 107.74 ms |
+| R102 (graphics 92, normal layout) | 42.83 | 14.33 | 86 | 165.55 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -658,6 +659,7 @@ drag, with a return to the first home page between scenes.
 | R92 Notification Center | 35.11 (11) | 24.17 (2) | 49.65 ms | 242.44 ms | 66.92 |
 | R95 Notification Center | 36.04 (11) | 26.44 (2) | 49.65 ms | 215.78 ms | 67.75 |
 | R98 Notification Center | 21.45 (11) | 7.35 (2) | 214.11 ms | 70.11 ms | 66.68 |
+| R102 Notification Center | 24.91 (11) | 9.61 (2) | 182.16 ms | 66.17 ms | 68.23 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -674,6 +676,7 @@ drag, with a return to the first home page between scenes.
 | R92 Control Center | 12.17 (13) | 7.55 (2) | 165.46 ms | 108.27 ms | 74.94 |
 | R95 Control Center | 16.38 (13) | 12.08 (2) | 82.78 ms | 221.03 ms | 75.83 |
 | R98 Control Center | 14.62 (13) | 9.67 (2) | 107.59 ms | 288.09 ms | 74.52 |
+| R102 Control Center | 11.82 (13) | 7.32 (2) | 173.81 ms | 98.89 ms | 75.53 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -1087,6 +1090,7 @@ direct transfers.
 | R95 | — | — | 115.33 | 1 |
 | R98 | — | — | 116.61 | 0 |
 | R100 (radio link down) | — | — | 109.78 | 14 |
+| R102 | — | — | 117.04 | 0 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
@@ -1302,6 +1306,27 @@ GPU, record boundaries, CRCs, decompressed sizes and index collisions.
 It constructs a read-only Mesa Fossilize pair for backboardd, SpringBoard,
 iconservicesagent and cameracaptured. Mesa still checks each requested
 key and uses its usual writable cache on a miss.
+
+R101 exported 682 entries (1,337,016 bytes). On R102 the last reported
+hit/store counters were 192/0 each for backboardd and SpringBoard and
+320/0 each for iconservicesagent and cameracaptured. R104 repeated those
+counters. The drag had zero logged IR3 waits on both boots, versus 71
+on R98. Camera pipeline builds during the drag varied from one on R102
+to 78 on R104, even with the same driver cache.
+
+R102 recorded 4,648 presentations over 40.000 s and 27.58 FPS 1% Low
+on the six desktop swipes after the panels. The longest drag gap began
+0.765 s after contact and included 152.32 ms before SwapEnd. R103 was
+excluded before gestures. R104 used the large blank widget layout.
+The motion trace showed 20 Today grid removals and 20 rebuilds, with
+a median rebuild time of 46.50 ms. Some reversals produced two pairs
+of show/hide transitions less than 60 ms apart.
+
+The wallpaper and widget renderers run as extensions. On R102, the
+wallpaper logged seven IR3 waits totaling 209.3 ms. The Metal adapter
+opts both extensions into the native read-only cache when the helper
+contains both files. In a motion profile, `dodge: rows` reports the
+requested, prior and resulting visible and prefetched cell counts.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
