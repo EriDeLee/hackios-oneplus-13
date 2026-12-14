@@ -616,6 +616,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R90 (graphics 88, R48 layout) | 45.02 | 19.49 | 97 | 74.48 ms |
 | R92 (graphics 88, normal layout) | 41.95 | 15.11 | 90 | 107.56 ms |
 | R95 (graphics 89, normal layout) | 48.07 | 21.47 | 104 | 99.31 ms |
+| R98 (display 90, normal layout) | 39.38 | 12.32 | 83 | 165.54 ms |
+| R100 (display 90, radio link down) | 16.50 | 9.29 | 99 | 107.74 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -655,6 +657,7 @@ drag, with a return to the first home page between scenes.
 | R87 Notification Center | 28.09 (10) | 20.15 (1) | 49.62 ms | 253.06 ms | 61.74 |
 | R92 Notification Center | 35.11 (11) | 24.17 (2) | 49.65 ms | 242.44 ms | 66.92 |
 | R95 Notification Center | 36.04 (11) | 26.44 (2) | 49.65 ms | 215.78 ms | 67.75 |
+| R98 Notification Center | 21.45 (11) | 7.35 (2) | 214.11 ms | 70.11 ms | 66.68 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -670,6 +673,7 @@ drag, with a return to the first home page between scenes.
 | R87 Control Center | 13.08 (13) | 10.99 (2) | 91.05 ms | 210.34 ms | 74.69 |
 | R92 Control Center | 12.17 (13) | 7.55 (2) | 165.46 ms | 108.27 ms | 74.94 |
 | R95 Control Center | 16.38 (13) | 12.08 (2) | 82.78 ms | 221.03 ms | 75.83 |
+| R98 Control Center | 14.62 (13) | 9.67 (2) | 107.59 ms | 288.09 ms | 74.52 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -816,6 +820,7 @@ enters or leaves the viewport. R66 logged both prefetch and reactivation.
 | R78 | 35.71 (22) | 23.94 | 59.05 ms | 39.69 ms | 115.24 | 26/48 |
 | R89 | 34.85 (22) | 22.65 | 66.22 ms | 15.52 ms | 114.61 | 27/48 |
 | R90 | 36.35 (22) | 22.66 | 66.22 ms | 22.42 ms | 115.11 | 28/48 |
+| R100 (radio link down) | 39.61 (22) | 35.78 | 33.10 ms | 59.96 ms | 115.71 | 25/48 |
 
 The R66 tail averaged 14.12 ms before SwapEnd, down from 31.82 ms
 on R63. All 24 return swipes still had a gap of at least 22 ms.
@@ -989,6 +994,23 @@ On R86, the clock updated four times during each Notification Center appearance.
 
 R87 used timing only. The drag produced 4,627 presentations and 15 new large display targets with zero redirected evictions. The first reversal included 68.17 ms before SwapEnd. The six swipes after both panels scored 22.65 FPS 1% Low on three intervals.
 
+R96 created the two single-module pages in 15.57 and 45.16 ms during
+the first Control Center pull. R97 prepared both offscreen. The first
+activation then visited 14 modules including the two prefetched ones.
+The child appearance traversal took 57.98 ms. In the 23 repeat openings
+the median header mode change took 9.50 ms during 25.37 ms of presentation
+setup. Notification Center ran two clock layouts totaling a median
+10.48 ms inside four clock updates (20.29 ms).
+
+R98 completed 15 frames in the first Control Center pull vs four on R95,
+but first completion went from 221.03 to 288.09 ms. The six swipes
+after both panels scored 36.25 FPS. The two launch prefetches were
+removed after this comparison. R99 stopped before any contact when the
+ADSP failed to start. R100 had a different workload: the radio PCIe link
+stayed down. Both Wi-Fi and Bluetooth displayed as off in a separate
+unscored visual check. Its drag had 19 long gaps near even-second
+reversals from 2 through 38 s. Keep it separate from normal radio boots.
+
 #### GPU time by renderer
 
 The R86 diagnostic boot added `gpu_log=1 gpu_tl=1` to motion and GPU pass profiling. Match each `tl: Q` fence to `tl: R` by context and timestamp and convert the GPU counter to the display clock using `tl: R clock`. All 9,058 submissions in the notification sequence matched. The dynamic wallpaper made 2,845 submissions, averaging 8.91 ms of GPU execution each. The compositor made 5,989 at 3.36 ms each.
@@ -1063,6 +1085,8 @@ direct transfers.
 | R90 (R48 layout) | — | — | 115.08 | 0 |
 | R92 | — | — | 114.64 | 2 |
 | R95 | — | — | 115.33 | 1 |
+| R98 | — | — | 116.61 | 0 |
+| R100 (radio link down) | — | — | 109.78 | 14 |
 
 The extra backboardd console output fell from 1,034 lines during the
 R42 drag to zero on R43, but the pauses remained. On R44 the full 40 s
@@ -1257,6 +1281,27 @@ waits in 29 slow main-thread samples on the drag, down from 13 on R94.
 The first Today View activation took 28.79 ms. A separate 149.01 ms
 gap at 3.09 s included 129.49 ms before the next swap. Five samples
 during that gap showed SpringBoard waiting in QuartzCore.
+
+#### Adreno shader cache
+
+R98 still logged 71 camera-service render pipeline builds during the
+drag, totaling 1.30 s of build calls. These calls can overlap other work.
+The four UI caches contain pipeline inputs. Mesa's compiled Adreno
+shaders normally disappear with the writable RAM disk on reboot.
+
+For a training boot, add `--collect-ir3` and `--gesture-test` to the
+helper build with the four-client `--pipeline-cache`. The existing cache
+exporter stages up to 4,096 complete entries (12 MiB) from the AIR
+library's own cache directory. Use `collect-pipelines` on an orderly
+return to save `dodge.ir3`. Keep this file private. The collection run
+is excluded from scores.
+
+For replay use `--ir3-seed PATH` with the same AIR build and UI packet.
+The [builder](tools/ir3_cache.py) checks the library UUID, driver identity,
+GPU, record boundaries, CRCs, decompressed sizes and index collisions.
+It constructs a read-only Mesa Fossilize pair for backboardd, SpringBoard,
+iconservicesagent and cameracaptured. Mesa still checks each requested
+key and uses its usual writable cache on a miss.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 

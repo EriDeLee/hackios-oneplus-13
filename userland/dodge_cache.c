@@ -58,14 +58,21 @@ publish(size_t n)
 	return 0;
 }
 
+#include "dodge_ir3_cache.inc"
+
 int main(int argc, char **argv)
 {
 	char args[1024] = {0};
 	size_t size = sizeof(args);
 	int ui = argc == 2 && !strcmp(argv[1], "--ui");
-	if ((argc != 1 && !ui) || sysctlbyname("kern.bootargs", args, &size, NULL, 0) ||
+	int ir3 = argc == 3 && !strcmp(argv[1], "--ir3");
+	if ((argc != 1 && !ui && !ir3) || sysctlbyname("kern.bootargs", args, &size, NULL, 0) ||
 	    size >= sizeof(args) || !strstr(args, "outbox_mb=16") || strstr(args, "rec_") ||
-	    (ui && !strstr(args, "dodge_gestures=1"))) return 0;
+	    ((ui || ir3) && !strstr(args, "dodge_gestures=1"))) return 0;
+	if (ir3) {
+		if (!strstr(args, "rootdev=md0") || strstr(args, "root_apfs=") || strstr(args, "ufs=")) return 0;
+		return ir3_export(argv[2]);
+	}
 	struct ui_header header = {0};
 	memcpy(header.magic, "DODGEUI1", sizeof(header.magic));
 	int files[4] = {-1, -1, -1, -1};

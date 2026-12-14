@@ -58,7 +58,7 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProfileActive, ProfileAnimation, ProfilePanelState, ProfileCoverSetup, ProfileAppearance, ProfileGesture,
     ControlLoaded, ControlLayout, ProfileHeader, ProfileProvider, ProfileBarInit, ProfilePageAppear,
     ProfileAdditive, ProfileTransition, ProfileCoverActive, ProfileClock, ProfileClockElement, ProfileFooter,
-    ControlPrime, ControlPrimeUsed, ProfilePocket, ProfileMetrics, ProfileBarItems, ProfileChildren,
+    ProfilePocket, ProfileMetrics, ProfileBarItems, ProfileChildren,
     ProfileClockLayout, ProfileClockFrames, ProfileClockAdaptive, ProfileClockCompact,
     ProfileClockSubtitle, ProfileClockWidth, ProfileClockMax, ProfileClockAlpha, ProfileClockRect, Count };
 static IMP original[Count];

@@ -564,9 +564,8 @@ home_grid_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *vi
 /* Control Center uses SBIconListView with a different, vertical folder.
  * Retain at most three already displayed whole pages during a short
  * round trip. Each hold owns only a native, non-visible set. */
-static NSMapTable *control_grids, *control_models, *control_launch_models;
+static NSMapTable *control_grids, *control_models;
 static bool can_hold_controls;
-static bool control_launch_checked;
 
 static bool
 control_owns(id<DodgeTodayList> list, NSArray *ticket)
@@ -580,34 +579,6 @@ forget_control(id list)
 {
 	[control_grids removeObjectForKey:list];
 	[control_models removeObjectForKey:list];
-}
-
-static void
-hold_control(id<DodgeTodayList> list, NSIndexSet *held, NSUInteger columns, bool launch)
-{
-	if (!control_grids) {
-		control_grids = [[NSMapTable weakToStrongObjectsMapTable] retain];
-		control_models = [[NSMapTable weakToWeakObjectsMapTable] retain];
-	}
-	NSArray *ticket = @[held, @(columns), @(launch)];
-	[control_models setObject:[list model] forKey:list];
-	[control_grids setObject:ticket forKey:list];
-	if (!launch) note_once(ControlHeld, "Control page prefetched");
-	/* The first pull can come after a long Home session. Only the two
-	 * single-module launch pages get this longer, non-renewable hold. */
-	int64_t delay = launch ? 180 : 3;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		for (id<DodgeTodayList> page in [[control_grids keyEnumerator] allObjects]) {
-			if ([control_grids objectForKey:page] != ticket) continue;
-			bool ours = control_owns(page, ticket) && [control_models objectForKey:page] == [page model];
-			forget_control(page);
-			if (ours && ![page isEditing]) {
-				((TodayCellAction)original[TodayCells])(page, today_grid, 2, nil, nil);
-				note_once(ControlExpired, "Control prefetch retired");
-			}
-			break;
-		}
-	});
 }
 
 static bool
@@ -657,8 +628,6 @@ control_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visi
 			NSUInteger state = [list iconViewUserVisibilityStatusForIcon:icon];
 			if ([view userVisibilityStatus] != state) [view setUserVisibilityStatus:state];
 		}
-		if ([ticket[2] boolValue] && before == 1 && [list numberOfDisplayedIconViews] == 1)
-			note_once(ControlPrimeUsed, "Control launch page reactivated");
 		if ([list numberOfDisplayedIconViews] == before)
 			note_once(ControlReused, "Control page reactivated");
 		return true;
@@ -671,7 +640,27 @@ control_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visi
 	NSIndexSet *held = [list prefetchedGridCellIndexes];
 	if ([list cellVisibility] != 1 || [list visibleGridCellIndexes].count ||
 	    ![held isEqualToIndexSet:cells] || before != [list numberOfDisplayedIconViews]) return false;
-	hold_control(list, held, columns, false);
+	if (!control_grids) {
+		control_grids = [[NSMapTable weakToStrongObjectsMapTable] retain];
+		control_models = [[NSMapTable weakToWeakObjectsMapTable] retain];
+	}
+	ticket = @[held, @(columns)];
+	[control_models setObject:[list model] forKey:list];
+	[control_grids setObject:ticket forKey:list];
+	note_once(ControlHeld, "Control page prefetched");
+	/* Do not capture the list or its controls. A second hide must not
+	 * extend this deadline or retire a later hold of the same cells. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		for (id<DodgeTodayList> page in [[control_grids keyEnumerator] allObjects]) {
+			if ([control_grids objectForKey:page] != ticket) continue;
+			forget_control(page);
+			if (control_owns(page, ticket)) {
+				apply(page, cmd, 2, nil, nil);
+				note_once(ControlExpired, "Control prefetch retired");
+			}
+			break;
+		}
+	});
 	return true;
 }
 
@@ -797,17 +786,9 @@ static void
 today_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visible, NSIndexSet *prefetch)
 {
 	const char *area = profile_grids && [NSThread isMainThread] ? grid_area(list) : NULL;
-	bool startup = mode == 2 && [NSThread isMainThread] && !control_launch_checked && can_hold_controls &&
-	    !visible.count && !prefetch.count && object_getClass(list) == objc_lookUpClass("CCUIIconListView");
-	long count = area || startup ? (long)[list numberOfDisplayedIconViews] : 0;
-	id model = startup && count == 1 ? [[[list model] retain] autorelease] : nil;
+	long count = area ? (long)[list numberOfDisplayedIconViews] : 0;
 	double start = area ? CACurrentMediaTime() : 0;
 	apply_cells(list, cmd, mode, visible, prefetch);
-	if (model && [list model] == model && [list cellVisibility] == 2 &&
-	    ![list numberOfDisplayedIconViews] && control_launch_models.count < 2) {
-		if (!control_launch_models) control_launch_models = [[NSMapTable weakToWeakObjectsMapTable] retain];
-		[control_launch_models setObject:model forKey:list];
-	}
 	if (area) grid_sample("cells", area, start, mode, count, [list numberOfDisplayedIconViews]);
 	if (area && count && ![list numberOfDisplayedIconViews] && [home_roots objectForKey:list] && can_bridge) {
 		id<DodgeHomePages> root = [home_roots objectForKey:list];
@@ -848,55 +829,6 @@ static unsigned visibility_generation;
 
 static NSHashTable *loaded_panels;
 
-/* R96 built both single-module pages, immediately released them and
- * spent another 15.57 and 45.16 ms rebuilding them during the first
- * pull. Reuse only those exact lists, in the hidden, settled panel.
- * Leave the main page and the native presentation state alone. */
-static void
-prime_control_pages(id<DodgePanel> panel, UIView *root)
-{
-	if (control_launch_checked) return;
-	control_launch_checked = true;
-	unsigned primed = 0, attached = 0;
-	unsigned long states = 0;
-	TodayCellAction apply = (TodayCellAction)original[TodayCells];
-	NSArray *candidates = [[control_launch_models keyEnumerator] allObjects];
-	for (id<DodgeTodayList> list in candidates) {
-		if (!ready || !root.hidden || [panel viewIfLoaded] != root || [panel isActive] ||
-		    [panel presentationState] || control_grids.count >= 3) break;
-		if (object_getClass(list) != objc_lookUpClass("CCUIIconListView") ||
-		    ![(UIView *)list isDescendantOfView:root]) continue;
-		attached++;
-		NSUInteger state = [list contentVisibility];
-		states = states * 10 + state;
-		id model = [control_launch_models objectForKey:list];
-		if (!model || [list model] != model || [list isEditing] || [control_grids objectForKey:list] ||
-		    state != 2 || [list cellVisibility] != 2 || [list visibleGridCellIndexes].count ||
-		    [list prefetchedGridCellIndexes].count || [list numberOfDisplayedIconViews]) continue;
-		NSUInteger columns = [list iconColumnsForCurrentOrientation], rows = [list iconRowsForCurrentOrientation];
-		if (!columns || columns > 12 || !rows || rows > 12 || columns * rows > 96) continue;
-		NSIndexSet *screen = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, columns * rows)];
-		double start = profile_grids ? CACurrentMediaTime() : 0;
-		apply(list, today_grid, 1, [NSIndexSet indexSet], screen);
-		NSUInteger count = [list numberOfDisplayedIconViews];
-		if (start) grid_sample("prime", "control", start, state, 0, count);
-		NSIndexSet *held = [list prefetchedGridCellIndexes];
-		if ([list model] != model || [list cellVisibility] != 1 ||
-		    [list visibleGridCellIndexes].count || ![held isEqualToIndexSet:screen]) continue;
-		if (count != 1 || [list contentVisibility] != state || [list isEditing]) {
-			if (![list isEditing] && [list contentVisibility] == state) apply(list, today_grid, 2, nil, nil);
-			continue;
-		}
-		hold_control(list, held, columns, true);
-		primed++;
-	}
-	[control_launch_models removeAllObjects];
-	char line[100];
-	snprintf(line, sizeof(line), "Control launch pages %u candidates %lu attached %u states %lu",
-	    primed, (unsigned long)candidates.count, attached, states);
-	note_once(ControlPrime, line);
-}
-
 static void
 control_loaded(id panel, SEL cmd)
 {
@@ -918,7 +850,6 @@ prime_hidden_panel(void)
 	[root layoutIfNeeded];
 	note_once(ControlLayout, "Control hidden layout checked");
 	if (profile_grids) grid_sample("hidden", "control", start, 0, 0, 0);
-	prime_control_pages(panel, root);
 }
 
 /* R73: covering Home with Notification Center retired the adjacent

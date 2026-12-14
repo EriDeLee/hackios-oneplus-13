@@ -31,10 +31,12 @@ from dissect.apfs.cursor import Cursor
 from dissect.apfs.exception import Error as APFSError
 
 if __package__:
+    from . import ir3_cache
     from .air_variants import variant_seeds
     from .camera_module import main_standby_program
     from .cli_compat import renamed_option
 else:
+    import ir3_cache
     from air_variants import variant_seeds
     from camera_module import main_standby_program
     from cli_compat import renamed_option
@@ -1710,6 +1712,8 @@ def build_helper_vtree(
     collect_ui_pipelines: bool = False,
     record_air_variants: bool = False,
     air_variant_logs: list[Path] | None = None,
+    collect_ir3: bool = False,
+    ir3_seed: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1740,6 +1744,15 @@ def build_helper_vtree(
         raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
     if collect_ui_pipelines and not gesture_test:
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
+    if collect_ir3 or ir3_seed:
+        if not include_on_demand_jobs or not pipeline_cache or collect_ui_pipelines or record_air_variants:
+            raise ValueError("IR3 requires an existing UI seed and a separate collection boot")
+        if collect_ir3 and (not gesture_test or ir3_seed):
+            raise ValueError("IR3 collection requires a separate finite gesture test")
+        air = (userland_dist / "libannibaleair.dylib").read_bytes()
+        if any(name.encode() not in air for name in (*ir3_cache.ENV, "foz_cache", "annibale-ir3cache")):
+            raise ValueError("this AIR library lacks the Mesa read-only shader cache")
+        image_uuid = ir3_cache.air_uuid(air)
     if record_air_variants or air_variant_logs:
         if not pipeline_cache or not include_on_demand_jobs:
             raise ValueError("AIR variants require a UI pipeline cache and on-demand jobs")
@@ -1815,17 +1828,29 @@ def build_helper_vtree(
             skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
             v_put_bytes(root, f"var/{name}", data, mode=0o600)
             print(f"[helper] seed {count} {client} pipelines", flush=True)
-        if (record_air_variants or air_variant_logs) and "SpringBoard" not in seeds:
+        if (record_air_variants or air_variant_logs or collect_ir3 or ir3_seed) and "SpringBoard" not in seeds:
             raise ValueError("AIR variants require the four-client UI packet")
         if air_variant_logs:
             if b"\t/private/var/db/annibale-aircache\n" not in skeleton:
                 raise ValueError("missing AIR cache directory in var.skel")
             variants = variant_seeds(seeds["SpringBoard"][0], air_variant_logs)
-            for key, data in variants.items():
+            for i, (key, data) in enumerate(variants.items()):
                 name = f"db/annibale-aircache/{key}.air"
-                skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/var/{name}\n".encode()
-                v_put_bytes(root, f"var/{name}", data, mode=0o600)
+                # When both caches are present, shorten only the helper
+                # source field. The native cache key and UID stay intact.
+                source = f"share/air/{i}.air" if ir3_seed else f"var/{name}"
+                skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/{source}\n".encode()
+                v_put_bytes(root, source, data, mode=0o600)
             print(f"[helper] seed {len(variants)} native SpringBoard AIR functions", flush=True)
+        if ir3_seed:
+            if (ir3_seed.stat().st_size > ir3_cache.MAX_BYTES or
+                    b"\t/private/var/db/annibale-ir3cache\n" not in skeleton):
+                raise ValueError("invalid IR3 seed or missing Mesa cache directory")
+            archive = ir3_cache.archive(ir3_seed.read_bytes(), image_uuid)
+            skeleton += ir3_cache.skeleton(archive)
+            v_put_bytes(root, "share/dodge.foz", archive.data, mode=0o600)
+            v_put_bytes(root, "share/dodge_idx.foz", archive.index, mode=0o600)
+            print(f"[helper] seed {archive.count} private IR3 entries", flush=True)
         if len(skeleton) > 16383:
             raise ValueError("var.skel cannot hold a Metal pipeline seed")
     v_put_bytes(root, "etc/var.skel", skeleton, mode=0o644)
@@ -1946,6 +1971,8 @@ def build_helper_vtree(
             job["EnvironmentVariables"]["ANNIBALE_SB_METAL"] = "1"
         if label == "com.apple.SpringBoard" and record_air_variants:
             job["EnvironmentVariables"]["DODGE_AIR_INDEX"] = "1"
+        if ir3_seed and label in ir3_cache.CLIENTS:
+            job["EnvironmentVariables"].update(ir3_cache.ENV)
         if "fontservices" in label or "WebContent" in label:
             job.setdefault("EnvironmentVariables", {})["FONT_SERVICES_UNBLOCKED"] = "1"
         job.pop("_LimitLoadToDeviceTree", None)
@@ -2030,6 +2057,8 @@ def build_helper_vtree(
             job["StandardErrorPath"] = "/dev/console"
             job["StandardOutPath"] = "/dev/console"
             job.setdefault("EnvironmentVariables", {})["RWA_PACKED16"] = "1"
+            if ir3_seed and label in ir3_cache.CLIENTS:
+                job["EnvironmentVariables"].update(ir3_cache.ENV)
             if label == "com.apple.chronod":
                 # Match k90auto/package.py's late wake after PlugInKit registration.
                 # StartInterval is a fallback; earlier Mach requests can still start it.
@@ -2078,15 +2107,19 @@ def build_helper_vtree(
         v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if collect_ui_pipelines and (not cache_tool.is_file() or b"dodge: staged UI pipelines" not in cache_tool.read_bytes()):
         raise ValueError("UI pipeline export needs an updated dodge-cache helper")
+    if collect_ir3 and (not cache_tool.is_file() or b"dodge: staged IR3 shaders" not in cache_tool.read_bytes()):
+        raise ValueError("IR3 export needs a matching dodge-cache helper")
     # A replay boot has the complete UI packet already. Do not relaunch
     # the background exporter every minute unless explicitly training.
-    if cache_tool.is_file() and (len(seeds) <= 1 or collect_ui_pipelines):
+    if cache_tool.is_file() and (len(seeds) <= 1 or collect_ui_pipelines or collect_ir3):
         v_put_host_file(root, "bin/dodge-cache", cache_tool, mode=0o755)
         label = "org.hakios.dodge.pipeline-cache"
         job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-cache"], "StartInterval": 60,
                "ProcessType": "Background", "StandardErrorPath": "/dev/console"}
         if collect_ui_pipelines:
             job["ProgramArguments"].append("--ui")
+        elif collect_ir3:
+            job["ProgramArguments"].extend(["--ir3", image_uuid])
         job_dicts[label + ".plist"] = job
         v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
     if camera_bridge and "com.apple.cameracaptured.plist" not in job_dicts:
@@ -2141,6 +2174,10 @@ def main() -> int:
                           help="Match specialized AIR in the UI seed to a private training log (repeat for rolling logs)")
     ap.add_argument("--collect-ui-pipelines", action="store_true",
                     help="Export four UI pipeline caches together in a diagnostic gesture boot")
+    ir3 = ap.add_mutually_exclusive_group()
+    ir3.add_argument("--collect-ir3", action="store_true",
+                     help="Use the cache outbox for completed Adreno shaders in a diagnostic gesture boot")
+    ir3.add_argument("--ir3-seed", type=Path, help="Private dodge.ir3 from a previous boot with this AIR library")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--profile-gpu-passes", action="store_true",
                     help="Measure compositor GPU pass durations in a diagnostic gesture test")
@@ -2158,6 +2195,8 @@ def main() -> int:
         ap.error("--profile-gpu-passes requires --gesture-test")
     if args.collect_ui_pipelines and not args.gesture_test:
         ap.error("--collect-ui-pipelines requires --gesture-test")
+    if (args.collect_ir3 or args.ir3_seed) and (not args.pipeline_cache or args.target == "system"):
+        ap.error("IR3 cache options require a helper and a four-client --pipeline-cache")
     if (args.record_air_variants or args.air_variant_logs) and not args.pipeline_cache:
         ap.error("AIR variants require --pipeline-cache with a four-client UI packet")
     if args.record_air_variants and not args.gesture_test:
@@ -2200,6 +2239,7 @@ def main() -> int:
                 main_camera_module=args.main_camera_module, profile_gpu_passes=args.profile_gpu_passes,
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
+                collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed,
             )
             write_apfs_from_vtree(
                 mkapfs,

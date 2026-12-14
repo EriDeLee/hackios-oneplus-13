@@ -594,13 +594,15 @@ def fetch_loader_log(loader: RamLoader, out_file: Path | None) -> str:
 def collect_pipelines(loader: RamLoader, folder: Path) -> None:
     """After an orderly return the staged log must be saved before replacing it."""
     if __package__:
+        from . import ir3_cache
         from .build_images import pipeline_seeds
     else:
+        import ir3_cache
         from build_images import pipeline_seeds
     if loader.getvar("product") != "xnuloader" or not loader.getvar("result").startswith("returned "):
         raise RuntimeError("pipeline export requires a returned RAM boot")
     log = folder / "final.log"
-    for name in ("backboardd.harvest", "dodge-ui.harvest"):
+    for name in ("backboardd.harvest", "dodge-ui.harvest", "dodge.ir3"):
         if (folder / name).exists():
             raise FileExistsError(folder / name)
     data = loader.read_staged(2 << 20)
@@ -614,13 +616,17 @@ def collect_pipelines(loader: RamLoader, folder: Path) -> None:
     print(f"[WinUSB] Saved return log: {log}", flush=True)
     loader.command("oem recording")
     data = loader.read_staged(16 << 20)
-    seeds = pipeline_seeds(data)
-    target = folder / ("dodge-ui.harvest" if len(seeds) > 1 else "backboardd.harvest")
+    if data.startswith(b"DODGIR31"):
+        counts = f"IR3: {ir3_cache.archive(data).count}"
+        target = folder / "dodge.ir3"
+    else:
+        seeds = pipeline_seeds(data)
+        counts = ", ".join(f"{name}: {n}" for name, (_, n) in seeds.items())
+        target = folder / ("dodge-ui.harvest" if len(seeds) > 1 else "backboardd.harvest")
     with target.open("xb") as f:
         f.write(data)
     if target.read_bytes() != data:
         raise OSError("pipeline readback failed")
-    counts = ", ".join(f"{name}: {n}" for name, (_, n) in seeds.items())
     print(f"[WinUSB] Saved pipelines ({counts}): {target}, sha256={hashlib.sha256(data).hexdigest()}")
 
 

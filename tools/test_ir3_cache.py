@@ -1,0 +1,63 @@
+"""Exercise the Adreno handoff and the lookup used by Mesa 26.2.5."""
+import struct
+import unittest
+import uuid
+import zlib
+
+import ir3_cache
+
+
+IMAGE = "00000000-0000-0000-0000-000000000001"
+
+
+def item(key, plain, driver=b"d" * 64, size=None):
+    data = zlib.compress(plain)
+    body = b"\x01" + driver + b"\0Adreno (TM) 830\0\x08" + bytes(9)
+    body += struct.pack("<III", 0, ~zlib.crc32(data) & 0xffffffff, len(plain) if size is None else size) + data
+    return key + struct.pack("<I", len(body)) + body
+
+
+def packet(*items):
+    return b"DODGIR31" + IMAGE.encode() + struct.pack("<I", len(items)) + b"".join(items)
+
+
+class Ir3Tests(unittest.TestCase):
+    def test_mesa_lookup_uses_header_offset_and_complemented_crc(self):
+        original = {b"f" * 64: b"vertex" * 4096, b"0" * 64: b"fragment" * 53}
+        records = [item(k, v) for k, v in original.items()]
+        cache = ir3_cache.archive(packet(*records), IMAGE)
+        self.assertEqual(cache, ir3_cache.archive(packet(*reversed(records)), IMAGE))
+        self.assertEqual(cache.index[:16], b"\x81FOSSILIZEDB\0\0\0\x06")
+        self.assertEqual(cache.index[:16], cache.data[:16])
+        self.assertEqual(len(cache.index), 16 + 64 * len(original))
+        for key, plain in original.items():
+            pos, = [i for i in range(16, len(cache.index), 64) if cache.index[i:i + 16] == key[:16]]
+            self.assertEqual(cache.index[pos:pos + 40], key[:40])
+            offset, = struct.unpack_from("<Q", cache.index, pos + 56)
+            length, fmt, check, raw = struct.unpack_from("<4I", cache.data, offset)
+            self.assertEqual((fmt, raw), (1, length))
+            body = cache.data[offset + 16:offset + 16 + length]
+            self.assertEqual(zlib.crc32(body) ^ check, 0xffffffff)
+            self.assertEqual(zlib.decompress(body[104:]), plain)
+
+    def test_reject_wrong_library_or_mixed_drivers(self):
+        image = struct.pack("<8I", 0xfeedfacf, 0x100000c, 0x80000002, 6, 1, 24, 0, 0)
+        image += struct.pack("<II", 0x1b, 24) + uuid.UUID(IMAGE).bytes
+        self.assertEqual(ir3_cache.air_uuid(image), IMAGE)
+        with self.assertRaises(ValueError):
+            ir3_cache.air_uuid(image[:-1])
+        entry = item(b"0" * 64, b"shader")
+        with self.assertRaises(ValueError):
+            ir3_cache.archive(packet(entry), IMAGE[:-1] + "2")
+        with self.assertRaises(ValueError):
+            ir3_cache.archive(packet(entry, item(b"1" * 64, b"other", b"a" * 64)))
+
+    def test_fail_closed_on_partial_data_invalid_keys_and_index_collisions(self):
+        first = item(b"0" * 64, b"first")
+        p = packet(first)
+        for bad in (p[:-1], p + b"extra", p[:-1] + bytes([p[-1] ^ 1]),
+                    packet(first, item(b"0" * 16 + b"2" * 48, b"collision")),
+                    packet(item(b"/" * 64, b"invalid")), packet(item(b"d" * 64, b"large", size=1)),
+                    packet(item(b"d" * 64, b"tiny", size=2**32 - 1))):
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                ir3_cache.archive(bad)
