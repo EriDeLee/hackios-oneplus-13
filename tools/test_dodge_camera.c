@@ -135,6 +135,13 @@ run(struct fake *f, struct dodge_cam_result *r)
 int
 main(void)
 {
+	CHECK(dc_rt_confirm(true, 2, 1, 0, 0x100205, 0xe00000c8));
+	CHECK(dc_rt_confirm(false, 0x10, 0x80000000, 0x80000000, 0x100001, 0xe0000000));
+	for (unsigned i = 1; i < 8; ++i)
+		CHECK(!dc_rt_confirm(false, 0x10 | i, 0x80000000, 0x80000000, 0x100001, 0xe0000000));
+	CHECK(!dc_rt_confirm(false, 0x10, 1, 0x80000000, 0x100001, 0xe0000000));
+	CHECK(!dc_rt_confirm(false, 0x10, 0x80000000, 0, 0x100001, 0xe0000000));
+	CHECK(!dc_rt_confirm(false, 0x10, 0x80000000, 0x80000000, 0x100001, 0xe00000c8));
 	static uint64_t pt[4][512];
 	static uint8_t pixels[DC_RAW_EXTENT];
 	uint64_t page[] = {0x110000000ull, 0x110001000ull, 0x110002000ull, 0x110003000ull};

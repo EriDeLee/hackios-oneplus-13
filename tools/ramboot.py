@@ -83,7 +83,7 @@ BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
 BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
-               "ab-floor": 10}
+               "ab-floor": 10, "target-bands": 11}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
 CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7}
 HAPTIC_MARKERS = (b"dodge: haptic PMIH010X v1 ", b"dodge: haptic PCM ready ",
@@ -384,6 +384,7 @@ def encode_xnup_payload(
         if (not trial or window != EXTENDED_WINDOW or not required.issubset(args) or
                 (trial == "seven" and b"dodge: seven-core PMIC reader v1" not in kernel) or
                 (trial == "ab-floor" and b"dodge: partial v1 " not in kernel) or
+                (trial == "target-bands" and b"dodge: target capacity v1 " not in kernel) or
                 any(a.partition("=")[0] in incompatible for a in args) or
                 not all(m in kernel for m in PERF_MARKERS)):
             raise ValueError("performance trial needs its matching kernel and isolated timed native RAM profile")
@@ -458,7 +459,7 @@ def encode_xnup_payload(
         raise ValueError("PHY5 needs the link kernel and --camera-phy-module")
     if burst_mode >= 5 and (
             b"dodge: CSI cold v3 " not in kernel or b"dodge: CSI fabric v1 " not in kernel or
-            b"dodge: CSI RT state v2 " not in kernel):
+            b"dodge: CSI RT state v3 " not in kernel):
         raise ValueError("camera fabric requires the PJZ110 RT clock and reset-mask checks")
     if burst_mode >= 6 and (not usb or haptics or not direct or
                             not all(m in kernel for m in (b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 "))):

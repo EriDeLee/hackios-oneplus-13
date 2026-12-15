@@ -64,6 +64,19 @@ dc_csi_unrouted(uint32_t cfg0, uint32_t cfg1, uint32_t cap, uint32_t top, uint32
 }
 
 static bool
+dc_rt_confirm(bool up, uint32_t level, uint32_t branch, uint32_t cmd, uint32_t cfg, uint32_t status)
+{
+	/* .402 drivers/soc/qcom/crm-v2.c:65,1009: CURR_PER_OL_MASK=7.
+	 * R161 saw 0x10 at CP0 with both the root and the branch off. */
+	if (level == UINT32_MAX || branch == UINT32_MAX || cmd == UINT32_MAX || cfg == UINT32_MAX)
+		return false;
+	if (up) return (level & 7u) == 2 && status == 0xe00000c8u &&
+	    (branch & 0x80000001u) == 1u && !(cmd & 0x80000003u) && cfg == 0x100205u;
+	return !(level & 7u) && status == 0xe0000000u && (branch & 0x80000001u) == 0x80000000u &&
+	    (cmd & 0x80000003u) == 0x80000000u && (cfg & ~1u) == 0x100000u;
+}
+
+static bool
 dc_packets_match(const struct dc_packet *before, const struct dc_packet *after)
 {
 	/* Capture must be new, on VC0, with one complete RAW10 line's word

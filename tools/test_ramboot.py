@@ -262,7 +262,7 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: CSI cold v3 \0dodge: CSI fabric v1 ")
         with self.assertRaisesRegex(ValueError, "camera fabric"):
             self.build(*args, "--battery-dsp", "--camera-burst", "fabric")
-        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: CSI RT state v2 ")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: CSI RT state v3 ")
         for mode, value in (("link", 3), ("packets", 4), ("fabric", 5)):
             full = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"]
             self.assertIn(f"dodge_camera_rx=1 dodge_burst={value}".encode(), full)
@@ -443,6 +443,11 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: partial v1 ")
         partial = self.build(*args, "--perf-trial", "ab-floor")[b"cmdline"]
         self.assertEqual(partial.replace(b" dodge_perf=10 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "target-bands")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: target capacity v1 ")
+        bands = self.build(*args, "--perf-trial", "target-bands")[b"cmdline"]
+        self.assertEqual(bands.replace(b" dodge_perf=11 ", b" "), base)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

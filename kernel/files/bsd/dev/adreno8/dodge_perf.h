@@ -18,6 +18,7 @@ enum {
 	DODGE_CPU_OBSERVE = 8,
 	DODGE_DRAW_SLOTS = 9,
 	DODGE_AB_FLOOR = 10,
+	DODGE_TARGET_BANDS = 11,
 };
 
 #ifdef __cplusplus
@@ -27,6 +28,36 @@ unsigned dodge_perf_trial(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* Shared by the compositor return policy and its optional miss path.
+ * The boundary of every class fits even its smallest request under
+ * the existing +25% kept-buffer rule. Sizes are in half MiB. */
+static inline uint64_t
+dodge_band_end(unsigned band)
+{
+	const uint8_t ends[] = {20, 25, 31, 38, 47, 58, 72};
+	return band < 7 ? (uint64_t)ends[band] << 19 : 0;
+}
+
+static inline unsigned
+dodge_target_band(uint64_t size)
+{
+	if (size < (8ull << 20)) return 7;
+	for (unsigned i = 0; i < 7; i++) if (size <= dodge_band_end(i)) return i;
+	return 7;
+}
+
+/* R160: increasing pairs of private scratch requests reached 21, 25,
+ * 27 and 36 MiB during one Library transition. Only change a miss,
+ * never the request, retirement checks, ledger or eligibility of a hit. */
+static inline uint64_t
+dodge_sweep_capacity(uint64_t request, uint64_t ordinary, uint64_t live, uint64_t budget)
+{
+	uint64_t end = dodge_band_end(dodge_target_band(request));
+	if (budget < (320ull << 20) || !end || end <= ordinary || ordinary < request ||
+	    end - request > request / 4 || live > (512ull << 20) - end) return ordinary;
+	return end;
+}
 
 /* Resolve the two physical domains from the loader's actual logical order.
  * A partially populated topology is not a placement candidate. */

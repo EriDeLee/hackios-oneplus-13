@@ -10,34 +10,25 @@ static const uint32_t dc_rt_axi[] = { CAMCC_CAMNOC_AXI_RT_CBCR, CAMCC_CAMNOC_RT_
 
 /* camcc-sun.c:1659-1693: AXI_RT uses clk_branch2_crm_ops, with no
  * software enable/disable. The child IFE_LITE uses clk_branch2_ops.
- * The CRM may keep a PLL selector in CFG at CP0 after the gate stops. */
+ * Require the acknowledged vote and both actual clock states. */
 static bool
 dc_rt_check(bool up)
 {
 	const unsigned vcd = CAM_CRM_C + 8 * CAM_CRM_VCD_STRIDE;
-	uint32_t level = 0, branch = 0, cmd = 0, cfg = 0;
+	uint32_t level = 0, branch = 0, cmd = 0, cfg = 0, status = 0;
 	bool ok = false;
 	for (unsigned tries = 0; tries < 500; ++tries) {
 		level = reg_rd(cam_crm_base, vcd + 0x6c);
 		branch = reg_rd(camcc_base, CAMCC_CAMNOC_AXI_RT_CBCR);
 		cmd = reg_rd(camcc_base, CAMCC_CAMNOC_AXI_RT_CMD_RCGR);
 		cfg = reg_rd(camcc_base, CAMCC_CAMNOC_AXI_RT_CFG_RCGR);
-		if (level == UINT32_MAX || branch == UINT32_MAX || cmd == UINT32_MAX || cfg == UINT32_MAX)
-			break;
-		bool on = !(branch & (1u << 31)) || ((branch >> 28) & 7u) == 2;
-		bool off = (branch & 0x80000001u) == 0x80000000u;
-		if (up) {
-			ok = on && !(cmd & 0x80000001u) && (cfg & CAM_RCG_FIELDS) == 0x100205u;
-		} else {
-			ok = off && !(cmd & 1u) && !level;
-		}
+		status = reg_rd(cam_crm_base, CAM_CRM_RT_SW + 12);
+		ok = dc_rt_confirm(up, level, branch, cmd, cfg, status);
 		if (ok) break;
 		delay_for_interval(10, NSEC_PER_USEC);
 	}
-	printf("dodge: CSI RT state v2 %u level %#x cmd %#x cfg %#x gate %#x lut %#x/%#x status %#x ok %u\n",
-	    (unsigned)up, level, cmd, cfg, branch, reg_rd(cam_crm_base, vcd + 0x150),
-	    reg_rd(cam_crm_base, vcd + 0x150 + CAM_CRM_LEVEL_STRIDE),
-	    reg_rd(cam_crm_base, CAM_CRM_RT_SW + 12), (unsigned)ok);
+	printf("dodge: CSI RT state v3 %u level %u raw %#x cmd %#x cfg %#x gate %#x status %#x ok %u\n",
+	    (unsigned)up, level & 7u, level, cmd, cfg, branch, status, (unsigned)ok);
 	return ok;
 }
 

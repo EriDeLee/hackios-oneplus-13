@@ -65,12 +65,15 @@ dc_writer_prepare(struct dc_writer *w, const struct dc_dma *m)
 	uint32_t shape = reg_rd(csid_lite_base, CAM980_WM_IMAGE_CFG0);
 	uint32_t stride = reg_rd(csid_lite_base, CAM980_WM_IMAGE_CFG2);
 	uint32_t inc = reg_rd(csid_lite_base, CAM980_WM_FRAME_INCR);
-	printf("dodge: IFE layout v1 %#x %#x %u %u %#x %#x\n", path, shape, stride, inc,
-	    reg_rd(csid_lite_base, CAM980_WM_ADDR_CONFIG), reg_rd(csid_lite_base, CAM980_WM_PACKER));
+	uint32_t disabled = reg_rd(csid_lite_base, CAM980_WM_CFG);
+	printf("dodge: IFE layout v1 %#x %#x %u %u %#x %#x WM0 %#x header %#x status %#x\n",
+	    path, shape, stride, inc, reg_rd(csid_lite_base, CAM980_WM_ADDR_CONFIG),
+	    reg_rd(csid_lite_base, CAM980_WM_PACKER), disabled, reg_rd(csid_lite_base, CAM980_WM_HEADER),
+	    reg_rd(csid_lite_base, CAM980_BUF_STATUS));
 	if (path != (DC_RAW_PATH | (1u << 31)) || shape != DC_RAW_SHAPE || stride != DC_RAW_STRIDE ||
 	    inc != DC_RAW_BYTES >> 8 || reg_rd(csid_lite_base, CAM980_WM_ADDR_CONFIG) ||
 	    reg_rd(csid_lite_base, CAM980_WM_PACKER) || reg_rd(csid_lite_base, CAM980_WM_HEADER) ||
-	    reg_rd(csid_lite_base, CAM980_WM_CFG) || reg_rd(csid_lite_base, CAM980_WM_FIFO) ||
+	    (disabled && disabled != 0x50) || reg_rd(csid_lite_base, CAM980_WM_FIFO) ||
 	    reg_rd(csid_lite_base, CAM980_BUF_STATUS) ||
 	    reg_rd(cam_smmu_base, CAM_SMMU_SMR(m->slot)) != (CAM_SMMU_SMR_VALID | CAM_SMMU_SID_IFE) ||
 	    (reg_rd(cam_smmu_base, CAM_SMMU_S2CR(m->slot)) & 0x300ffu) != cam_smmu_bank ||
@@ -133,8 +136,9 @@ dc_writer_drain(struct dc_writer *w)
 	csid_wr(CAM980_TOP_MASK, 1);
 	csid_wr(CAM980_BUF_CLEAR, CAM980_RDI0_DONE);
 	csid_wr(CAM980_IRQ_COMMAND, 1);
+	uint32_t cfg = reg_rd(csid_lite_base, CAM980_WM_CFG);
 	w->drained = cam_poll(csid_lite_base, CAM980_WM_FIFO, UINT32_MAX, 0, 100000) &&
-	    !reg_rd(csid_lite_base, CAM980_WM_CFG) && !reg_rd(csid_lite_base, CAM980_PATH_CFG0) &&
+	    (!cfg || cfg == 0x50) && !reg_rd(csid_lite_base, CAM980_PATH_CFG0) &&
 	    !reg_rd(csid_lite_base, CAM980_BUF_MASK) && !reg_rd(csid_lite_base, CAM980_PATH_MASK) &&
 	    !reg_rd(csid_lite_base, CAM980_RX_MASK) && cam_native_idle();
 	return w->drained;

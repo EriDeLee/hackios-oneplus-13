@@ -326,20 +326,15 @@ dodgeTargetCapacity(uint64_t bytes, bool displayClient)
 static unsigned
 dodgeTargetBand(uint64_t size)
 {
-\tif (size < DODGE_LARGE_TARGET || size > (36ull << 20)) return 7;
-\tif (size <= (10ull << 20)) return 0;
-\tif (size <= (25ull << 19)) return 1;
-\tif (size <= (31ull << 19)) return 2;
-\tif (size <= (19ull << 20)) return 3;
-\tif (size <= (47ull << 19)) return 4;
-\tif (size <= (29ull << 20)) return 5;
-\treturn 6;
+\treturn dodge_target_band(size);
 }
 
 /* Display-only counters, protected by gGPULock. */
 static struct {
 \tuint32_t hits, made, rounded, exact_retry, retired_checks, retired_hits;
 \tuint32_t hit_band[8], new_band[8], redirected, low_budget, ordinary;
+\tuint32_t widened;
+\tuint64_t widened_bytes;
 \tuint64_t extra, slowest, making, allocated, peak_budget;
 } dodgeTargets;
 
@@ -409,6 +404,9 @@ dodgeTargetReport(void)
 \tif (dodgeTargets.retired_checks)
 \t\tIOLog("dodge: retired targets %u taken of %u matches\\n",
 \t\t    dodgeTargets.retired_hits, dodgeTargets.retired_checks);
+\tif (dodge_target_trial)
+\t\tIOLog("dodge: target capacity v1 %u %llu\\n", dodgeTargets.widened,
+\t\t    (unsigned long long)dodgeTargets.widened_bytes);
 \tdodgeTargets = {};
 }""",
     )
@@ -535,6 +533,7 @@ dodgeTargetReport(void)
 \t\t\t}
 \t\t}
 \t}
+\tconst uint64_t liveAtMiss = fBufferBytes;
 \tioUnlock(io, acq);
 \tgpuGarbageFlush(&garbage);
 \t/*
@@ -553,7 +552,10 @@ dodgeTargetReport(void)
 \t\twired = memory->prepare();
 \t}""",
         """\tconst uint64_t requested = size;
-\tconst uint64_t capacity = dodgeTargetCapacity(requested, fDodgeDisplayClient);
+\tconst uint64_t ordinary = dodgeTargetCapacity(requested, fDodgeDisplayClient);
+\tconst uint64_t capacity = dodge_target_trial && fDodgeDisplayClient && gGPUKeep &&
+\t    requested >= DODGE_LARGE_TARGET && requested <= (36ull << 20) ?
+\t    dodge_sweep_capacity(requested, ordinary, liveAtMiss, dodgeKeptBudget(true)) : ordinary;
 \tsize = capacity;
 \tIOReturn wired, owned;
 \tfor (;;) {
@@ -578,6 +580,10 @@ dodgeTargetReport(void)
 \t\t\tdodgeTargets.new_band[dodgeTargetBand(requested)]++;
 \t\t\tdodgeTargets.rounded += size != requested;
 \t\t\tdodgeTargets.exact_retry += size != capacity;
+\t\t\tif (size > ordinary) {
+\t\t\t\tdodgeTargets.widened++;
+\t\t\t\tdodgeTargets.widened_bytes += size - ordinary;
+\t\t\t}
 \t\t\tdodgeTargets.extra += size - requested;
 \t\t\tdodgeTargets.making += cost;
 \t\t\tdodgeTargets.allocated += size;
