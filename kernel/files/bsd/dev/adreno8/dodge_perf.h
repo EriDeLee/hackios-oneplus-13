@@ -20,6 +20,7 @@ enum {
 	DODGE_AB_FLOOR = 10,
 	DODGE_TARGET_BANDS = 11,
 	DODGE_RETURN_WINDOW = 12,
+	DODGE_IDLE_BIG = 13,
 };
 
 #ifdef __cplusplus
@@ -86,6 +87,20 @@ dodge_prime_available(uint64_t primes, unsigned cores, uint32_t big_khz, uint32_
 	return cores == 4 && !(primes & ~15ull) && __builtin_popcount((unsigned)primes) == 2 &&
 	    cool && touched && now >= touched && now - touched < window &&
 	    big_khz && prime_khz >= big_khz && prime_khz >= 2400000;
+}
+
+/* R154/R168: during long pulls the prime cluster was often at 1.4 or
+ * 1.69 GHz while the big cluster stayed at 2.4 GHz. Only hint the latter
+ * across a sustained >= 4:3 frequency inversion. Still defer to XNU for
+ * final idle, priority, affinity and migration checks. */
+static inline uint64_t
+dodge_idle_big_mask(uint64_t primes, unsigned cores, uint32_t big_khz, uint32_t prime_khz,
+    uint64_t touched, uint64_t now, uint64_t window, bool eligible)
+{
+	if (!eligible || cores != 4 || (primes & ~15ull) || __builtin_popcount((unsigned)primes) != 2 ||
+	    !touched || now < touched || now - touched >= window || !prime_khz ||
+	    big_khz < 2200000 || 3ull * big_khz < 4ull * prime_khz) return 0;
+	return 15u ^ primes;
 }
 
 /* The logical CPU which exhausted a UI timeslice supplies a demand hint

@@ -35,7 +35,7 @@ dc_video_begin(struct dc_video *v, const uint8_t *sensor, const uint8_t *phy)
 	v->powered = true;
 	if (!b->mode_ok || !b->titan_owned) return false;
 	dc_rx_identify(&b->rx);
-	if (!b->rx.identified) return false;
+	if (!b->rx.identified || !dc_extra_idle()) return false;
 	for (unsigned i = 0; i < 2; ++i) {
 		const struct dc_phy_rail *r = &dc_phy_rails[i];
 		struct dc_phy_state state;

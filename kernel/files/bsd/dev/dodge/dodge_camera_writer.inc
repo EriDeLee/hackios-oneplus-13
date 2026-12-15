@@ -5,11 +5,21 @@ struct dc_writer {
 	bool configured, submitted, completed, drained;
 };
 
+/* cam_vfe_lite98x.h: the last two clients are at 1b00/1c00, not
+ * adjacent to the common block. Include both in the idle proof. */
+static bool
+dc_extra_idle(void)
+{
+	for (unsigned off = 0x1b00; off <= 0x1c00; off += 0x100)
+		if ((reg_rd(csid_lite_base, off) & 1u) || reg_rd(csid_lite_base, off + 0x98)) return false;
+	return true;
+}
+
 static bool
 dc_writer_prepare(struct dc_writer *w, const struct dc_dma *m)
 {
 	w->step = 1;
-	if (!m->translated || !m->published || !cam_native_idle() ||
+	if (!m->translated || !m->published || !cam_native_idle() || !dc_extra_idle() ||
 	    reg_rd(csid_lite_base, CAM980_RX_CFG0) != DC_CSI_RX0 ||
 	    reg_rd(csid_lite_base, CAM980_RX_CFG1) != DC_CSI_RX1 ||
 	    reg_rd(csid_lite_base, CAM980_WM_CONSUMED) == DC_RAW_WM ||
@@ -59,6 +69,8 @@ dc_writer_prepare(struct dc_writer *w, const struct dc_dma *m)
 	csid_wr(CAM980_WM_PREFETCH, 0);
 	csid_wr(CAM980_WM_PREFETCH_MASK, 0);
 	csid_wr(CAM980_WM_ADDR_CONFIG, 0);
+	/* .402 cam_vfe_bus_ver3_start_wm: report WM constraints in STATUS_1. */
+	csid_wr(0x177c, 11u << 8);
 	/* Preserve system_cache_cfg. Read back every field bounding the
 	 * write before placing an address in the hardware queue. */
 	uint32_t path = reg_rd(csid_lite_base, CAM980_PATH_CFG0);
@@ -74,6 +86,7 @@ dc_writer_prepare(struct dc_writer *w, const struct dc_dma *m)
 	    inc != DC_RAW_BYTES >> 8 || reg_rd(csid_lite_base, CAM980_WM_ADDR_CONFIG) ||
 	    reg_rd(csid_lite_base, CAM980_WM_PACKER) || reg_rd(csid_lite_base, CAM980_WM_HEADER) ||
 	    (disabled && disabled != 0x50) || reg_rd(csid_lite_base, CAM980_WM_FIFO) ||
+	    reg_rd(csid_lite_base, CAM980_WM_CACHE) != 0x20 ||
 	    reg_rd(csid_lite_base, CAM980_BUF_STATUS) ||
 	    reg_rd(cam_smmu_base, CAM_SMMU_SMR(m->slot)) != (CAM_SMMU_SMR_VALID | CAM_SMMU_SID_IFE) ||
 	    (reg_rd(cam_smmu_base, CAM_SMMU_S2CR(m->slot)) & 0x300ffu) != cam_smmu_bank ||
@@ -107,6 +120,20 @@ dc_writer_wait(struct dc_writer *w, uint32_t expected)
 		}
 		dc_burst_wait(500);
 	}
+	if (!w->completed) {
+		/* Sample before MODE_SELECT and RESET destroy the distinction
+		 * between a stalled bus, a malformed request and a translation fault. */
+		uint32_t fsr = reg_rd(cam_smmu_base, cam_smmu_cb_offset + CAM_SMMU_FSR);
+		printf("dodge: WM stall v1 %u %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
+		    w->waited, w->buf, w->path, w->overflow, reg_rd(csid_lite_base, 0x1264),
+		    reg_rd(csid_lite_base, 0x1270), reg_rd(csid_lite_base, 0x1780),
+		    reg_rd(csid_lite_base, 0x1784), reg_rd(csid_lite_base, CAM980_WM_FIFO), fsr);
+		if (fsr != UINT32_MAX && (fsr & CAM_SMMU_FSR_FAULT))
+			printf("dodge: WM fault v1 %#x %#x %#x\n",
+			    reg_rd(cam_smmu_base, cam_smmu_cb_offset + CAM_SMMU_FAR + 4),
+			    reg_rd(cam_smmu_base, cam_smmu_cb_offset + CAM_SMMU_FAR),
+			    reg_rd(cam_smmu_base, cam_smmu_cb_offset + 0x68));
+	}
 	return w->completed;
 }
 
@@ -132,7 +159,11 @@ static bool
 dc_writer_drain(struct dc_writer *w)
 {
 	if (!w->configured) return true;
-	if (!cam_native_reset(true)) return false;
+	if (!cam_native_reset(true)) {
+		printf("dodge: WM reset failed v1 %#x %#x %u\n", cam_capture.reset_status,
+		    reg_rd(csid_lite_base, CAM980_TOP_STATUS), (unsigned)cam_native_reset_failed);
+		return false;
+	}
 	csid_wr(CAM980_PATH_CONTROL, 0);
 	csid_wr(CAM980_PATH_CFG0, 0);
 	csid_wr(CAM980_WM_CFG, 0);
@@ -146,7 +177,11 @@ dc_writer_drain(struct dc_writer *w)
 	w->drained = cam_poll(csid_lite_base, CAM980_WM_FIFO, UINT32_MAX, 0, 100000) &&
 	    (!cfg || cfg == 0x50) && !reg_rd(csid_lite_base, CAM980_PATH_CFG0) &&
 	    !reg_rd(csid_lite_base, CAM980_BUF_MASK) && !reg_rd(csid_lite_base, CAM980_PATH_MASK) &&
-	    !reg_rd(csid_lite_base, CAM980_RX_MASK) && cam_native_idle();
+	    !reg_rd(csid_lite_base, CAM980_RX_MASK) && cam_native_idle() && dc_extra_idle();
+	printf("dodge: WM drain v1 %#x %#x %#x %#x %#x %#x %#x %u\n", cam_capture.reset_status,
+	    cfg, reg_rd(csid_lite_base, CAM980_WM_FIFO), reg_rd(csid_lite_base, CAM980_PATH_CFG0),
+	    reg_rd(csid_lite_base, CAM980_BUF_MASK), reg_rd(csid_lite_base, CAM980_PATH_MASK),
+	    reg_rd(csid_lite_base, CAM980_RX_MASK), (unsigned)w->drained);
 	return w->drained;
 }
 

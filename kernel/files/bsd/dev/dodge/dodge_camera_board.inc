@@ -483,7 +483,7 @@ dc_burst_probe(struct dodge_cam_board *b)
 		struct dc_phy_state state;
 		bool ready = dc_link_up(&link);
 		bool packets = false, bus = false, mapped = false, image = false;
-		if (ready && b->burst >= 4 && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
+		if (ready && b->burst >= 4 && dc_extra_idle() && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
 		    dc_phy_observe(b, 1, &state) == DC_PHY_POWERED) {
 			if (b->burst == 4) packets = dc_link_packets(&link, b->phy_program, &b->observed);
 			if (b->burst >= 5 && dc_csi_cold(&link, true))

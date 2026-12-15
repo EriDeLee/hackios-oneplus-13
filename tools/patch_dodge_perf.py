@@ -24,7 +24,8 @@ def foreground(cpu: Path, change):
            "perfctl_state_update(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp,")
     change(cpu, "\tgoverning = mode == 1 || mode == 3;", r"""	unsigned trial = dodge_perf_trial();
 	dodge_foreground = trial == DODGE_FOREGROUND;
-	dodge_placement = trial == DODGE_PLACEMENT;
+	dodge_idle_big = trial == DODGE_IDLE_BIG;
+	dodge_placement = trial == DODGE_PLACEMENT || dodge_idle_big;
 	dodge_observe_cpu = dodge_foreground || dodge_placement || trial == DODGE_CPU_OBSERVE ||
 	    trial == DODGE_CEILING || trial == DODGE_SEVEN;
 	for (unsigned i = 0; dodge_placement && i < topology->num_cpus && i < MAX_CORES; i++) {
@@ -48,7 +49,7 @@ def foreground(cpu: Path, change):
 		if (dodge_foreground) os_atomic_store(&dodge_first_touch, now, relaxed);""")
     change(cpu, "\t\tuint32_t busy[PERF_DOMAINS] = { 0 };", """		uint32_t busy[PERF_DOMAINS] = { 0 };
 		uint64_t recent[PERF_DOMAINS] = { 0 };
-		unsigned cool_domains = 0;""")
+		unsigned cool_domains = 0, fresh_domains = 0;""")
     change(cpu, "\t\t\tidle_span = MIN(idle - idle_before[i], span);", """			if (dodge_observe_cpu) {
 				uint64_t expiry = os_atomic_load(&dodge_ui_expiry[i], relaxed);
 				recent[d] = MAX(recent[d], expiry);
@@ -62,6 +63,8 @@ def foreground(cpu: Path, change):
     change(cpu, "\t\t\tif (want > pd->now || pd->limit < pd->now) {", """			if (dodge_observe_cpu) {
 				bool cool = !panel_idle && valid && raw_peak && t < RELEASE_TENTHS;
 				if (cool && pd->limit == pd->ceiling) cool_domains++;
+				if (dodge_idle_big && !panel_idle && valid && raw_peak && t < HOT_TENTHS &&
+				    (d || (t < HOT_TENTHS - 10 && pd->limit == pd->ceiling))) fresh_domains++;
 				dodge_pressure[d] += recent[d] && recent[d] <= now && now - recent[d] <= dodge_tick_abs;
 			}
 			if (dodge_foreground) {
@@ -76,12 +79,29 @@ def foreground(cpu: Path, change):
 			/* Both levels must be accepted, both sensor peaks fresh. Expire the hint
 			 * even if the governor subsequently misses its wakeup. */
 			bool ready = cool_domains == PERF_DOMAINS && !perf_domain[0].refused && !perf_domain[1].refused;
-			bool prefer = dodge_prime_available(dodge_prime_mask, topology->num_cpus,
-			    perf_domain[0].khz[perf_domain[0].now], perf_domain[1].khz[perf_domain[1].now],
-			    touched, now, boost_abs, ready);
+			uint32_t big = perf_domain[0].khz[perf_domain[0].now];
+			uint32_t prime = perf_domain[1].khz[perf_domain[1].now];
+			uint64_t prefer = 0;
+			if (dodge_idle_big) {
+				bool fresh = fresh_domains == PERF_DOMAINS && !perf_domain[0].refused && !perf_domain[1].refused;
+				uint64_t mask = dodge_idle_big_mask(dodge_prime_mask, topology->num_cpus,
+				    big, prime, touched, now, boost_abs, fresh);
+				if (mask) {
+					dodge_inversions++;
+					if (dodge_inversion_at && now > dodge_inversion_at &&
+					    now - dodge_inversion_at <= 2 * dodge_tick_abs) {
+						prefer = mask;
+						dodge_eligible_ticks++;
+					}
+				}
+				dodge_inversion_at = mask ? now : 0;
+			} else if (dodge_prime_available(dodge_prime_mask, topology->num_cpus,
+			    big, prime, touched, now, boost_abs, ready)) {
+				prefer = dodge_prime_mask;
+			}
 			uint64_t until = prefer ? MIN(touched + boost_abs, now + 2 * dodge_tick_abs) : 0;
 			os_atomic_store(&dodge_hint_until, until, relaxed);
-			os_atomic_store(&dodge_idle_prime, prefer ? dodge_prime_mask : 0, release);
+			os_atomic_store(&dodge_idle_hint, prefer, release);
 		}
 		absolutetime_to_nanoseconds(span, &ns);
 		report_ns += ns;""")
@@ -89,6 +109,10 @@ def foreground(cpu: Path, change):
 	if (dodge_observe_cpu) {
 		const ml_topology_info_t *topo = ml_get_topology_info();
 		printf("dodge: placement v1 %u %u\n", reports, os_atomic_xchg(&dodge_hint_changes, 0, relaxed));
+		if (dodge_idle_big) {
+			printf("dodge: frequency inversion v1 %u %u %u\n", reports, dodge_inversions, dodge_eligible_ticks);
+			dodge_inversions = dodge_eligible_ticks = 0;
+		}
 		for (unsigned i = 0; i < topo->num_cpus && i < MAX_CORES; i++) {
 			printf("dodge: UI quanta v1 %u %u %u %u\n", reports, i,
 			    (unsigned)((topo->cpus[i].phys_id >> 16) & 0xff), os_atomic_xchg(&dodge_quanta[i], 0, relaxed));

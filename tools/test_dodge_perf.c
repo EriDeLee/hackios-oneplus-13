@@ -32,6 +32,12 @@ governors(void)
 	CHECK(dodge_return_window(896ull << 20, 384ull << 20) == (224ull << 20));
 	for (unsigned mask = 0; mask < 256; mask++) {
 		bool pair = mask == 3 || mask == 5 || mask == 6 || mask == 9 || mask == 10 || mask == 12;
+		CHECK(dodge_idle_big_mask(mask, 4, 2400000, 1689600, 1, 550, 550, true) == (pair ? 15u ^ mask : 0u));
+		CHECK(!dodge_idle_big_mask(mask, 4, 2400000, 1958400, 1, 550, 550, true));
+		CHECK(!dodge_idle_big_mask(mask, 4, 2400000, 1689600, 1, 551, 550, true));
+		CHECK(!dodge_idle_big_mask(mask, 4, 2400000, 0, 1, 550, 550, true));
+		CHECK(!dodge_idle_big_mask(mask, 4, 2400000, 1401600, 1, 550, 550, false));
+		CHECK(!dodge_idle_big_mask(mask, 7, 2400000, 1401600, 1, 550, 550, true));
 		CHECK(dodge_prime_available(mask, 4, 2400000, 2438400, 1, 550, 550, true) == pair);
 		/* R117: a throttled prime should not be preferred over a faster big core. */
 		CHECK(!dodge_prime_available(mask, 4, 2400000, 1401600, 1, 10, 550, true));

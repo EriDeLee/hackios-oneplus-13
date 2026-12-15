@@ -283,6 +283,11 @@ class ResidentKernelTests(unittest.TestCase):
             self.build(*direct, "frame")
         self.kernel.write_bytes(self.kernel.read_bytes() +
                                 b"\0dodge: IFE single v1 \0dodge: RAW10 pixels v1 \0dodge: IFE done v1 ")
+        with self.assertRaisesRegex(ValueError, "requires CPAS"):
+            self.build(*direct, "frame")
+        self.kernel.write_bytes(self.kernel.read_bytes() +
+                                b"\0dodge: CPAS static v1 \0dodge: CPAS stop v1 \0dodge: RT1 QoS v1 "
+                                b"\0dodge: WM stall v1 \0dodge: WM drain v1 ")
         cmd = self.build(*direct, "frame")[b"cmdline"][:-1].decode()
         self.assertIn("dodge_burst=7", cmd.split())
         with self.assertRaises(ValueError):
@@ -477,6 +482,11 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: return window v1 \0dodge: wire v1 ")
         pressure = self.build(*args, "--perf-trial", "return-window")[b"cmdline"]
         self.assertEqual(pressure.replace(b" dodge_perf=12 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "idle-big")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: frequency inversion v1 ")
+        hint = self.build(*args, "--perf-trial", "idle-big")[b"cmdline"]
+        self.assertEqual(hint.replace(b" dodge_perf=13 ", b" "), base)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

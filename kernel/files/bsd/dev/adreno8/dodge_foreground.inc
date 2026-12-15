@@ -4,7 +4,7 @@ dodge_perf_trial(void)
 {
 	uint32_t arm = 0, value = 0;
 	if (!platform_is_dodge() || !PE_parse_boot_argn("dodge_perf", &arm, sizeof(arm)) ||
-	    arm < DODGE_FOREGROUND || arm > DODGE_RETURN_WINDOW) return DODGE_BASELINE;
+	    arm < DODGE_FOREGROUND || arm > DODGE_IDLE_BIG) return DODGE_BASELINE;
 	const char *const required[] = {
 		"dodge_gestures", "dodge_timing", "dodge_direct", "dodge_adaptive_refresh",
 		"gpu_recover", "cpufreq", "metal",
@@ -27,10 +27,13 @@ dodge_perf_trial(void)
 }
 
 static bool dodge_foreground, dodge_placement, dodge_observe_cpu;
+static bool dodge_idle_big;
+static uint32_t dodge_inversions, dodge_eligible_ticks;
+static uint64_t dodge_inversion_at;
 static uint64_t dodge_first_touch, dodge_ui_expiry[MAX_CORES], dodge_tick_abs;
 static uint32_t dodge_pulses[PERF_DOMAINS], dodge_pressure[PERF_DOMAINS];
 static uint32_t dodge_quanta[MAX_CORES];
 static uint64_t dodge_prime_mask;
 /* Published by the governor. Only the scheduler writes the hint count. */
-uint64_t dodge_idle_prime, dodge_hint_until;
+uint64_t dodge_idle_hint, dodge_hint_until;
 uint32_t dodge_hint_changes;
