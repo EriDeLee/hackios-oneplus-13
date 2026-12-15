@@ -20,7 +20,7 @@ ROLES = re.compile(r"dodge: roles (\d+) (incomplete|(?:\d+ ){7}\d+)\s*$")
 SAMPLED, STORE, CLEARED, RESTORE, SYSMEM = 1, 2, 4, 8, 16
 SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 SCRATCH = re.compile(r"dodge: scratch (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
-MAP = re.compile(r"dodge: map v1 ((?:\d+ ){6}\d+)\s*$")
+MAP = re.compile(r"dodge: map v([12]) ((?:\d+ ){6}\d+)(?: (\d+))?\s*$")
 MAP_PHASES = ("before_relock_us", "relock_us", "reserve_handle_us", "map_pages_us", "publish_finish_us")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
@@ -169,17 +169,21 @@ class Timeline:
                 ):
                     raise ValueError("invalid first-use allocation record")
                 unique(self.scratch, fence, (count, missed, size, start, end))
-            elif "dodge: map v1 " in line and (m := MAP.search(line)):
-                fence, *marks = map(int, m[1].split())
-                if not 0 < fence < 1 << 27 or not marks[0] or marks != sorted(marks) or marks[-1] - marks[0] < 1000:
+            elif "dodge: map v" in line and (m := MAP.search(line)):
+                fence, *marks = map(int, m[2].split())
+                segments = int(m[3]) if m[3] is not None else None
+                if ((m[1] == "2") != (segments is not None) or segments == 0 or
+                        not 0 < fence < 1 << 27 or not marks[0] or
+                        marks != sorted(marks) or marks[-1] - marks[0] < 1000):
                     raise ValueError("invalid mapping timestamps")
-                unique(self.mapping, fence, marks)
+                unique(self.mapping, fence, (marks, segments))
             elif "GPU recovery completed" in line or "dodge: GPU terminal" in line:
                 raise ValueError("GPU recovery or loss in capture")
 
         self.jobs = []
         self.clock = None
-        if not (queued or retired or anchors or samples or self.refs or self.sources or self.scratch or self.roles):
+        if not (queued or retired or anchors or samples or self.refs or self.sources or
+                self.scratch or self.roles or self.mapping):
             return
         offset, self.clock = clock_offset(anchors, samples)
         down, up = touches[0].down, touches[-1].up
@@ -207,9 +211,11 @@ class Timeline:
             if fence in self.scratch and (job.client != COMPOSITOR or self.scratch[fence][-1] > job.queued):
                 raise ValueError("inconsistent first-use allocation owner or time")
             if fence in self.mapping:
-                marks = self.mapping[fence]
+                marks, segments = self.mapping[fence]
                 if fence not in self.scratch or self.scratch[fence][-2:] != (marks[0], marks[-1]):
                     raise ValueError("mapping timestamps do not match first-use allocation")
+                if segments and segments * 4096 > self.scratch[fence][2]:
+                    raise ValueError("too many physical segments in mapping")
             if self.jobs and (self.jobs[-1].end > job.start or self.jobs[-1].queued > job.queued):
                 raise ValueError("overlapping or unordered GPU jobs")
             self.jobs.append(job)
@@ -226,7 +232,7 @@ class Timeline:
                 yield job, us
 
     def map_phases(self, fence):
-        marks = self.mapping[fence]
+        marks, _ = self.mapping[fence]
         return {key: b - a for key, a, b in zip(MAP_PHASES, marks[:-1], marks[1:], strict=True)}
 
     def history(self, job):
@@ -330,6 +336,11 @@ class Timeline:
                 if job.fence in self.mapping:
                     mapped.update(self.map_phases(job.fence))
                     mapped["samples"] += 1
+                    segments = self.mapping[job.fence][1]
+                    if segments:
+                        mapped["segmented_samples"] += 1
+                        mapped["physical_segments"] += segments
+                        mapped["mapped_pages"] += self.scratch[job.fence][2] // 4096
             poster = [(j, us) for j, us in self.intersect(job.queued, job.start)
                       if j.client == POSTER and j.fence < job.fence]
             overlap = sum(us for _, us in poster)
@@ -398,6 +409,9 @@ class Timeline:
                 }
                 if fence in self.mapping:
                     info["source"]["first_use"]["phases"] = self.map_phases(fence)
+                    segments = self.mapping[fence][1]
+                    if segments:
+                        info["source"]["first_use"]["physical_segments"] = segments
         return info
 
 

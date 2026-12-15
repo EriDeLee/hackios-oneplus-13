@@ -137,6 +137,13 @@ def patch_gpu_runtime(xfiles: Path, repo_root: Path) -> None:
     # closed BO admission first, the next client never got as far as gpuWait.
     # Distinguish that case from unmap, ownership, TLB and shutdown failures.
     bo = gpu / "adreno8_bo.c"
+    run = repo_root / "kernel/files/bsd/dev/adreno8/dodge_bo_run.inc"
+    declaration = "bool adreno8_bo_map_run(uint64_t address, uint64_t phys, uint64_t size, bool read_only);"
+    replace_once(gpu / "adreno8_bo_private.h", "bool adreno8_bo_commit(void);",
+                 declaration + "\nbool adreno8_bo_commit(void);")
+    replace_once(cpp, "bool annibale_gpu_mapped(void);", declaration + "\nbool annibale_gpu_mapped(void);")
+    replace_once(bo, "bool\nadreno8_bo_commit(void)",
+                 run.read_text("utf-8") + "\nbool\nadreno8_bo_commit(void)")
     replace_once(
         gpu / "adreno8_bo_private.h",
         "bool adreno8_bo_reset_for_recovery(void);",
@@ -600,23 +607,55 @@ def patch_frame_trace(xfiles: Path) -> None:
     replace_once(cpp, "struct gpu_garbage;", """struct gpu_garbage;
 struct dodge_map_clock {
 \tuint64_t allocated, locked, reserved, filled;
+\tuint32_t segments;
 };""")
     signature = "uint32_t * handle, IOReturn * error,\n"
     replace_once(cpp, signature + "\t    struct gpu_garbage * garbage = NULL);",
-                 signature + "\t    struct gpu_garbage * garbage = NULL, dodge_map_clock *mapClock = NULL);")
+                 signature + "\t    struct gpu_garbage * garbage = NULL, bool bySegment = false, dodge_map_clock *mapClock = NULL);")
     replace_once(memory, signature + "    struct gpu_garbage * garbage)",
-                 signature + "    struct gpu_garbage * garbage, dodge_map_clock *mapClock)")
+                 signature + "    struct gpu_garbage * garbage, bool bySegment, dodge_map_clock *mapClock)")
     replace_once(memory, "\tb->address = address;\n\t/* one entry for each 4 KB",
                  "\tif (mapClock) mapClock->reserved = mach_absolute_time();\n\tb->address = address;\n\t/* one entry for each 4 KB")
-    replace_once(memory, "\tmapped = annibale_gpu_mapped() && mapped;",
-                 "\tif (mapClock) mapClock->filled = mach_absolute_time();\n\tmapped = annibale_gpu_mapped() && mapped;")
+    # Only newly created large compositor buffers opt in. Imports, caller
+    # memory, smaller buffers and non-dodge devices keep the scalar path.
+    replace_once(memory, """\tfor (uint64_t offset = 0; offset < size && mapped; offset += 4096, phys += 4096, length -= 4096) {
+\t\tif (length < 4096) {
+\t\t\tphys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+\t\t\tmapped = phys != 0 && (phys & 4095) == 0 && length >= 4096;
+\t\t}
+\t\tmapped = mapped && annibale_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+\t}
+\tmapped = annibale_gpu_mapped() && mapped;""", """\tuint32_t segments = 0;
+\tfor (uint64_t offset = 0; offset < size && mapped;) {
+\t\tif (length < 4096) {
+\t\t\tphys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+\t\t\tif (!phys || (phys & 4095) || length < 4096) {
+\t\t\t\tmapped = false;
+\t\t\t\tbreak;
+\t\t\t}
+\t\t\tsegments++;
+\t\t}
+\t\tuint64_t run = length < size - offset ? length : size - offset;
+\t\trun = bySegment ? run & ~4095ull : 4096;
+\t\tmapped = bySegment ? adreno8_bo_map_run(b->address + offset, phys, run, flags & MSM_BO_GPU_READONLY) :
+\t\t    annibale_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+\t\toffset += run;
+\t\tphys += run;
+\t\tlength -= run;
+\t}
+\tif (mapClock) {
+\t\tmapClock->filled = mach_absolute_time();
+\t\tmapClock->segments = segments;
+\t}
+\tmapped = annibale_gpu_mapped() && mapped;""")
     replace_once(memory, "\tgGPUStat.locking += mach_absolute_time() - allocated;",
                  """\tuint64_t locked = mach_absolute_time();
 \tgGPUStat.locking += locked - allocated;
-\tdodge_map_clock marks = {allocated, locked, 0, 0};
-\tbool traceMap = gpu_log && fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET;""")
+\tdodge_map_clock marks = {allocated, locked, 0, 0, 0};
+\tbool bySegment = fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET;""")
     replace_once(memory, "\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);",
-                 "\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage, traceMap ? &marks : NULL);")
+                 """\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage,
+\t    bySegment, gpu_log && bySegment ? &marks : NULL);""")
     replace_once(cpp, "\tuint32_t                        fence;          /* the last submission",
                  "\tuint16_t                        dodgeSample;\n\tuint32_t                        fence;          /* the last submission")
     replace_once(memory, "/* The descriptor and IOVA remain owned until unmap",
@@ -691,10 +730,10 @@ static uint32_t dodgeNextAllocation;
 \t\t\t\tabsolutetime_to_nanoseconds(marks.locked, &ns[1]);
 \t\t\t\tabsolutetime_to_nanoseconds(marks.reserved, &ns[2]);
 \t\t\t\tabsolutetime_to_nanoseconds(marks.filled, &ns[3]);
-\t\t\t\tannibale_tl("dodge: map v1 %u %llu %llu %llu %llu %llu %llu\\n", request->fence,
+\t\t\t\tannibale_tl("dodge: map v2 %u %llu %llu %llu %llu %llu %llu %u\\n", request->fence,
 \t\t\t\t    (unsigned long long)(begin_ns / 1000), (unsigned long long)(ns[0] / 1000),
 \t\t\t\t    (unsigned long long)(ns[1] / 1000), (unsigned long long)(ns[2] / 1000),
-\t\t\t\t    (unsigned long long)(ns[3] / 1000), (unsigned long long)(end_ns / 1000));
+\t\t\t\t    (unsigned long long)(ns[3] / 1000), (unsigned long long)(end_ns / 1000), marks.segments);
 \t\t\t}
 \t\t}""")
     # Bound clock conversion error without changing the legacy boot anchor.

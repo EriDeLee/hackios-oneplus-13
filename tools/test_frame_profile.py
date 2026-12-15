@@ -117,8 +117,16 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(phases, {"before_relock_us": 3000, "relock_us": 0, "reserve_handle_us": 1300,
                                   "map_pages_us": 1600, "publish_finish_us": 100})
         self.assertEqual(stats["gpu"]["first_use"]["longest_per_submit_phases"], dict(phases, samples=1))
+        v2 = times.replace("v1", "v2")
+        segmented = profile(lines + [v2 + " 132"], 7, "glide")
+        self.assertEqual(segmented["gpu"]["first_use"]["longest_per_submit_phases"],
+                         dict(phases, samples=1, segmented_samples=1, physical_segments=132, mapped_pages=9216))
+        self.assertEqual(segmented["tail"][0]["gpu"]["source"]["first_use"]["physical_segments"], 132)
+        with self.assertRaisesRegex(ValueError, "clock"):
+            Timeline([v2 + " 132"], [Touch(10, 20, (11, 15))])
         for bad in (times.replace("994000", "993999"), times.replace("998300", "996000"),
-                    times.replace("1000000", "999999"), times.replace("v1 4", "v1 3")):
+                    times.replace("1000000", "999999"), times.replace("v1 4", "v1 3"),
+                    v2, v2 + " 0", v2 + " 9217", times + " 12"):
             with self.assertRaisesRegex(ValueError, "mapping"):
                 profile(lines + [bad], 7, "glide")
 
