@@ -29,6 +29,29 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_poster_roles_require_agreement_on_id_and_kernel_prior_use(self):
+        touches = [Touch(997000, 1010000, (1001000,))]
+        lines = [s for s in scene() if "dodge: refs" not in s]
+        lines += ["dodge: refs 2 1 0 0", "dodge: refs 3 1 1 0", "dodge: refs 4 2 1 0",
+                  "dodge: roles 2 623 6 0 0 0 0 0 0", "dodge: roles 3 623 7 0 0 0 0 0 0"]
+        target = "dodge: roles 4 289 1 623 1 0 0 0 0"
+        def counts(extra):
+            return Timeline(lines + extra, touches).poster_references(997000, 1000000)
+        r = counts([target, target])
+        self.assertEqual(r["source_store"], 2)
+        self.assertEqual(r["store_to_compositor_sampler"], 1)
+        self.assertEqual(r["store_to_poster_store"], 1)
+        self.assertEqual(r["poster_reclear"], 1)
+        self.assertEqual(r["poster_input_or_restore"], 1)
+        self.assertNotIn("623", repr(r))
+        for extra in ([], ["dodge: roles 4 incomplete"], [target.replace("623", "124")]):
+            self.assertEqual(counts(extra)["following_unclassified"], 1)
+        lines[lines.index("dodge: refs 4 2 1 0")] = "dodge: refs 4 2 0 0"
+        self.assertNotIn("store_to_compositor_sampler", counts([target]))
+        for bad in ("0 0 623 1", "623 1 623 1", "623 2 0 0", "623 4 0 0", "623 32 0 0"):
+            with self.assertRaises(ValueError):
+                counts([f"dodge: roles 4 {bad} 0 0 0 0"])
+
     def test_poster_next_use_needs_one_surface_and_unbroken_history(self):
         touches = [Touch(997000, 1010000, (1001000,))]
         ls = [line for line in scene() if "dodge: refs" not in line]

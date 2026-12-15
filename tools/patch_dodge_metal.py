@@ -4,12 +4,13 @@ import sys
 
 if __package__:
     from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_import, patch_dodge_memory,
-                   patch_dodge_schedule, patch_dodge_variants, patch_dodge_views)
+                   patch_dodge_roles, patch_dodge_schedule, patch_dodge_variants, patch_dodge_views)
 else:
     import patch_dodge_access
     import patch_dodge_bindings
     import patch_dodge_import
     import patch_dodge_memory
+    import patch_dodge_roles
     import patch_dodge_schedule
     import patch_dodge_variants
     import patch_dodge_views
@@ -1124,6 +1125,7 @@ def patch_freedreno(fd: Path):
     patch_dodge_memory.patch_freedreno(fd, change)
     patch_dodge_import.patch(fd, change)
     patch_dodge_views.patch(fd, change)
+    patch_dodge_roles.patch(fd, change)
     graphics_pressure(fd.parents[2] / "freedreno/ir3")
     patch_dodge_schedule.patch(fd.parents[2] / "freedreno/ir3", change)
     # R55's expanded sysmem path increased GPU wait on the Today turn.

@@ -16,6 +16,8 @@ RETIRE = re.compile(r"tl: R (\d+) ctx (\d+) sub \d+ sop (\d+) eop (\d+)\s*$")
 CLOCK = re.compile(r"tl: R clock ao (\d+) mach (\d+)\s*$")
 SAMPLE = re.compile(r"dodge: ao (\d+) (\d+) (\d+)\s*$")
 REFS = re.compile(r"dodge: refs (\d+) (\d+) (\d+) (\d+)\s*$")
+ROLES = re.compile(r"dodge: roles (\d+) (incomplete|(?:\d+ ){7}\d+)\s*$")
+SAMPLED, STORE, CLEARED, RESTORE, SYSMEM = 1, 2, 4, 8, 16
 SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 SCRATCH = re.compile(r"dodge: scratch (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
@@ -38,6 +40,23 @@ def owner(name):
 def unique(table, key, value):
     if table.setdefault(key, value) != value:
         raise ValueError("conflicting trace records; check reset, wrap or mixed boots")
+
+
+def surface_roles(payload):
+    if payload == "incomplete":
+        return None
+    fields = list(map(int, payload.split()))
+    roles = {}
+    for i, (sid, bits) in enumerate(zip(fields[::2], fields[1::2])):
+        if not sid and not bits:
+            continue
+        if (not 0 < sid <= 0xffffffff or sid in roles or len(roles) != i or
+                not 0 < bits < 32 or (bits & (CLEARED | RESTORE | SYSMEM) and not bits & STORE)):
+            raise ValueError("invalid surface role")
+        roles[sid] = bits
+    if not roles:
+        raise ValueError("empty surface role")
+    return roles
 
 
 def access_stats(lines, touches):
@@ -113,7 +132,7 @@ def clock_offset(anchors, samples):
 class Timeline:
     def __init__(self, lines, touches):
         queued, retired, self.refs, self.sources = {}, {}, {}, {}
-        self.scratch = {}
+        self.scratch, self.roles = {}, {}
         anchors, samples = set(), set()
         for line in lines:
             if "tl: Q " in line and (m := QUEUE.search(line)):
@@ -132,6 +151,11 @@ class Timeline:
                 if mask >= 1 << 32 or mask.bit_count() + outside > count:
                     raise ValueError("invalid surface history")
                 unique(self.refs, fence, (count, mask, outside))
+            elif "dodge: roles " in line and (m := ROLES.search(line)):
+                fence = int(m[1])
+                if not 0 < fence < 1 << 27:
+                    raise ValueError("invalid surface role fence")
+                unique(self.roles, fence, surface_roles(m[2]))
             elif "dodge: source " in line and (m := SOURCE.search(line)):
                 swap, end, sid, seed, fence = map(int, m.groups())
                 unique(self.sources, (swap, end), (sid, seed, fence))
@@ -148,7 +172,7 @@ class Timeline:
 
         self.jobs = []
         self.clock = None
-        if not (queued or retired or anchors or samples or self.refs or self.sources or self.scratch):
+        if not (queued or retired or anchors or samples or self.refs or self.sources or self.scratch or self.roles):
             return
         offset, self.clock = clock_offset(anchors, samples)
         down, up = touches[0].down, touches[-1].up
@@ -166,6 +190,11 @@ class Timeline:
                 raise ValueError(f"missing GPU submission or retirement {fence}")
             start, end = retired[fence]
             job = Job(fence, *queued[fence], start + offset, end + offset)
+            roles = self.roles.get(fence)
+            if roles and (job.client not in (POSTER, COMPOSITOR) or
+                          (fence in self.refs and len(roles) > self.refs[fence][0]) or
+                          (job.client == COMPOSITOR and any(r != SAMPLED for r in roles.values()))):
+                raise ValueError("inconsistent surface role and submission")
             if not 0 < start <= end or job.queued > job.end:
                 raise ValueError("inconsistent GPU timestamps")
             if fence in self.scratch and (job.client != COMPOSITOR or self.scratch[fence][-1] > job.queued):
@@ -223,16 +252,44 @@ class Timeline:
                 continue
             counts["single"] += 1
             who = "unknown"
+            following = None
             for distance in range(1, 33):
                 fence = j.fence + distance
                 if fence not in self.refs or fence not in self.by_fence:
                     break
                 if self.refs[fence][1] & (1 << (distance - 1)):
                     client = self.by_fence[fence].client
+                    following = self.roles.get(fence)
                     who = "poster" if client == POSTER else "compositor" if client == COMPOSITOR else "other"
                     break
             counts["next_" + who] += 1
             counts["job_us_next_" + who] += j.end - j.start
+            if not self.roles:
+                continue
+            # Both the kernel's prior-use bit and the software binding ID
+            # must agree. Reuse of a numeric ID alone is not a dependency.
+            roles = self.roles.get(j.fence)
+            if not roles or len(roles) != 1:
+                counts["source_unclassified"] += 1
+                continue
+            sid, role = next(iter(roles.items()))
+            if not role & STORE:
+                counts["source_unclassified"] += 1
+                continue
+            counts["source_store"] += 1
+            bits = following.get(sid, 0) if following else 0
+            if who == "compositor" and bits & SAMPLED:
+                counts["store_to_compositor_sampler"] += 1
+            elif who == "poster" and bits & STORE:
+                counts["store_to_poster_store"] += 1
+                if bits & CLEARED:
+                    counts["poster_reclear"] += 1
+                if bits & (SAMPLED | RESTORE):
+                    counts["poster_input_or_restore"] += 1
+            elif who == "poster" and bits & SAMPLED:
+                counts["store_to_poster_sampler"] += 1
+            else:
+                counts["following_unclassified"] += 1
         return dict(counts)
 
     def contact_stats(self, touches):
