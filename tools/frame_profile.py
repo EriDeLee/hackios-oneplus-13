@@ -28,7 +28,7 @@ COMPOSITOR = "backboardd"
 
 def owner(name):
     # proc_selfname may truncate. Never publish other process names or raw log text.
-    for known in (POSTER, COMPOSITOR, "SpringBoard", "WidgetRenderer_Default",
+    for known in (POSTER, COMPOSITOR, "SpringBoard", "Preferences", "WidgetRenderer_Default",
                   "iconservicesagent", "cameracaptured"):
         if name == known or (len(name) >= 12 and known.startswith(name)):
             return known
@@ -200,6 +200,40 @@ class Timeline:
                 else:
                     outside += 1
         return {"surface_buffers": count, "previous": previous, "unresolved": outside}
+
+    def poster_references(self, start, end):
+        """Next recorded user of an unambiguous single-surface poster job.
+
+        A history bit refers to the previous use, irrespective of read or
+        write. With two surfaces in that previous job its identity would
+        be ambiguous. A missing record or the end of the 32-job horizon
+        is unknown, never a dropped image. Charge full job durations only
+        to this submission cohort, separately from clipped GPU busy time.
+        """
+        if not self.jobs or not self.refs:
+            return None
+        counts = Counter()
+        for j in self.jobs:
+            if j.queued >= end:
+                break
+            if j.queued < start or j.client != POSTER:
+                continue
+            if j.fence not in self.refs or self.refs[j.fence][0] != 1:
+                counts["unclassified"] += 1
+                continue
+            counts["single"] += 1
+            who = "unknown"
+            for distance in range(1, 33):
+                fence = j.fence + distance
+                if fence not in self.refs or fence not in self.by_fence:
+                    break
+                if self.refs[fence][1] & (1 << (distance - 1)):
+                    client = self.by_fence[fence].client
+                    who = "poster" if client == POSTER else "compositor" if client == COMPOSITOR else "other"
+                    break
+            counts["next_" + who] += 1
+            counts["job_us_next_" + who] += j.end - j.start
+        return dict(counts)
 
     def contact_stats(self, touches):
         work = Counter()

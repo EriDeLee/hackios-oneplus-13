@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'display-audio-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_actions.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -243,13 +246,16 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'display: measure individual actions and their release tails')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON((github.event_name == 'push' || inputs.targets == 'display-audio-only') && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -556,7 +562,7 @@ jobs:
             mkdir -p "$audio"
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
               -Os -Wall -Wextra -Werror -fno-objc-arc -dynamiclib -install_name "/annibale/lib/$display" \
-              -fblocks repo/userland/dodge_display.m -framework Foundation -framework CoreGraphics -framework QuartzCore \
+              -fblocks repo/userland/dodge_display.m -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
               -lobjc -o "dist-out/$display"
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -Wall -Wextra -Werror \
               -Ibaseline/hackios-xnu-kernel/xnu/files/bsd/sys repo/userland/dodge_gestures.c \
@@ -609,6 +615,8 @@ jobs:
             grep -aq 'path %s next %u quiet %u' "dist-out/$display"
             grep -aq 'dodge: panel control ' "dist-out/$display"
             grep -aq 'dodge: panel cover ' "dist-out/$display"
+            grep -aq 'dodge: producer v1 ' "dist-out/$display"
+            grep -aq 'main loop timing ready' "dist-out/$display"
             grep -aq 'Today batched existing widget scene' "dist-out/$display"
             grep -aq 'Home batched existing widget scene' "dist-out/$display"
             grep -aq 'Wi-Fi sheet adapters ready' "dist-out/$display"
@@ -628,6 +636,11 @@ jobs:
             grep -aq 'notices-48' dist-out/dodge-gestures
             grep -aq 'desk-48' dist-out/dodge-gestures
             grep -aq 'window-left' dist-out/dodge-gestures
+            for action in settings home switcher card-left card-right resume list-down list-up library groups-down groups-up control notices dismiss; do
+              grep -aq "action-$action" dist-out/dodge-gestures
+            done
+            grep -aq 'drag-stop-us' dist-out/dodge-gestures
+            grep -aq 'observed-us' dist-out/dodge-gestures
             grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
             grep -aq '/dev/annibale-audio' "$audio/AnnibaleAudio"
             python3 - "dist-out/$display" "$audio/AnnibaleAudio" <<'PY'
@@ -839,16 +852,16 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
       - name: Replay frame timing and endurance cases
-        if: matrix.part == 'kernel'
+        if: matrix.part == 'kernel' || matrix.part == 'display-audio'
         working-directory: repo/tools
-        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture
+        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile
 
       - name: Check A830 pixel oracle and cross-build the standalone Metal reference
         if: matrix.part == 'kernel'
@@ -876,7 +889,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

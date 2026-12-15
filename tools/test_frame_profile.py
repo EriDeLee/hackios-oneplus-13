@@ -29,6 +29,21 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_poster_next_use_needs_one_surface_and_unbroken_history(self):
+        touches = [Touch(997000, 1010000, (1001000,))]
+        ls = [line for line in scene() if "dodge: refs" not in line]
+        refs = ["dodge: refs 2 1 0 0", "dodge: refs 3 1 1 0", "dodge: refs 4 1 1 0"]
+        trace = Timeline(ls + refs, touches)
+        self.assertEqual(trace.poster_references(997000, 1000000), {
+            "single": 2, "next_poster": 1, "job_us_next_poster": 6000,
+            "next_compositor": 1, "job_us_next_compositor": 4000})
+        # Fence 3 is missing; don't jump to a later apparent match.
+        trace = Timeline(ls + [refs[0], "dodge: refs 4 1 2 0"], touches)
+        self.assertEqual(trace.poster_references(997000, 999000),
+                         {"single": 1, "next_unknown": 1, "job_us_next_unknown": 6000})
+        trace = Timeline(ls + ["dodge: refs 2 2 0 0", *refs[1:]], touches)
+        self.assertEqual(trace.poster_references(997000, 999000), {"unclassified": 1})
+
     def test_private_access_groups_keep_contact_and_scene_edges_separate(self):
         times = [Touch(100, 180, (115, 154)), Touch(210, 310, (236, 289))]
         counts = "64 2 320 4 12 20 5 4 7 1 144000 36000 96000 36000"

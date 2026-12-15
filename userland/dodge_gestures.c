@@ -19,6 +19,7 @@
 static int fd;
 static bool speaker_test;
 static bool pcm_after_failure;
+static bool motion_test;
 static mach_timebase_info_data_t tb;
 
 static void
@@ -197,7 +198,7 @@ tap(unsigned x, unsigned y)
  * Store actual input times, not the requested duration, on the same
  * absolute clock as the kernel's direct transfer completions. */
 static bool
-timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
+timed_path(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms, unsigned hold)
 {
 	int x = (int)x0, y = (int)y0;
 	uint64_t start = mach_absolute_time();
@@ -221,12 +222,31 @@ timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
 		if (at == total) break;
 		t = (at / 8000 + 1) * 8000;
 	}
+	uint64_t stopped = 0;
+	if (ok && hold) {
+		stopped = mach_absolute_time();
+		uint64_t due = stopped + (uint64_t)hold * 1000000 * tb.denom / tb.numer;
+		if (mach_wait_until(due) != KERN_SUCCESS) ok = false;
+		total += (uint64_t)hold * 1000;
+	}
 	bool released = send_one(ANNIBALE_TOUCH_UP, 0, x, y);
 	uint64_t end = mach_absolute_time();
+	if (stopped) {
+		uint64_t elapsed = (end - stopped) * tb.numer / tb.denom / 1000;
+		uint64_t target = (uint64_t)hold * 1000;
+		if (elapsed > target && elapsed - target > worst) worst = elapsed - target;
+		note("drag-stop-us", (unsigned)(stopped * tb.numer / tb.denom / 1000));
+	}
 	note("down-us", (unsigned)(start * tb.numer / tb.denom / 1000));
 	note("up-us", (unsigned)(end * tb.numer / tb.denom / 1000));
 	note("touch-worst-us", (unsigned)worst);
 	return ok && released && (end - start) * tb.numer / tb.denom / 1000 <= total + 120000;
+}
+
+static bool
+timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
+{
+	return timed_path(x0, y0, x1, y1, ms, 0);
 }
 
 /* Long runs only: honor a host stop between contacts, never strand a
@@ -310,9 +330,12 @@ glide(bool interior, bool sustained, unsigned long long sequence, uint64_t deadl
 	return ok && released && (up - down) * tb.numer / tb.denom / 1000 <= (count + lead) * 4000ull + 120000;
 }
 
+#include "dodge_actions.inc"
+
 static bool
 run(const char *name, unsigned long long sequence, uint64_t deadline)
 {
+	if (motion_test && !strncmp(name, "action-", 7)) return action(name, sequence, deadline);
 	if (!strcmp(name, "desk-six") || !strcmp(name, "library-six") ||
 	    !strcmp(name, "control-eight") || !strcmp(name, "notices-eight") ||
 	    !strcmp(name, "desk-48") || !strcmp(name, "control-48") || !strcmp(name, "notices-48"))
@@ -355,6 +378,7 @@ main(void)
 	    !strstr(args, "dodge_gestures=1") || !strstr(args, "dodge_ui_scale=4") ||
 	    !strstr(args, "rootdev=md0") || strstr(args, "root_apfs=") || strstr(args, "ufs=")) return 0;
 	speaker_test = strstr(args, "dodge_sound=1") && strstr(args, "batt_dsp=4");
+	motion_test = strstr(args, "dodge_timing=1") != NULL;
 	if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom || tb.denom > 1000000) return 0;
 	/* iOS may reclaim an idle test job (R30: LONGIDLE_EXIT). All
 	 * instances share the same boot-relative deadline. This limits only

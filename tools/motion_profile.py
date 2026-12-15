@@ -1,0 +1,149 @@
+"""Observe one UI transition and its release tail, never assign a contact FPS to a tap."""
+import argparse
+from bisect import bisect_right
+from collections import Counter
+from itertools import pairwise
+import json
+from pathlib import Path
+import re
+
+import frame_profile as frames
+import gesture_timing as timing
+
+
+PRODUCER = re.compile(r"dodge: producer v1 ((?:\d+ ){7}\d+)\s*$")
+
+
+def producer_samples(lines):
+    """UI-thread samples only. Neither the CA phase nor bar work is an extra GPU delay."""
+    samples = {}
+    for line in lines:
+        if "dodge: producer " not in line or not (m := PRODUCER.search(line)):
+            continue
+        role, seq, woke, before, done, layouts, bar, skipped = map(int, m[1].split())
+        if (role not in (1, 2) or not 1 <= seq <= 2048 or not 0 < woke <= before <= done or
+                bar > done - woke or (bar and not layouts) or (done - woke < 8000 and bar < 1000)):
+            raise ValueError("invalid producer observation")
+        frames.unique(samples, (role, seq), (woke, before, done, layouts, bar, skipped))
+    prior = {}
+    result = []
+    for (role, seq), (woke, before, done, layouts, bar, skipped) in sorted(samples.items()):
+        if woke < prior.get(role, 0):
+            raise ValueError("overlapping producer samples: check for process restart")
+        prior[role] = done
+        result.append({"client": "SpringBoard" if role == 1 else "Preferences", "sequence": seq,
+                       "woke_us": woke, "before_ca_us": before, "done_us": done,
+                       "layout_calls": layouts, "layout_us": bar, "suppressed_before": skipped})
+    return result
+
+
+def sampled_turns(samples, span):
+    """Only intersect each bracket with the observed wall-time range once."""
+    result = []
+    for s in samples:
+        lo, hi = max(span.down, s["woke_us"]), min(span.up, s["done_us"])
+        if lo >= hi:
+            continue
+        ca = max(lo, min(s["before_ca_us"], hi))
+        result.append({**s, "start_relative_us": s["woke_us"] - span.down,
+                       "pre_ca_overlap_us": ca - lo, "ca_band_overlap_us": hi - ca})
+    return result
+
+
+def segment(start, end, stamps, earlier, rows, trace):
+    """Edges, crossing interval and wholly internal intervals are separate."""
+    pairs = [(b - a, b) for a, b in pairwise(stamps)]
+    worst = max(pairs, key=lambda item: item[0], default=None)
+    result = {
+        "duration_us": end - start,
+        "transfers": len(stamps),
+        "first_us": stamps[0] - start if stamps else None,
+        "last_us": stamps[-1] - start if stamps else None,
+        "edge_gap_us": stamps[0] - earlier if stamps and earlier is not None else None,
+        "internal_gaps": len(pairs),
+        "at_least_12ms": sum(dt >= 12000 for dt, _ in pairs),
+        "at_least_25ms": sum(dt >= 25000 for dt, _ in pairs),
+        "at_least_50ms": sum(dt >= 50000 for dt, _ in pairs),
+        "logged_slow_gaps": sum(t in rows for _, t in pairs),
+        "longest_us": worst[0] if worst else None,
+        "worst_end_us": worst[1] - start if worst else None,
+    }
+    # A long transfer gap spanning the lift isn't a wholly post-release
+    # pause. Report its complete duration and the portion after the edge.
+    for key, t in (("edge", stamps[0] if stamps else None), ("worst", worst[1] if worst else None)):
+        if t not in rows:
+            continue
+        row = rows[t]
+        stages = timing.interval_stages(row)
+        result[key + "_stages"] = stages
+        if trace.jobs:
+            result[key + "_gpu"] = trace.describe(row, stages)
+    if trace.jobs:
+        gpu = Counter()
+        for job, us in trace.intersect(start, end):
+            gpu[job.client] += us
+        result["gpu_us"] = dict(gpu)
+        result["poster_submissions"] = trace.poster_references(start, end)
+    return result
+
+
+def motion(lines, sequence, scene, post_us=None):
+    """The requested action is a label, never evidence of the page reached."""
+    if post_us is None:
+        post_us = 900000 if scene in timing.ACTIONS else 350000
+    if post_us <= 0:
+        raise ValueError("a release observation needs a positive duration")
+    touches, posts, stop = timing.capture_motion(lines, sequence, scene, post_us)
+    spans = [timing.Touch(t.down, t.up + post_us, t.frames + p) for t, p in zip(touches, posts)]
+    trace = frames.Timeline(lines, spans)
+    rows = {r["end_us"]: r for r in timing.slow_frames(lines, spans, 12000)}
+    first = {r["contact"]: r for r in timing.first_stages(lines, spans)}
+    samples = producer_samples(lines)
+    actions = []
+    for i, (touch, post, span) in enumerate(zip(touches, posts, spans), 1):
+        moving = touch.frames
+        if stop is not None:
+            moving = moving[:bisect_right(moving, stop)]
+        entry = {
+            "contact": i, "down_us": touch.down, "up_us": touch.up,
+            "input_late_us": touch.input_late_us, "first_transfer": first.get(i),
+            "touch": segment(touch.down, stop or touch.up, moving, None, rows, trace),
+            "post": segment(touch.up, span.up, post, touch.frames[-1] if touch.frames else None, rows, trace),
+            "sampled_main_turns": sampled_turns(samples, span),
+        }
+        if stop is not None:
+            entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],
+                                    moving[-1] if moving else None, rows, trace)
+        if scene.startswith(("control-", "notices-")):
+            entry["direction"] = "pull" if i % 2 else "dismiss"
+            entry["first_in_direction"] = i <= 2
+        if trace.jobs:
+            # Only a GPU submission, not proof of a new app frame on screen.
+            submitted = {}
+            for job in trace.jobs:
+                if job.queued > span.up:
+                    break
+                if job.queued >= touch.down and job.client in ("SpringBoard", "Preferences", frames.COMPOSITOR):
+                    if job.client not in submitted:
+                        submitted[job.client] = {"queued_us": job.queued - touch.down,
+                                                 "retired_us": job.end - touch.down}
+            entry["first_submission"] = submitted
+        actions.append(entry)
+    ready = [name for name in ("SpringBoard", "Preferences")
+             if any(f"dodge-display: {name} main loop timing ready" in line for line in lines)]
+    return {"request": scene, "sequence": sequence, "post_us": post_us, "observer_markers": ready,
+            "access": frames.access_stats(lines, spans), "actions": actions}
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("log", type=Path)
+    p.add_argument("scene", choices=sorted(timing.SCENES.keys() | timing.ACTIONS.keys()))
+    p.add_argument("sequence", type=int)
+    p.add_argument("--next", type=Path, action="append", default=[])
+    p.add_argument("--post-ms", type=int)
+    args = p.parse_args()
+    text = timing.join_snapshots(path.read_text("utf-8", errors="replace").splitlines()
+                                 for path in [args.log, *args.next])
+    print(json.dumps(motion(text, args.sequence, args.scene,
+                            args.post_ms * 1000 if args.post_ms is not None else None), indent=2))

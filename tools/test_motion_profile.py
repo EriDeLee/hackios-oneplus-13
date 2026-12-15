@@ -1,0 +1,101 @@
+import unittest
+
+import gesture_timing as timing
+from motion_profile import motion
+from test_frame_profile import job
+
+
+def tap():
+    return ["dodge-test: begin 10", "dodge-test: action-id 1",
+            "dodge-test: down-us 1000000", "dodge-test: up-us 1070000",
+            "dodge-test: touch-worst-us 0",
+            "dodge: shown 5 8 12 5 990000 15000 65000 60000 11000",
+            "dodge: stages 9 990000 996000 997000 999000 1000000 1005000 1000000",
+            "dodge: stages 11 1070000 1100000 1101000 1119000 1120000 1130000 1070000",
+            "dodge-test: observed-us 1970500", "dodge-test: complete 10",
+            "dodge: shown 6 13 14 2 1275000 800000"]
+
+
+class MotionTests(unittest.TestCase):
+    def test_main_thread_work_clipped_at_edges_and_bar_is_inclusive(self):
+        a = "dodge: producer v1 1 4 990000 1004000 1019000 2 11000 5"
+        b = "dodge: producer v1 2 1 1960000 1980000 2100000 0 0 0"
+        c = "dodge: producer v1 1 5 2300000 2312000 2320000 1 400 0"
+        result = motion(tap() + [a, b, c, a, "dodge-display: SpringBoard main loop timing ready"],
+                        10, "action-settings")
+        self.assertEqual(result["observer_markers"], ["SpringBoard"])
+        sb, app = result["actions"][0]["sampled_main_turns"]
+        self.assertEqual((sb["client"], sb["start_relative_us"], sb["pre_ca_overlap_us"],
+                          sb["ca_band_overlap_us"], sb["layout_us"], sb["suppressed_before"]),
+                         ("SpringBoard", -10000, 4000, 15000, 11000, 5))
+        self.assertEqual((app["pre_ca_overlap_us"], app["ca_band_overlap_us"]), (10000, 0))
+        for bad in (a.replace("11000", "33000"), a.replace("1 4", "1 5"),
+                    b.replace(" 0 0 0", " 0 2 0"), b.replace("1960000", "1990000")):
+            with self.assertRaises(ValueError):
+                motion(tap() + [a, bad], 10, "action-settings")
+
+    def test_release_edge_not_an_internal_interval_or_proof_of_launch(self):
+        result = motion(tap(), 10, "action-settings")
+        action, = result["actions"]
+        self.assertTrue(action["first_transfer"]["in_flight"])
+        self.assertEqual(action["touch"]["transfers"], 2)
+        post = action["post"]
+        self.assertEqual((post["transfers"], post["first_us"], post["edge_gap_us"]), (3, 60000, 60000))
+        self.assertEqual(post["edge_stages"]["before_swap_us"], 30000)
+        self.assertEqual(post["internal_gaps"], 2)
+        self.assertEqual(post["longest_us"], 134000)
+        self.assertNotIn("worst_stages", post)
+        self.assertNotIn("first_submission", action)
+        self.assertNotIn("low_1_fps", result)
+
+    def test_gpu_edges_use_submission_clock_not_client_order(self):
+        trace = ["tl: R clock ao 90000 mach 91000",
+                 *job(1, "Preferences", 960000, 975000, 992000),
+                 *job(2, "backboardd", 996000, 997000, 1003000),
+                 *job(3, "SpringBoard", 1001500, 1004000, 1015000),
+                 *job(4, "Preferences", 1065000, 1069000, 1074000),
+                 *job(5, "backboardd", 1100000, 1105000, 1118000),
+                 *job(6, "Other", 1980000, 1990000, 2000000)]
+        a, = motion(tap() + trace, 10, "action-settings")["actions"]
+        self.assertEqual(a["first_submission"]["Preferences"], {"queued_us": 65000, "retired_us": 74000})
+        self.assertEqual(a["first_submission"]["backboardd"]["queued_us"], 100000)
+        self.assertEqual(a["touch"]["gpu_us"]["Preferences"], 1000)
+        self.assertEqual(a["post"]["gpu_us"]["Preferences"], 4000)
+
+    def test_switcher_separates_stationary_hold(self):
+        lines = ["dodge-test: begin 11", "dodge-test: action-id 3", "dodge-test: drag-stop-us 1280000",
+                 "dodge-test: down-us 1000000", "dodge-test: up-us 1560000",
+                 "dodge-test: touch-worst-us 0", "dodge-test: observed-us 2460100",
+                 "dodge-test: complete 11", "dodge: shown 5 3 8 6 990000 20000 270000 125000 155000 1000000"]
+        a, = motion(lines, 11, "action-switcher")["actions"]
+        self.assertEqual([a[k]["transfers"] for k in ("touch", "hold", "post")], [2, 2, 0])
+        self.assertEqual(a["hold"]["edge_gap_us"], 125000)
+        self.assertIsNone(a["post"]["longest_us"])
+        with self.assertRaisesRegex(ValueError, "hold"):
+            motion([s.replace("1280000", "1280001") for s in lines], 11, "action-switcher")
+
+    def test_reject_missing_tail_contamination_wrong_scene_and_replay(self):
+        for bad in (tap()[:-1], tap()[0:1] + tap()[2:], tap()[:1] + ["dodge-test: begin 11"] + tap()[1:],
+                    tap() + tap(), [s.replace("1970500", "1900000") for s in tap()],
+                    [s.replace("shown 6", "shown 7") for s in tap()]):
+            with self.assertRaises(ValueError):
+                motion(bad, 10, "action-settings")
+        for wrong in ("action-resume", "glide"):
+            with self.assertRaises(ValueError):
+                motion(tap(), 10, wrong)
+        with self.assertRaises(ValueError):
+            timing.capture(tap(), 10, "glide")
+
+    def test_contact_score_excludes_every_release_frame(self):
+        lines = ["dodge-test: begin 2"]
+        for i in range(8):
+            when = 1_000_000 + i * 900_000
+            lines += [f"dodge-test: down-us {when}", f"dodge-test: up-us {when + 300000}",
+                      f"dodge: shown {i+1} 5 9 5 {when-1} 10001 10000 300000 200000"]
+        lines += ["dodge-test: complete 2", "dodge: shown 9 1 1 1 9000000"]
+        values = motion(lines, 2, "notices-eight")["actions"]
+        self.assertEqual([v["post"]["transfers"] for v in values], [2] * 8)
+        self.assertEqual([v["direction"] for v in values], ["pull", "dismiss"] * 4)
+        self.assertEqual(timing.summary(timing.capture(lines, 2, "notices-eight"))["low_1_fps"], 100)
+        with self.assertRaisesRegex(ValueError, "another contact"):
+            motion(lines, 2, "notices-eight", 600000)

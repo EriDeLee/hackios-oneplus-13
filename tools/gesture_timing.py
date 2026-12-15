@@ -14,6 +14,13 @@ from display_windows import GESTURE
 SCENES = {"desk-six": 6, "library-six": 6, "notices-eight": 8, "control-eight": 8,
           "desk-48": 48, "control-48": 48, "notices-48": 48,
           "glide": 1, "glide-inner": 1, "glide-600": 1}
+# Diagnostic transitions are deliberately separate from the contact FPS CLI.
+ACTIONS = {"action-settings": (1, 70), "action-home": (2, 240), "action-switcher": (3, 560),
+           "action-card-left": (4, 360), "action-card-right": (5, 360), "action-resume": (6, 70),
+           "action-list-down": (7, 380), "action-list-up": (8, 380), "action-library": (9, 350),
+           "action-groups-down": (10, 400), "action-groups-up": (11, 400), "action-control": (12, 450),
+           "action-notices": (13, 450), "action-dismiss": (14, 250)}
+ACTION = re.compile(r"\bdodge-test: (action-id|drag-stop-us|observed-us) (\d+)\s*$")
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")
 LATE = re.compile(r"\bdodge-test: touch-worst-us (\d+)\s*$")
 # The loader appends a record atomically but may start it in the middle
@@ -86,14 +93,26 @@ def join_snapshots(snapshots):
 
 def capture(lines, sequence, scene):
     """Parse one snapshot. Refuse missing batches, overlapping touches or stale sequence IDs."""
+    return capture_motion(lines, sequence, scene, 0)[0]
+
+
+def capture_motion(lines, sequence, scene, post_us):
+    """Return contact, separate post-release completions and any stationary hold."""
+    if not 0 <= post_us <= 900000:
+        raise ValueError("invalid post-release window")
     events, stamps, batches, delays = [], [], [], []
+    marks = []
     for line in lines:
         event = GESTURE.search(line)
         if event and int(event[2]) == sequence:
             events.append(event[1])
+        elif event and events == ["begin"]:
+            raise ValueError("another gesture interrupted the measurement")
         if events == ["begin"]:
-            if "dodge: direct stopped" in line or "dodge: GPU terminal" in line:
+            if any(s in line for s in ("dodge: direct stopped", "dodge: GPU terminal", "GPU recovery completed")):
                 raise ValueError("direct presentation stopped during measurement")
+            if match := ACTION.search(line):
+                marks.append((match[1], int(match[2])))
             if match := CONTACT.search(line):
                 stamps.append((match[1], int(match[2])))
             if match := LATE.search(line):
@@ -109,17 +128,37 @@ def capture(lines, sequence, scene):
             for delta in steps:
                 times.append(times[-1] + delta)
             batches.append((batch, times))
-    if events != ["begin", "complete"] or [s for s, _ in stamps] != ["down", "up"] * SCENES[scene]:
+    count = 1 if scene in ACTIONS else SCENES[scene]
+    if events != ["begin", "complete"] or [s for s, _ in stamps] != ["down", "up"] * count:
         raise ValueError(f"incomplete {scene} sequence {sequence}")
-    if delays and len(delays) != SCENES[scene]:
+    if delays and len(delays) != count:
         raise ValueError("incomplete input latency measurements")
     if any(a[1] >= b[1] for a, b in pairwise(stamps)):
         raise ValueError("non-monotonic contact times")
     start, finish = stamps[0][1], stamps[-1][1]
+    stop = None
+    if scene in ACTIONS:
+        code, duration_ms = ACTIONS[scene]
+        expected = ["action-id", "drag-stop-us", "observed-us"] if code == 3 else ["action-id", "observed-us"]
+        if ([key for key, _ in marks] != expected or marks[0][1] != code or
+                marks[-1][1] < finish + 900000 or not delays or delays[0] > 120000 or
+                not 0 <= finish - start - duration_ms * 1000 <= 120000):
+            raise ValueError("wrong action or incomplete observation")
+        if code == 3:
+            stop = marks[1][1]
+            if stop - start < 280000 or finish - stop < 280000:
+                raise ValueError("invalid switcher hold")
+    elif marks:
+        raise ValueError("an action is not a scored gesture")
     if scene == "glide-600" and (not 600_000_000 <= finish - start <= 600_120_000
                                  or len(delays) != 1 or delays[0] > 120_000):
         raise ValueError("missing or invalid ten-minute contact timing")
+    finish += post_us
+    if post_us and any(a[1] + post_us >= b[1] for a, b in zip(stamps[1::2], stamps[2::2])):
+        raise ValueError("release window would include another contact")
     if not batches or batches[0][1][0] > start or batches[-1][1][-1] < finish:
+        if post_us:
+            raise ValueError("need a later confirmed transfer to cover the release window")
         raise ValueError("capture must cover the first down and final release")
     for (i, a), (j, b) in pairwise(batches):
         if i >= j or a[-1] >= b[0]:
@@ -127,11 +166,12 @@ def capture(lines, sequence, scene):
         if j != i + 1 and a[-1] < finish and b[0] > start:
             raise ValueError("missing direct frame batch")
     all_times = [t for _, times in batches for t in times]
-    touches = []
+    touches, posts = [], []
     for (_, down), (_, up) in zip(stamps[::2], stamps[1::2]):
         frames = all_times[bisect_left(all_times, down):bisect_right(all_times, up)]
         touches.append(Touch(down, up, tuple(frames), delays[len(touches)] if delays else None))
-    return touches
+        posts.append(tuple(all_times[bisect_right(all_times, up):bisect_right(all_times, up + post_us)]))
+    return touches, posts, stop
 
 
 def worst_second(touches):

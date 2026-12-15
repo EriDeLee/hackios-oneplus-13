@@ -61,7 +61,7 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProfilePocket, ProfileMetrics, ProfileBarItems, ProfileChildren,
     ProfileClockLayout, ProfileClockFrames, ProfileClockAdaptive, ProfileClockCompact,
     ProfileClockSubtitle, ProfileClockWidth, ProfileClockMax, ProfileClockAlpha, ProfileClockRect,
-    ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, Count };
+    ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
 static bool profile_grids;
@@ -129,8 +129,10 @@ layout_bar(unsigned slot, UIView *bar, SEL cmd)
 	if (portrait) note_once(slot, slot == SystemLayout ? "system single hole 76x160" : "app single hole 76x160");
 }
 
-static void system_layout(UIView *self, SEL cmd) { layout_bar(SystemLayout, self, cmd); }
-static void app_layout(UIView *self, SEL cmd) { layout_bar(AppLayout, self, cmd); }
+#include "dodge_turns.inc"
+
+static void system_layout(UIView *self, SEL cmd) { timed_bar_layout(SystemLayout, self, cmd); }
+static void app_layout(UIView *self, SEL cmd) { timed_bar_layout(AppLayout, self, cmd); }
 
 /* Retain a native suppression assertion only after the main workspace
  * exists. Do not skip either scene or replace SBApplication capabilities. */
@@ -291,6 +293,12 @@ dodge_display_start(void)
 	    strstr(args, "dodge_timing=1") && strstr(args, "dodge_gestures=1");
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
+	if ((springboard || preferences) && strstr(args, "dodge_timing=1") &&
+	    strstr(args, "dodge_gestures=1") && strstr(args, "xfm_log=1") &&
+	    strstr(args, "gpu_tl=1") && strstr(args, "gpu_log=1")) {
+		turn_role = springboard ? 1 : 2;
+		dispatch_async(dispatch_get_main_queue(), ^{ install_turn_observers(); });
+	}
 	suppress = !strstr(args, "dodge_keep_aperture=1");
 	const char *dy = strstr(args, "dodge_status_y=");
 	if (dy) {
