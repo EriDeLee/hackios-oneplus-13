@@ -9,6 +9,7 @@ import re
 
 import frame_profile as frames
 import gesture_timing as timing
+from poster_profile import poster_passes
 
 
 PRODUCER = re.compile(r"dodge: producer v1 ((?:\d+ ){7}\d+)\s*$")
@@ -132,6 +133,7 @@ def motion(lines, sequence, scene, post_us=None):
     ready = [name for name in ("SpringBoard", "Preferences")
              if any(f"dodge-display: {name} main loop timing ready" in line for line in lines)]
     return {"request": scene, "sequence": sequence, "post_us": post_us, "observer_markers": ready,
+            "poster_passes": poster_passes(lines, trace, touches, post_us, stop),
             "access": frames.access_stats(lines, spans), "actions": actions}
 
 

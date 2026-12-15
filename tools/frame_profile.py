@@ -251,6 +251,20 @@ class Timeline:
                     outside += 1
         return {"surface_buffers": count, "previous": previous, "unresolved": outside}
 
+    def next_single_surface(self, job):
+        """Stop at the first hole in the kernel's 32-fence use history."""
+        if job.fence not in self.refs or self.refs[job.fence][0] != 1:
+            return "unknown", None
+        for distance in range(1, 33):
+            fence = job.fence + distance
+            if fence not in self.refs or fence not in self.by_fence:
+                break
+            if self.refs[fence][1] & (1 << (distance - 1)):
+                client = self.by_fence[fence].client
+                who = "poster" if client == POSTER else "compositor" if client == COMPOSITOR else "other"
+                return who, self.roles.get(fence)
+        return "unknown", None
+
     def poster_references(self, start, end):
         """Next recorded user of an unambiguous single-surface poster job.
 
@@ -272,17 +286,7 @@ class Timeline:
                 counts["unclassified"] += 1
                 continue
             counts["single"] += 1
-            who = "unknown"
-            following = None
-            for distance in range(1, 33):
-                fence = j.fence + distance
-                if fence not in self.refs or fence not in self.by_fence:
-                    break
-                if self.refs[fence][1] & (1 << (distance - 1)):
-                    client = self.by_fence[fence].client
-                    following = self.roles.get(fence)
-                    who = "poster" if client == POSTER else "compositor" if client == COMPOSITOR else "other"
-                    break
+            who, following = self.next_single_surface(j)
             counts["next_" + who] += 1
             counts["job_us_next_" + who] += j.end - j.start
             if not self.roles:

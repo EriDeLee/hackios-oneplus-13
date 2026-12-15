@@ -5,12 +5,14 @@ from pathlib import Path
 def patch(fd: Path, change):
     drm = fd.parents[2] / "freedreno/drm"
     roles = Path(__file__).resolve().parents[1] / "userland/dodge_surface_roles.h"
+    patch_pass_clock(fd.parents[2] / "util/perf", roles.with_name("dodge_pass_clock.h"), change)
     public = drm / "freedreno_drmif.h"
     change(public, "   bool dodge_charged;", "   uint32_t dodge_surface;\n   bool dodge_charged;")
     change(public, "void fd_device_del(struct fd_device *dev);",
            roles.read_text("utf-8") + """
 struct fd_submit;
 void fd_dodge_role(struct fd_submit *, const struct fd_bo *, unsigned);
+void fd_dodge_pass(struct fd_submit *, unsigned, unsigned, const struct fd_bo *);
 void fd_device_del(struct fd_device *dev);""")
     bo = drm / "freedreno_bo.c"
     change(bo, "   bo->dodge_charged = false;",
@@ -37,10 +39,18 @@ out_unlock:
 #ifdef __APPLE__
    if (bo == &zombie""")
     change(drm / "freedreno_priv.h", "struct fd_submit {\n   int32_t refcnt;",
-           "struct fd_submit {\n   int32_t refcnt;\n   struct dodge_surface_roles dodge_roles;")
+           """struct dodge_pass_link {
+   uint32_t tag, draws, sid, handle;
+};
+struct fd_submit {
+   int32_t refcnt;
+   struct dodge_surface_roles dodge_roles;
+   struct dodge_pass_link dodge_pass;""")
     ring = drm / "freedreno_ringbuffer.c"
     change(ring, "   submit->refcnt = 1;",
-           "   submit->dodge_roles = (struct dodge_surface_roles){0};\n   submit->refcnt = 1;")
+           """   submit->dodge_roles = (struct dodge_surface_roles){0};
+   submit->dodge_pass = (struct dodge_pass_link){0};
+   submit->refcnt = 1;""")
     change(ring, "struct fd_submit *\nfd_submit_ref(", """void
 fd_dodge_role(struct fd_submit *submit, const struct fd_bo *bo, unsigned role)
 {
@@ -48,10 +58,19 @@ fd_dodge_role(struct fd_submit *submit, const struct fd_bo *bo, unsigned role)
       dodge_role_add(&submit->dodge_roles, bo->dodge_surface, bo->handle, role);
 }
 
+void
+fd_dodge_pass(struct fd_submit *submit, unsigned tag, unsigned draws, const struct fd_bo *output)
+{
+   if (!submit || !tag || !draws) return;
+   submit->dodge_pass = (struct dodge_pass_link){
+      tag, draws, output ? output->dodge_surface : 0, output ? output->handle : 0,
+   };
+}
+
 struct fd_submit *
 fd_submit_ref(""")
     change(fd / "freedreno_context.h", "   uint32_t submit_count;",
-           "   uint32_t submit_count;\n   unsigned dodge_surface_profile, dodge_poster_draws;")
+           "   uint32_t submit_count;\n   unsigned dodge_surface_profile;")
     change(fd / "a6xx/fd6_texture.cc", '   const char *profile = getenv("DODGE_VIEW_STATS");',
            """   const char *passes = getenv("ANNIBALE_PASS_TIMES");
    const char *client = CHIP == A8XX && passes && !strcmp(passes, "1") ? getprogname() : NULL;
@@ -69,6 +88,7 @@ fd_submit_ref(""")
                resource_read(batch, input);
             }""")
     change(fd / "freedreno_gmem.c", "   flush_ring(batch);", """   if (ctx->dodge_surface_profile == 1 && !batch->nondraw) {
+      const struct fd_bo *output = NULL;
       for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
          struct pipe_resource *target = pfb->cbufs[i].texture;
          unsigned bit = PIPE_CLEAR_COLOR0 << i;
@@ -78,19 +98,27 @@ fd_submit_ref(""")
          if (sysmem) role |= DODGE_SYSMEM;
          else if (batch->restore & bit) role |= DODGE_RESTORE;
          fd_dodge_role(batch->submit, fd_resource(target)->bo, role);
+         if (!i && pfb->nr_cbufs == 1) output = fd_resource(target)->bo;
       }
+      if (batch->trace.dodge_tag)
+         fd_dodge_pass(batch->submit, batch->trace.dodge_tag, batch->num_draws, output);
    }
    flush_ring(batch);""")
     # Log identity-free IR3 costs for the actual draw, including cache
     # hits. Shader-cache populations alone cannot identify the hot stage.
     change(fd / "a6xx/fd6_draw.cc", '#include "pipe/p_state.h"', '#include <stdio.h>\n#include "pipe/p_state.h"')
-    change(fd / "a6xx/fd6_draw.cc", "   emit.fs = fd6_emit_get_prog(&emit)->fs;",
-           r"""   emit.fs = fd6_emit_get_prog(&emit)->fs;
-   if (CHIP == A8XX && ctx->dodge_surface_profile == 1 && emit.fs && draws && num_draws && !indirect) {
-      unsigned n = ++ctx->dodge_poster_draws;
+    change(fd / "a6xx/fd6_draw.cc", "enum draw_type {",
+           "static uint64_t dodge_poster_serial;\n\nenum draw_type {")
+    after_draw = '      fd_draw_seg_say("streamout", &began, &ended);\n   }'
+    change(fd / "a6xx/fd6_draw.cc", after_draw, after_draw + r"""
+   if (CHIP == A8XX && ctx->dodge_surface_profile == 1 && ctx->batch &&
+       emit.fs && draws && num_draws == 1 && !indirect) {
+      uint64_t serial = __atomic_add_fetch(&dodge_poster_serial, 1u, __ATOMIC_RELAXED);
       /* A power-of-two period can always hit the same draw in the two
        * repeating wallpaper passes. Sample a prime stride instead. */
-      if (n <= 32 || (n <= 262144 && !(n % 509))) {
+      if (serial <= 262144 && (serial <= 32 || !(serial % 509))) {
+         unsigned n = (unsigned)serial;
+         if (!ctx->batch->trace.dodge_tag) ctx->batch->trace.dodge_tag = n;
          const auto &i = emit.fs->info;
          const auto &fb = ctx->batch->framebuffer;
          printf("dodge: poster stage %u %ux%u count %u instructions %u nops %u preamble %u "
@@ -105,15 +133,24 @@ fd_submit_ref(""")
     # against the exact final list. Leave flags and presumed words intact.
     msm = drm / "msm/msm_ringbuffer_sp.c"
     change(msm, "   unsigned nr_cmds = 0;", """   unsigned nr_cmds = 0, dodge_matched = 0;
+   struct dodge_pass_link sampled[4];
+   unsigned n_sampled = 0;
    struct dodge_surface_roles roles = {0};""")
     change(msm, "      nr_cmds += to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;",
            """      if (submit->dodge_roles.count) dodge_role_merge(&roles, &submit->dodge_roles);
+      if (submit->dodge_pass.tag && n_sampled < 4) sampled[n_sampled++] = submit->dodge_pass;
       nr_cmds += to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;""")
     change(msm, "      submit_bos[i].presumed = 0;", """      submit_bos[i].presumed = 0;
       if (roles.count && fd_submit->bos[i]->dodge_surface)
          dodge_matched |= dodge_role_match(&roles, fd_submit->bos[i]->dodge_surface, submit_bos[i].handle);""")
     change(msm, "      fd_submit->out_fence->fence_fd = req.fence_fd;",
            r"""      fd_submit->out_fence->fence_fd = req.fence_fd;
+      for (unsigned i = 0; req.fence && i < n_sampled; i++) {
+         const struct dodge_pass_link *p = &sampled[i];
+         unsigned sid = !roles.incomplete && p->sid &&
+            (dodge_matched & dodge_role_match(&roles, p->sid, p->handle)) ? p->sid : 0;
+         printf("dodge: poster link v1 %u %u %u %u\n", p->tag, req.fence, p->draws, sid);
+      }
       if (roles.count && req.fence) {
          static unsigned reports;
          if (__atomic_add_fetch(&reports, 1u, __ATOMIC_RELAXED) <= 16384) {
@@ -125,3 +162,33 @@ fd_submit_ref(""")
                       roles.sid[2], roles.flags[2], roles.sid[3], roles.flags[3]);
          }
       }""")
+
+
+def patch_pass_clock(perf: Path, clock: Path, change):
+    # u_trace_init zeroes the trace, u_trace_move transfers ownership and
+    # reinitializes the source. The async printer needs only this scalar.
+    trace = perf / "u_trace.c"
+    source = trace.read_text("utf-8")
+    if ("memset(ut, 0, sizeof(struct u_trace));" not in source or
+            "memcpy(dst, src, sizeof(struct u_trace));\n   u_trace_init(src, dst->utctx);" not in source):
+        raise RuntimeError("unexpected Mesa trace lifetime")
+    change(perf / "u_trace.h", "struct u_trace {\n   struct u_trace_context *utctx;",
+           "struct u_trace {\n   struct u_trace_context *utctx;\n   uint32_t dodge_tag;")
+    change(trace, "static void\nprocess_flush(", clock.read_text("utf-8") + "\nstatic void\nprocess_flush(")
+    change(trace, "   uint64_t last_timestamp = 0;",
+           "   struct dodge_pass_clock dodge_clock = {0};\n   uint64_t last_timestamp = 0;")
+    change(trace, "      int32_t delta;\n\n      if (!utctx->first_time_ns)",
+           """      if (ut->dodge_tag) dodge_pass_event(&dodge_clock, event->tp->name, timestamp);
+      int32_t delta;
+
+      if (!utctx->first_time_ns)""")
+    change(trace, "   utctx->batch_nr++;\n   utctx->last_time_ns = 0;", r"""   if (ut->dodge_tag) {
+      if (dodge_pass_complete(&dodge_clock))
+         printf("dodge: poster range v1 %u %llu %llu %llu\n", ut->dodge_tag,
+                (unsigned long long)(dodge_clock.end - dodge_clock.start),
+                (unsigned long long)dodge_clock.loads, (unsigned long long)dodge_clock.stores);
+      else
+         printf("dodge: poster range v1 %u incomplete\n", ut->dodge_tag);
+   }
+   utctx->batch_nr++;
+   utctx->last_time_ns = 0;""")
