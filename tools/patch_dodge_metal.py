@@ -3,9 +3,10 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import patch_dodge_access, patch_dodge_memory, patch_dodge_variants, patch_dodge_views
+    from . import patch_dodge_access, patch_dodge_bindings, patch_dodge_memory, patch_dodge_variants, patch_dodge_views
 else:
     import patch_dodge_access
+    import patch_dodge_bindings
     import patch_dodge_memory
     import patch_dodge_variants
     import patch_dodge_views
@@ -878,7 +879,7 @@ def patch_air(air: Path):
            "      if (!attachment_shape_fits(t, samples, labels[i], why, why_size))")
     # bind_stage allocates per stage. Render does not unbind the state
     # cache between draws, so it must release the temporary upload itself.
-    # The caller zero-initializes each rwa_bound, including its inline area.
+    # The binding patch initializes the inline area on its first use.
     change(bind, "   void *const_win;\n};", """   void *const_win;
    _Alignas(16) unsigned char dodge_constants[256];
 };
@@ -941,6 +942,7 @@ dodge_release_constants(const struct rwa_bound *bound)
     device->pipe->set_framebuffer_state(device->pipe, fb);""")
     bind_used_colors(air)
     patch_dodge_access.patch(air, change)
+    patch_dodge_bindings.patch(air, change)
 
 
 def track_tile_inputs(fd: Path):
