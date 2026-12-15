@@ -3,9 +3,8 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import patch_dodge_tiles, patch_dodge_variants, patch_dodge_views
+    from . import patch_dodge_variants, patch_dodge_views
 else:
-    import patch_dodge_tiles
     import patch_dodge_variants
     import patch_dodge_views
 
@@ -1034,6 +1033,35 @@ def track_tile_inputs(fd: Path):
    if (batch->restore) {""")
 
 
+def graphics_pressure(ir3: Path):
+    """Restrict extra register headroom, not the registers a program needs."""
+    src = ir3 / "ir3_ra.c"
+    budget = (Path(__file__).resolve().parents[1] / "userland/dodge_ir3_budget.h").read_text("utf-8")
+    change(src, "static unsigned\ncalc_target_full_pressure(",
+           "#include <stdio.h>\n#include <stdlib.h>\n" + budget + "\nstatic unsigned\ncalc_target_full_pressure(")
+    change(src, "   while (target <= RA_FULL_SIZE / (2 * 4) &&", r"""   const struct ir3_compiler *hw = v->compiler;
+   if (hw->gen == 8 && hw->dev_id && hw->dev_id->chip_id == 0x44050001ull &&
+       hw->reg_size_vec4 == 96 && !double_threadsize && reg_count &&
+       (v->type == MESA_SHADER_VERTEX || v->type == MESA_SHADER_FRAGMENT)) {
+      unsigned old_target = target_waves;
+      target_waves = dodge_graphics_waves(old_target, reg_dependent_max_waves,
+         ir3_shader_branchstack_hw(v), hw->branchstack_size, hw->info->fibers_per_sp,
+         hw->info->threadsize_base, hw->info->wave_granularity);
+      if (target_waves != old_target) {
+         const char *profile = getenv("ANNIBALE_PASS_TIMES");
+         if (profile && profile[0] == '1' && !profile[1]) {
+            static unsigned changes;
+            unsigned n = __atomic_add_fetch(&changes, 1u, __ATOMIC_RELAXED);
+            if (!(n & (n - 1)))
+               printf("dodge: IR3 graphics budgets %u pressure %u waves %u to %u\n",
+                      n, reg_count, old_target, target_waves);
+         }
+      }
+   }
+
+   while (target <= RA_FULL_SIZE / (2 * 4) &&""")
+
+
 def patch_freedreno(fd: Path):
     """Choose the A830 render path only after the last draw in a batch."""
     barrier = (fd / "a6xx/fd6_barrier.cc").read_text(encoding="utf-8")
@@ -1042,7 +1070,7 @@ def patch_freedreno(fd: Path):
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
     track_tile_inputs(fd)
     patch_dodge_views.patch(fd, change)
-    patch_dodge_tiles.patch(fd, change)
+    graphics_pressure(fd.parents[2] / "freedreno/ir3")
     # R55's expanded sysmem path increased GPU wait on the Today turn.
     # Keep the standard tuner. Elide an identical vertex fetch descriptor
     # only when the driver already tracks this resource in this draw batch.

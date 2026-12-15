@@ -1987,6 +1987,7 @@ def build_helper_vtree(
                 # perturb frame timing; never turn it on for a scored run.
                 job["EnvironmentVariables"].update(
                     ANNIBALE_PASS_TIMES="1",
+                    ANNIBALE_DAMAGE_PROBE="1",
                     FD_GPU_TRACEPOINT="-all,+render_pass,+compute,+blit,+nondraw,+tile_loads,+tile_stores",
                 )
         if label == "com.apple.timed":

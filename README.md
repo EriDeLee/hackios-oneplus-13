@@ -1410,11 +1410,18 @@ indirect dependency. Control Center showed no such wallpaper overlap.
 On 23 repeat pulls the first compositor submit took a median 69.22 ms
 from touch-down; the second transfer completed at 92.35 ms.
 
-The [compositor tile pass](tools/patch_dodge_tiles.py) retains A830 hardware
-binning and uses the union bounds of all screen scissors before omitting
-disjoint tile commands. Profile `dodge: A830 tile passes` for actual coverage.
-The [host check](tools/test_dodge_tile_cover.c) compares 65,536 sets of
-inclusive scissors to a pixel grid, including tile boundaries.
+The [tile experiment](https://github.com/EriDeLee/hackios-oneplus-13/commit/743d5212cf979c8c2bae5faf404aa16a6a94f30a)
+left all tiles in place through 36,864 native-sized batches on R111 and
+45,056 on R112. R112's display probe put all 14,250 sampled command buffers
+in the over-90%-height bucket. The per-draw checks were removed. Both
+boots were diagnostics. R111 had the four-view Today layout.
+
+In each of R107 and R111, 620 of 684 stored shader records reported the
+16-wave ceiling. The [IR3 budget](userland/dodge_ir3_budget.h) limits
+extra register allocation for low-pressure A830 vertex and fragment
+programs using the register and branch-stack bounds. The [host test](tools/test_dodge_ir3_budget.c)
+checks that the budget covers the program's actual register demand.
+This heuristic does not change compute limits or force hardware occupancy.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 

@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'userland-graphics' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_ir3_budget.h']
   workflow_dispatch:
     inputs:
       image:
@@ -243,13 +246,16 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'graphics: bound extra registers on A830 graphics stages')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["userland-graphics"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -650,8 +656,8 @@ jobs:
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_view_index.cpp" -o "$RUNNER_TEMP/test-dodge-view-index"
             "$RUNNER_TEMP/test-dodge-view-index"
             xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \
-              "$GITHUB_WORKSPACE/repo/tools/test_dodge_tile_cover.c" -o "$RUNNER_TEMP/test-dodge-tile-cover"
-            "$RUNNER_TEMP/test-dodge-tile-cover"
+              "$GITHUB_WORKSPACE/repo/tools/test_dodge_ir3_budget.c" -o "$RUNNER_TEMP/test-dodge-ir3-budget"
+            "$RUNNER_TEMP/test-dodge-ir3-budget"
             cp "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-mesa-cache.patch" "$U/tools/mesa/rebase-26/zz-dodge-cache.patch"
             for target in hello_dyn input26-service libannibale.dylib \
                 libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
@@ -762,7 +768,8 @@ jobs:
             grep -aq 'dodge: AIR reduced float32 fragment angles' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR face state cull ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: sampler view invalidations ' "$dist/libannibaleair.dylib"
-            grep -aq 'dodge: A830 tile passes ' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: IR3 graphics budgets ' "$dist/libannibaleair.dylib"
+            if grep -aq 'dodge: A830 tile passes ' "$dist/libannibaleair.dylib"; then exit 1; fi
             grep -aq 'MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ' "$dist/libannibaleair.dylib"
             grep -aq 'MESA_DISK_CACHE_READ_ONLY_FOZ_DBS' "$dist/libannibaleair.dylib"
             nm -gU "$dist/libannibaleair.dylib" | grep ' _rwa_dodge_primary$'
@@ -812,7 +819,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -848,7 +855,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log
