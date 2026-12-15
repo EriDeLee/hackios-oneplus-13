@@ -1149,6 +1149,13 @@ All 33 sampled wallpaper draws requested front-face culling with clockwise windi
 
 On R90, 99.9998% of RGB channel values in rows 980–3019 of the settled 1440 × 3168 wallpaper differed by at most one level from R89. The largest difference was two. The clock itself showed different times. In the R91 diagnostic boot, comparable wallpaper submissions averaged 7.65 ms at 1,100 MHz and 7.99 ms at 1,050 MHz. R92 recorded 4,584 presentations on the drag and a 40.29 FPS 1% Low on the six desktop swipes after both panels. The 13 slowest Control Center intervals averaged 64.35 ms before SwapEnd.
 
+`python tools/driver_profile.py LOG [--next NEXT_LOG]` reports the visible
+driver call windows, extra IR3 compile work (including rejected schedules),
+512-draw mesh groups and native framebuffer counts. It keeps the first 32
+poster samples apart from periodic samples. These compiler estimates have
+no GPU timestamps. Use `motion_profile.py` for actual execution and
+surface history during gestures. Overlapping calls are not additive.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.

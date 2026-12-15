@@ -1,0 +1,160 @@
+"""Summarize a single A830 log, without attributing untimed samples to gestures."""
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import re
+
+from frame_profile import COMPOSITOR, POSTER, owner, unique
+from gesture_timing import join_snapshots
+
+
+PREFIX = re.compile(r"\[([\w.]+) (\d+)\] (dodge: |annibaledrm\[\2\]: )")
+SCHEDULE = re.compile(
+    r"IR3 schedule ([01]) instructions (\d+)/(\d+) nops (\d+)/(\d+) ss (\d+)/(\d+) "
+    r"sy (\d+)/(\d+) single (\d+)/(\d+) cost (\d+) us")
+MESH = re.compile(r"AIR mesh 512 u16 (\d+) indices (\d+) total (\d+) peak (\d+) us")
+STAGE = re.compile(
+    r"poster stage (\d+) (\d+)x(\d+) count (\d+) instructions (\d+) nops (\d+) preamble (\d+) "
+    r"regs (\d+) width (\d+) tex (\d+) sfu (\d+) ss (\d+) sy (\d+)")
+STAGE_KEYS = ("width", "height", "elements", "instructions", "nops", "preamble", "regs",
+              "wave", "texture", "sfu", "ss_estimate", "sy_estimate")
+BIND = re.compile(r"AIR stages 8192 vertex (\d+) direct (\d+) plain (\d+)")
+LAYOUT = re.compile(
+    r"AIR native 8192 masked (\d+) shader (\d+) eligible (\d+) bound (\d+) initialized (\d+) "
+    r"fp16 (\d+) imported (\d+) views (\d+)")
+QUERY = re.compile(r"Metal memory queries (\d+) active (\d+) KiB")
+RETRY = re.compile(r"surface close retries (\d+)")
+TALLY = re.compile(r"calls in (\d+) ms, selector:calls/us((?: 0x[0-9a-f]+:\d+/\d+)+)")
+SELECTORS = {0x09: "close", 0x42: "allocate", 0x43: "describe", 0x46: "submit",
+             0x47: "wait", 0x7c: "caller_memory", 0x7e: "surface", 0xf0: "map", 0xf1: "unmap"}
+
+
+def schedule_row(stats, m):
+    take, ia, ib, na, nb, sa, sb, ya, yb, wa, wb, us = map(int, m.groups())
+    if (not 384 <= ia <= 3072 or na > ia or nb > ib or ya < 32 or
+            (take and (ib > ia or nb > na or ia - na != ib - nb or
+                       sb > sa or yb > ya or wb > wa or na - nb + sa - sb + ya - yb < 4))):
+        raise ValueError("inconsistent IR3 schedule report")
+    stats["reported"] += 1
+    stats["adopted"] += take
+    stats["extra_compile_us"] += us
+    stats["max_extra_us"] = max(stats["max_extra_us"], us)
+    if take:
+        stats["nops_removed"] += na - nb
+        stats["ss_estimate_reduction"] += sa - sb
+        stats["sy_estimate_reduction"] += ya - yb
+        stats["single_estimate_reduction"] += wa - wb
+
+
+def stage_row(samples, pid, m):
+    seq, *fields = map(int, m.groups())
+    width, height, _, instructions, nops, _, _, wave, tex, sfu, _, _ = fields
+    if (not 1 <= seq <= 262144 or (seq > 32 and seq % 509) or not width or not height or
+            wave != 64 or not instructions or nops + tex + sfu > instructions):
+        raise ValueError("inconsistent A830 fragment sample")
+    unique(samples, (pid, seq), tuple(fields))
+
+
+def tallies(stats, m):
+    # The shim swaps counters out of its table at each report. An absent
+    # selector is different from a missing window. Calls may overlap.
+    seen = set()
+    for field in m[2].split():
+        selector, values = field.split(":")
+        key = int(selector, 16)
+        count, cost = map(int, values.split("/"))
+        if key > 255 or key in seen or not count:
+            raise ValueError("bad driver call tally")
+        seen.add(key)
+        if key in SELECTORS:
+            row = stats.setdefault(SELECTORS[key], Counter())
+            row["calls"] += count
+            row["us"] += cost
+    stats["windows"] = stats.get("windows", 0) + 1
+
+
+def report(lines):
+    schedule, drm = defaultdict(Counter), defaultdict(dict)
+    mesh, bind, layout = Counter(), Counter(), Counter()
+    samples, queries, retries = {}, {}, Counter()
+    partial = Counter()
+    for line in lines:
+        if not (p := PREFIX.search(line)):
+            continue
+        client = owner(p[1])
+        pid = int(p[2])
+        body = line[p.end():].rstrip()
+        if p[3].startswith("annibaledrm"):
+            if m := TALLY.fullmatch(body):
+                tallies(drm[client], m)
+            elif body.startswith("calls in "):
+                partial["tally"] += 1
+        elif m := SCHEDULE.fullmatch(body):
+            schedule_row(schedule[client], m)
+        elif m := MESH.fullmatch(body):
+            u16, indices, total, peak = map(int, m.groups())
+            if (client != POSTER or u16 > 512 or indices < 4096 * 512 or
+                    not peak <= total <= peak * 512):
+                raise ValueError("inconsistent poster mesh group")
+            mesh.update(draws=512, u16=u16, u32=512 - u16, indices=indices, total_us=total)
+            mesh["peak_us"] = max(peak, mesh["peak_us"])
+        elif m := STAGE.fullmatch(body):
+            if client != POSTER:
+                raise ValueError("wrong client for poster stage")
+            stage_row(samples, pid, m)
+        elif m := BIND.fullmatch(body):
+            vertex, direct, plain = map(int, m.groups())
+            if client != COMPOSITOR or not direct <= vertex <= 8192 or plain > 8192:
+                raise ValueError("inconsistent AIR binding group")
+            bind.update(draws=8192, vertex=vertex, direct=direct, plain=plain)
+        elif m := LAYOUT.fullmatch(body):
+            masked, shader, eligible, bound, initialized, fp16, imported, views = map(int, m.groups())
+            if (client != COMPOSITOR or not bound <= eligible <= shader <= masked <= 8192 or
+                    max(initialized, fp16, imported, views) > 8192):
+                raise ValueError("inconsistent native attachment group")
+            layout.update(draws=8192, masked=masked, shader=shader, eligible=eligible, bound=bound,
+                          initialized=initialized, fp16=fp16, imported=imported, views=views)
+        elif m := QUERY.fullmatch(body):
+            seq, kib = map(int, m.groups())
+            if client != COMPOSITOR or not seq or seq & (seq - 1):
+                raise ValueError("invalid Metal query milestone")
+            unique(queries, (pid, seq), kib)
+        elif m := RETRY.fullmatch(body):
+            seq = int(m[1])
+            if not seq or seq & (seq - 1):
+                raise ValueError("invalid surface retry milestone")
+            retries[client] = max(retries[client], seq)
+        elif body.startswith(("IR3 schedule ", "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
+                              "Metal memory queries ", "surface close retries ")):
+            partial["driver"] += 1
+    if mesh:
+        mesh["mean_us"] = round(mesh["total_us"] / mesh["draws"], 3)
+    # Keep the dense startup sample separate from periodic sampling. Two
+    # different programs may have exactly the same compiler statistics.
+    groups = defaultdict(Counter)
+    for (_, seq), shape in samples.items():
+        groups[shape]["first_32" if seq <= 32 else "periodic"] += 1
+    return {
+        "scope": "logged records only; CPU call durations can overlap",
+        "driver_calls": dict(drm),
+        "ir3_comparisons": dict(schedule),
+        "poster_mesh": dict(mesh) or None,
+        "poster_stage_shapes": [dict(zip(STAGE_KEYS, shape, strict=True), **counts)
+                                for shape, counts in sorted(groups.items())],
+        "compositor_bindings": dict(bind) or None,
+        "native_two_target_draws": dict(layout) or None,
+        "compositor_memory": {"query_milestone": max(seq for _, seq in queries),
+                              "max_sampled_active_kib": max(queries.values())} if queries else None,
+        "close_retry_milestone": dict(retries),
+        "incomplete_lines": dict(partial),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--next", type=Path, action="append", default=[])
+    args = parser.parse_args()
+    text = join_snapshots(p.read_text("utf-8", errors="replace").splitlines() for p in [args.log, *args.next])
+    print(json.dumps(report(text), indent=2))
