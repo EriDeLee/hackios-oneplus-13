@@ -9,11 +9,15 @@ import re
 
 import frame_profile as frames
 import gesture_timing as timing
+from dispatch_profile import partition
+from driver_profile import icon_intervals, icon_records
 from poster_profile import poster_passes
 
 
 PRODUCER = re.compile(r"dodge: producer v1 ((?:\d+ ){7}\d+)\s*$")
 TURN_CPU = re.compile(r"dodge: turn (\d+) at (\d+) cpu1 ((?:\d+ ){5}\d+)(?:\s|$)")
+ICON_COMMIT = re.compile(r"annibalemetal\[iconservicesagent (\d+)\]: tl: cb (\d+) encode (\d+) "
+                         r"refresh (\d+) flush (\d+) at (\d+)\s*$")
 RUN_STATES = ("unavailable", "runnable", "stopped", "waiting", "uninterruptible", "halted")
 
 
@@ -90,6 +94,43 @@ def sampled_turns(samples, span):
     return result
 
 
+def icon_commits(lines):
+    """The existing marker is emitted after flush. It is not a draw endpoint."""
+    commits = {}
+    for line in lines:
+        if "tl: cb " in line and (m := ICON_COMMIT.search(line)):
+            pid, commit, encode, refresh, flush, at = map(int, m.groups())
+            if not at or encode + flush > at or refresh > encode:
+                raise ValueError("invalid icon commit")
+            frames.unique(commits, (pid, commit), (at, encode, refresh, flush))
+    return sorted((at, commit, encode, refresh, flush)
+                  for (_, commit), (at, encode, refresh, flush) in commits.items())
+
+
+def icon_window(commits, intervals, touch, post, span, trace):
+    reports = [{"commit": commit, "report_relative_us": at - span.down,
+                "encode_us": encode, "refresh_inside_encode_us": refresh, "flush_us": flush}
+               for at, commit, encode, refresh, flush in commits if span.down <= at < span.up]
+    draws = []
+    for start, end, commit, closes in intervals:
+        if end <= span.down * 24 or start >= span.up * 24:
+            continue
+        row = {"commit": commit, "start_relative_us": round((start - 24 * span.down) / 24, 3),
+               "draw_us": round((end - start) / 24, 3), "observed_close_batches": len(closes)}
+        if touch.frames and post and closes:
+            # Clip to the release-crossing transfer gap. Retain only whole
+            # microseconds when intersecting the 24 MHz and GPU clocks.
+            overlaps = [(max(touch.frames[-1], (a + 23) // 24), min(post[0], b // 24))
+                        for a, b, _ in closes]
+            overlaps = [(a, b) for a, b in overlaps if a < b]
+            row["close_in_lift_gap_us"] = sum(b - a for a, b in overlaps)
+            if trace.jobs and trace.clock["mode"] == "bracketed":
+                row["close_in_lift_gap_before_q_us"] = sum(
+                    partition(trace, a, b)["before_q"] for a, b in overlaps)
+        draws.append(row)
+    return {"commit_reports": reports, "timed_draws": draws} if reports or draws else None
+
+
 def segment(start, end, stamps, earlier, rows, trace):
     """Edges, crossing interval and wholly internal intervals are separate."""
     pairs = [(b - a, b) for a, b in pairwise(stamps)]
@@ -141,6 +182,8 @@ def motion(lines, sequence, scene, post_us=None):
     first = {r["contact"]: r for r in timing.first_stages(lines, spans)}
     samples = producer_samples(lines)
     cpu = cpu_samples(lines)
+    commits = icon_commits(lines)
+    icons = list(icon_intervals(*icon_records(lines)))
     actions = []
     for i, (touch, post, span) in enumerate(zip(touches, posts, spans), 1):
         moving = touch.frames
@@ -153,6 +196,7 @@ def motion(lines, sequence, scene, post_us=None):
             "post": segment(touch.up, span.up, post, touch.frames[-1] if touch.frames else None, rows, trace),
             "sampled_main_turns": sampled_turns(samples, span),
             "springboard_thread_windows": thread_windows(cpu, span),
+            "icon_service": icon_window(commits, icons, touch, post, span, trace),
         }
         if stop is not None:
             entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],
@@ -166,7 +210,7 @@ def motion(lines, sequence, scene, post_us=None):
             for job in trace.jobs:
                 if job.queued > span.up:
                     break
-                if job.queued >= touch.down and job.client in ("SpringBoard", "Preferences", frames.COMPOSITOR):
+                if job.queued >= touch.down and job.client in ("SpringBoard", "Preferences", "iconservicesagent", frames.COMPOSITOR):
                     if job.client not in submitted:
                         submitted[job.client] = {"queued_us": job.queued - touch.down,
                                                  "retired_us": job.end - touch.down}

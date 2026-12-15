@@ -17,6 +17,32 @@ def tap():
 
 
 class MotionTests(unittest.TestCase):
+    def test_icon_close_overlaps_only_the_idle_part_before_queue(self):
+        icon = "annibalemetal[iconservicesagent 88]: "
+        commit = icon + "tl: cb 2209 encode 93424 refresh 500 flush 223 at 1120000"
+        draw = icon + "dodge: icon draw v1 2209 8 24024000 26880000"
+        # Close 1060..1110 ms, release gap 1070..1130. The preceding
+        # job ends at 1074 ms and the next one queues at 1100 ms.
+        close = "[iconservicesagent 88] dodge: icon expiry v1 0 100 8 25440000 26640000"
+        trace = ["tl: R clock ao 90000 mach 91000", "dodge: ao 996000 997000 997001",
+                 *job(1, "backboardd", 960000, 975000, 992000),
+                 *job(2, "Preferences", 1065000, 1069000, 1074000),
+                 *job(3, "iconservicesagent", 1100000, 1105000, 1118000),
+                 *job(4, "Other", 1980000, 1990000, 2000000)]
+        def result(rows):
+            return motion(tap() + rows, 10, "action-settings")["actions"][0]
+        old = result([commit, commit])["icon_service"]
+        self.assertEqual(old["commit_reports"][0]["report_relative_us"], 120000)
+        self.assertFalse(old["timed_draws"])
+        row = result(trace + [commit, draw, close, close, close.replace("100 8", "100 9")])
+        self.assertEqual(row["first_submission"]["iconservicesagent"]["queued_us"], 100000)
+        timed, = row["icon_service"]["timed_draws"]
+        self.assertEqual((timed["close_in_lift_gap_us"], timed["close_in_lift_gap_before_q_us"]), (40000, 26000))
+        self.assertNotIn("close_in_lift_gap_before_q_us",
+                         result([draw, close])["icon_service"]["timed_draws"][0])
+        self.assertNotIn("close_in_lift_gap_us", result([draw])["icon_service"]["timed_draws"][0])
+        self.assertIsNone(result([commit.replace("1120000", "930000")])["icon_service"])
+
     def test_cpu_time_is_not_wall_time_or_an_inference_from_a_stack(self):
         def sample(t, cpu, state=1, gesture=4, phase=2, began=1084000, cost=12):
             return (f"say 29 SpringBoard: dodge: turn 38 at {t} cpu1 {gesture} {phase} "

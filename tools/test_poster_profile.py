@@ -22,6 +22,16 @@ def measure(extra, next_role=NEXT):
 
 
 class PassTests(unittest.TestCase):
+    def test_pm4_comparison_names_one_draw_not_a_whole_pass(self):
+        packet = WP + "PM4 shadow v1 1 2 21600 1"
+        def sample(*lines):
+            return measure([LINK, RANGE, DRAW, *lines])["linked_passes"][0]["sampled_packet"]
+        self.assertIsNone(sample(packet.replace("v1 1", "v1 509"), packet.replace("42]", "63]")))
+        self.assertEqual(sample(packet, packet), {"result": "matched", "index_bytes": 2})
+        self.assertEqual(sample(packet[:-1] + "2")["result"], "different")
+        with self.assertRaises(ValueError):
+            sample(packet.replace("21600", "8640"))
+
     def test_two_passes_on_one_fence_have_independent_clocks(self):
         link = WP + "poster link v1 509 2 2 0"
         stamp = WP + "poster range v1 509 880000 0 35000"

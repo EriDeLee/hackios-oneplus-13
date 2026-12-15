@@ -3,7 +3,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 import re
 
-from driver_profile import PREFIX, STAGE, STAGE_KEYS, stage_row
+from driver_profile import PM4, PREFIX, STAGE, STAGE_KEYS, packet_row, stage_row
 from frame_profile import POSTER, SAMPLED, STORE, owner, unique
 
 
@@ -39,14 +39,19 @@ def poster_passes(lines, trace, touches, post_us, stop=None):
     """
     if not trace.jobs:
         return None
-    stages, ranges, links = {}, {}, {}
+    stages, ranges, links, packets = {}, {}, {}, {}
     for line in lines:
-        if "dodge: poster " not in line or not (p := PREFIX.search(line)):
+        if "dodge: poster " not in line and "dodge: PM4 shadow " not in line:
+            continue
+        if not (p := PREFIX.search(line)):
             continue
         if owner(p[1]) != POSTER or p[3] != "dodge: ":
             continue
         pid = int(p[2])
         body = line[p.end():].rstrip()
+        if m := PM4.fullmatch(body):
+            packet_row(packets, POSTER, pid, m)
+            continue
         if m := STAGE.fullmatch(body):
             stage_row(stages, pid, m)
             continue
@@ -97,11 +102,20 @@ def poster_passes(lines, trace, touches, post_us, stop=None):
                 missing["incomplete_range" if key in ranges else "missing_range"] += 1
                 continue
             total, loads, stores = ranges[key]
+            # The comparison describes this one sampled draw, even when a
+            # single render-pass timestamp covers multiple draw packets.
+            packet = None
+            if key in packets:
+                width, count, outcome = packets[key]
+                if count != stages[key][2]:
+                    raise ValueError("packet and fragment disagree on draw length")
+                packet = {"index_bytes": width, "result": outcome}
             samples.append({
                 "contact": index + 1, "queued_during": phase, "queued_us": job.queued - touch.down,
                 "fence": fence, "draws_in_pass": draws, "pass_ns": total,
                 "tile_load_ns": loads, "tile_store_ns": stores,
                 "stage_sample": dict(zip(STAGE_KEYS, stages[key], strict=True)),
+                "sampled_packet": packet,
                 "sampling": "first_32" if key[1] <= 32 else "periodic",
                 "next_output_use": following_use(trace, job, sid),
             })

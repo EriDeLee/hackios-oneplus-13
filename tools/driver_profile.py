@@ -15,6 +15,7 @@ SCHEDULE = re.compile(
     r"sy (\d+)/(\d+) single (\d+)/(\d+) cost (\d+) us")
 LOOP = re.compile(r"IR3 loop (?:v1|v2 ([01]) ([01])) ((?:\d+ ){12}\d+)")
 PM4 = re.compile(r"PM4 shadow v1 (\d+) ([0124]) (\d+) ([0-3])")
+PACKET_RESULTS = ("skipped", "matched", "different", "unreadable")
 ICON_DRAW = re.compile(r"icon draw v1 (\d+) (\d+) (\d+) (\d+)")
 EXPIRY = re.compile(r"icon expiry v1 ([01]) (\d+) (\d+) (\d+) (\d+)")
 MESH = re.compile(r"AIR mesh 512 u16 (\d+) indices (\d+) total (\d+) peak (\d+) us")
@@ -117,48 +118,91 @@ def loop_row(client, m):
     return row
 
 
+def packet_row(packets, client, pid, m):
+    seq, width, count, outcome = map(int, m.groups())
+    if (client != POSTER or not 1 <= seq <= 262144 or (seq > 32 and seq % 509) or
+            count > 0xffffffff or (outcome and (width == 1 or not count or count % 3))):
+        raise ValueError("invalid packet sample")
+    unique(packets, (pid, seq), (width, count, PACKET_RESULTS[outcome]))
+
+
 def packet_stats(packets, samples):
     groups = defaultdict(Counter)
     for key, (width, count, outcome) in packets.items():
         if key in samples and samples[key][2] != count:
             raise ValueError("packet and fragment disagree on draw length")
         group = groups[width, count]
-        group[("skipped", "matched", "different", "unreadable")[outcome]] += 1
+        group[outcome] += 1
         if key not in samples:
             group["missing_stage"] += 1
     return [dict(index_bytes=width, elements=count, **counts)
             for (width, count), counts in sorted(groups.items())]
 
 
-def icon_stats(draws, expiry):
-    if not draws and not expiry:
-        return None
+def icon_record(draws, expiry, client, pid, body):
+    if m := ICON_DRAW.fullmatch(body):
+        commit, tid, start, end = map(int, m.groups())
+        if client != "iconservicesagent" or not tid or not start or end - start < 24000:
+            raise ValueError("invalid icon draw interval")
+        unique(draws, (pid, tid, start), (end, commit))
+    elif m := EXPIRY.fullmatch(body):
+        idle, count, tid, start, end = map(int, m.groups())
+        if (client != "iconservicesagent" or not tid or not start or end < start or
+                not count or (idle and count > 16)):
+            raise ValueError("invalid icon expiry interval")
+        unique(expiry, (pid, tid, start), (end, idle, count))
+    else:
+        return False
+    return True
+
+
+def icon_records(lines):
+    draws, expiry = {}, {}
+    for line in lines:
+        if "dodge: icon " not in line or not (p := PREFIX.search(line)) or p[3] != "dodge: ":
+            continue
+        icon_record(draws, expiry, owner(p[1]), int(p[2]), line[p.end():].rstrip())
+    return draws, expiry
+
+
+def icon_intervals(draws, expiry):
     # Both reports use the same 24 MHz Mach timebase. Only a completed
     # synchronous retire on this thread, wholly inside this draw, counts.
-    batches = defaultdict(Counter)
     by_caller = defaultdict(list)
     for (pid, tid, start), (end, idle, count) in expiry.items():
-        totals = batches["idle_slice" if idle else "synchronous_close"]
-        totals.update(batches=1, buffers=count, ticks=end-start)
-        totals["max_ticks"] = max(totals["max_ticks"], end-start)
         if not idle:
             by_caller[pid, tid].append((start, end, count))
-    for group in batches.values():
-        group["us"] = round(group.pop("ticks") / 24, 3)
-        group["max_us"] = round(group.pop("max_ticks") / 24, 3)
-    rows = []
+    last = {}
     for (pid, tid, start), (end, commit) in sorted(draws.items(), key=lambda r: r[0][2]):
-        span = objects = 0
+        if start < last.get((pid, tid), 0):
+            raise ValueError("overlapping icon draws on one thread")
+        last[pid, tid] = end
+        closes = []
         previous = start
         for a, b, count in sorted(by_caller[pid, tid]):
             if start <= a and b <= end:
                 if a < previous:
                     raise ValueError("overlapping synchronous close records")
                 previous = b
-                span += b - a
-                objects += count
-        rows.append({"commit": commit, "draw_us": round((end - start) / 24, 3),
-                     "observed_close_us": round(span / 24, 3), "observed_buffers": objects})
+                closes.append((a, b, count))
+        yield start, end, commit, closes
+
+
+def icon_stats(draws, expiry):
+    if not draws and not expiry:
+        return None
+    batches = defaultdict(Counter)
+    for (_, _, start), (end, idle, count) in expiry.items():
+        totals = batches["idle_slice" if idle else "synchronous_close"]
+        totals.update(batches=1, buffers=count, ticks=end-start)
+        totals["max_ticks"] = max(totals["max_ticks"], end-start)
+    for group in batches.values():
+        group["us"] = round(group.pop("ticks") / 24, 3)
+        group["max_us"] = round(group.pop("max_ticks") / 24, 3)
+    rows = [{"commit": commit, "draw_us": round((end - start) / 24, 3),
+             "observed_close_us": round(sum(b - a for a, b, _ in closes) / 24, 3),
+             "observed_buffers": sum(count for _, _, count in closes)}
+            for start, end, commit, closes in icon_intervals(draws, expiry)]
     return {"expiry": dict(batches), "draws_at_least_1ms": rows}
 
 
@@ -185,22 +229,10 @@ def report(lines):
         elif m := LOOP.fullmatch(body):
             loop_trials.append(loop_row(client, m))
         elif m := PM4.fullmatch(body):
-            seq, width, count, outcome = map(int, m.groups())
-            if (client != POSTER or not 1 <= seq <= 262144 or (seq > 32 and seq % 509) or
-                    count > 0xffffffff or (outcome and (width == 1 or not count or count % 3))):
-                raise ValueError("invalid packet sample")
-            unique(packets, (pid, seq), (width, count, outcome))
-        elif m := ICON_DRAW.fullmatch(body):
-            commit, tid, start, end = map(int, m.groups())
-            if client != "iconservicesagent" or not tid or not start or end - start < 24000:
-                raise ValueError("invalid icon draw interval")
-            unique(draws, (pid, tid, start), (end, commit))
-        elif m := EXPIRY.fullmatch(body):
-            idle, count, tid, start, end = map(int, m.groups())
-            if (client != "iconservicesagent" or not tid or not start or end < start or
-                    not count or (idle and count > 16)):
-                raise ValueError("invalid icon expiry interval")
-            unique(expiry, (pid, tid, start), (end, idle, count))
+            packet_row(packets, client, pid, m)
+        elif body.startswith(("icon expiry ", "icon draw ")):
+            if not icon_record(draws, expiry, client, pid, body):
+                partial["driver"] += 1
         elif m := MESH.fullmatch(body):
             u16, indices, total, peak = map(int, m.groups())
             if (client != POSTER or u16 > 512 or indices < 4096 * 512 or
@@ -242,7 +274,7 @@ def report(lines):
                     cold > idle or idle > seen * 7168 or (count and (seen <= count or idle <= kib))):
                 raise ValueError("inconsistent cold image report")
             unique(trims, (pid, seq), (pages, seen, idle, cold, count, kib, us))
-        elif body.startswith(("IR3 schedule ", "IR3 loop ", "PM4 shadow ", "icon expiry ", "icon draw ",
+        elif body.startswith(("IR3 schedule ", "IR3 loop ", "PM4 shadow ",
                               "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
                               "Metal memory queries ", "surface close retries ", "cold images v1 ")):
             partial["driver"] += 1
