@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'userland-graphics' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_ir3_schedule.h']
   workflow_dispatch:
     inputs:
       image:
@@ -243,13 +246,16 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'graphics: compare A830 fragment schedules with both IR3 latency models')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["userland-graphics"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -672,6 +678,9 @@ jobs:
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_ir3_budget.c" -o "$RUNNER_TEMP/test-dodge-ir3-budget"
             "$RUNNER_TEMP/test-dodge-ir3-budget"
             xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror \
+              "$GITHUB_WORKSPACE/repo/tools/test_dodge_ir3_schedule.c" -o "$RUNNER_TEMP/test-dodge-ir3-schedule"
+            "$RUNNER_TEMP/test-dodge-ir3-schedule"
+            xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror \
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_memory.c" -o "$RUNNER_TEMP/test-dodge-memory"
             "$RUNNER_TEMP/test-dodge-memory"
             xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror \
@@ -792,6 +801,7 @@ jobs:
             grep -aq 'dodge: AIR face state cull ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: sampler view invalidations ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: IR3 graphics budgets ' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: IR3 schedule ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: Metal memory queries ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR access v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR stages 8192 ' "$dist/libannibaleair.dylib"
@@ -846,7 +856,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -883,7 +893,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

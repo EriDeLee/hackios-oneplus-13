@@ -1,0 +1,106 @@
+"""Compare two legal Mesa IR3 schedules on a narrow set of A830 fragments."""
+from pathlib import Path
+
+
+def patch(ir3: Path, change):
+    header = ir3 / "ir3.h"
+    shader = ir3 / "ir3_shader.c"
+    variant = ir3 / "ir3_shader.h"
+    stats = ir3 / "ir3.c"
+    post = ir3 / "ir3_postsched.c"
+    policy = Path(__file__).resolve().parents[1] / "userland/dodge_ir3_schedule.h"
+    # Keep the choice local to a variant, above VARIANT_CACHE_START. The
+    # two compiles share no scheduler state; IR3 clones the source NIR.
+    change(variant, "   bool no_preamble;", """   bool no_preamble;
+   bool dodge_reschedule;
+   unsigned dodge_single_stalls;""")
+    # Mesa estimates the latency of every fragment as if it ran with
+    # double threadsize. Keep its two existing cost tables intact.
+    change(header, """soft_sy_delay(struct ir3_instruction *instr, struct ir3 *shader)
+{
+   /* TODO: this is just an optimistic guess, we can do better post-RA.
+    */
+   bool double_wavesize = is_compute_or_frag(shader->type);
+""", """dodge_sy_delay(struct ir3_instruction *instr, bool double_wavesize)
+{
+""")
+    anchor = "/* Some instructions don't immediately consume their sources so may introduce a"
+    change(header, anchor, """static inline unsigned
+soft_sy_delay(struct ir3_instruction *instr, struct ir3 *shader)
+{
+   return dodge_sy_delay(instr, is_compute_or_frag(shader->type));
+}
+
+""" + anchor)
+    # Evaluate both binaries with BOTH estimates. This second accumulator
+    # is not serialized and does not affect stats used by existing tools.
+    change(stats, "   memset(info, 0, sizeof(*info));",
+           "   v->dodge_single_stalls = 0;\n   memset(info, 0, sizeof(*info));")
+    change(stats, "      unsigned mem_delay;", "      unsigned mem_delay, single_delay;")
+    change(stats, "         bd->mem_delay = MAX2(bd->mem_delay, pbd->mem_delay);",
+           """         bd->mem_delay = MAX2(bd->mem_delay, pbd->mem_delay);
+         bd->single_delay = MAX2(bd->single_delay, pbd->single_delay);""")
+    change(stats, "               info->systall += bd->mem_delay;",
+           """               info->systall += bd->mem_delay;
+               v->dodge_single_stalls += bd->single_delay;
+               bd->single_delay = 0;""")
+    change(stats, "               bd->mem_delay = soft_sy_delay(instr, shader);",
+           """               bd->mem_delay = soft_sy_delay(instr, shader);
+               bd->single_delay = dodge_sy_delay(instr, false);""")
+    change(stats, "               bd->mem_delay -= n;",
+           """               bd->mem_delay -= n;
+               bd->single_delay -= MIN2(bd->single_delay, 1 + instr->repeat + instr->nop);""")
+    # Only soft ranking among DAG heads changes. Keep ir3_required_delay,
+    # ir3_required_sync_flags, dependency edges and final legalizer untouched.
+    for item in ("instr", "n->instr"):
+        normal = f"soft_sy_delay({item}, ctx->block->shader)"
+        change(post, normal, f"ctx->v->dodge_reschedule ? dodge_sy_delay({item}, false) : {normal}")
+    change(post, "   if (is_ss_producer(instr)) {",
+           """   unsigned elapsed = ctx->v->dodge_reschedule ? 1 + instr->repeat + n->delay : 1;
+   if (is_ss_producer(instr)) {""")
+    for queue in ("ss", "sy"):
+        change(post, f"      bd->{queue}_delay--;",
+               f"      bd->{queue}_delay -= MIN2(bd->{queue}_delay, elapsed);")
+    # Use the pinned K90 spill retry's initialization and ownership path.
+    # This is reached only on cache misses, before upload and cache store.
+    anchor = "static struct ir3_shader_variant *\ncreate_variant("
+    change(shader, anchor, '#include <stdlib.h>\n#include "util/os_time.h"\n' + policy.read_text("utf-8") + r"""
+
+static struct ir3_shader_variant *
+dodge_try_schedule(struct ir3_shader *shader, struct ir3_shader_variant *first, void *mem_ctx)
+{
+   if (shader->initial_variants_done || shader->nir->info.internal ||
+       ir3_shader_override_path || !dodge_schedule_candidate(first))
+      return first;
+   const char *profile = getenv("ANNIBALE_PASS_TIMES");
+   bool report = profile && profile[0] == '1' && !profile[1];
+   uint64_t began = report ? os_time_get_nano() : 0;
+   struct ir3_shader_variant *next = alloc_variant(shader, &first->key, NULL, mem_ctx);
+   if (!next) return first;
+   next->dodge_reschedule = true;
+   init_variant_inputs(shader, next);
+   if (!compile_variant(shader, next)) {
+      ralloc_free(next);
+      return first;
+   }
+   bool take = dodge_schedule_better(first, next);
+   if (report) {
+      static unsigned reports;
+      if (p_atomic_inc_return(&reports) <= 48)
+         printf("dodge: IR3 schedule %u instructions %u/%u nops %u/%u ss %u/%u sy %u/%u single %u/%u cost %llu us\n",
+                (unsigned)take, first->info.instrs_count, next->info.instrs_count,
+                first->info.nops_count, next->info.nops_count, first->info.sstall, next->info.sstall,
+                first->info.systall, next->info.systall, first->dodge_single_stalls, next->dodge_single_stalls,
+                (unsigned long long)((os_time_get_nano() - began) / 1000));
+   }
+   ralloc_free(take ? first : next);
+   return take ? next : first;
+}
+
+""" + anchor)
+    change(shader, """   if (!needs_binning_variant(v) && v->pvtmem_size > 0)
+      v = retry_without_preamble(shader, v, mem_ctx);""",
+           """   if (!needs_binning_variant(v) && v->pvtmem_size > 0)
+      v = retry_without_preamble(shader, v, mem_ctx);
+   else if (v->type == MESA_SHADER_FRAGMENT)
+      v = dodge_try_schedule(shader, v, mem_ctx);""")
