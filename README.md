@@ -656,6 +656,8 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R98 (display 90, normal layout) | 39.38 | 12.32 | 83 | 165.54 ms |
 | R100 (display 90, radio link down) | 16.50 | 9.29 | 99 | 107.74 ms |
 | R102 (graphics 92, normal layout) | 42.83 | 14.33 | 86 | 165.55 ms |
+| R106 (graphics 93) | 17.58 | 10.04 | 102 | 100.48 ms |
+| R108 (graphics 94) | 48.56 | 24.04 | 102 | 91.04 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -697,6 +699,8 @@ drag, with a return to the first home page between scenes.
 | R95 Notification Center | 36.04 (11) | 26.44 (2) | 49.65 ms | 215.78 ms | 67.75 |
 | R98 Notification Center | 21.45 (11) | 7.35 (2) | 214.11 ms | 70.11 ms | 66.68 |
 | R102 Notification Center | 24.91 (11) | 9.61 (2) | 182.16 ms | 66.17 ms | 68.23 |
+| R106 Notification Center | 36.80 (11) | 30.20 (2) | 33.12 ms | 232.21 ms | 67.45 |
+| R108 Notification Center | 22.64 (11) | 8.95 (2) | 182.09 ms | 68.21 ms | 65.37 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -714,6 +718,8 @@ drag, with a return to the first home page between scenes.
 | R95 Control Center | 16.38 (13) | 12.08 (2) | 82.78 ms | 221.03 ms | 75.83 |
 | R98 Control Center | 14.62 (13) | 9.67 (2) | 107.59 ms | 288.09 ms | 74.52 |
 | R102 Control Center | 11.82 (13) | 7.32 (2) | 173.81 ms | 98.89 ms | 75.53 |
+| R106 Control Center | 15.40 (13) | 12.00 (2) | 83.89 ms | 219.47 ms | 76.67 |
+| R108 Control Center | 13.79 (13) | 10.51 (2) | 99.31 ms | 213.17 ms | 74.76 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
@@ -1387,6 +1393,28 @@ an out-of-range ID uses Mesa's original walk. The [host test](tools/test_dodge_v
 compares the lookup with a full walk across 262,144 mixed operations.
 `--collect-ir3` enables counters for SpringBoard and backboardd. Record
 a new private seed whenever the AIR library UUID changes.
+
+R107 collected 684 IR3 entries for graphics #94. The last sampler counters
+showed 72.50% of SpringBoard and 82.22% of backboardd invalidations avoided
+a table walk. Both R107 and R110 captured 40 reveals and 40 holds with no
+lost Today views. R106 and R108 had matching settled layouts. The 20 drag
+intervals over 50 ms on R106 fell to one on R108, but the 16–17 ms count
+rose from 113 to 187. The last six desktop swipes scored 24.19 and 36.21.
+
+R109 and R110 used the diagnostic kernel #95. The source fence matched for
+all 1,287 sampled intervals of at least 12 ms. In Notification Center 1,200
+compositor submissions queued behind wallpaper work. The 32-fence history
+showed a direct prior use of the same surface in 102, no direct match in
+1,074, and incomplete history in 24. A missing match cannot rule out an
+indirect dependency. Control Center showed no such wallpaper overlap.
+On 23 repeat pulls the first compositor submit took a median 69.22 ms
+from touch-down; the second transfer completed at 92.35 ms.
+
+The [compositor tile pass](tools/patch_dodge_tiles.py) retains A830 hardware
+binning and uses the union bounds of all screen scissors before omitting
+disjoint tile commands. Profile `dodge: A830 tile passes` for actual coverage.
+The [host check](tools/test_dodge_tile_cover.c) compares 65,536 sets of
+inclusive scissors to a pixel grid, including tile boundaries.
 
 `RADIO_DIR` holds 35 files from the same CPH2653 `.402` release:
 
