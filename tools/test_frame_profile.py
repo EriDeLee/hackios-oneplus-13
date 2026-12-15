@@ -30,6 +30,19 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_partial_load_never_becomes_a_complete_measurement(self):
+        window = "dodge: activity v1 1100001 100000 1920000 960000 8 2 0 14"
+        partial = "dodge: partial v1 1100001 1 1 0 500"
+        def parse(lines):
+            return dispatch_profile.bus_samples(lines, 1000000, 1200000)["windows"][0]
+        row = parse([window, partial])
+        self.assertIsNone(row["load_permille"])
+        self.assertEqual(row["partial"]["floor_permille"], 500)
+        self.assertNotIn("partial", parse([window, partial.replace("1100001", "1100002")]))
+        for bad in ("1 1 0 700", "2 1 0 0", "1 0 1 500", "1 0 0 500"):
+            with self.assertRaises(ValueError):
+                parse([window, "dodge: partial v1 1100001 " + bad])
+
     def test_bus_windows_ignore_straddling_counters_and_keep_votes_distinct(self):
         a = "dodge: activity v1 1100001 100000 1920000 960000 7 0 500 14"
         b = "dodge: GBIF v1 1100001 100001 100 200 45 50 60 70"

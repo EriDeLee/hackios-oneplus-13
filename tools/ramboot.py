@@ -82,9 +82,10 @@ RADIO_ARGS = ("dodge_radio=1 pcie=10 pcie_power=1 pcie_aop_pdc=1 pcie_sleep_cloc
 BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
 BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
-               "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9}
+               "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
+               "ab-floor": 10}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
-CAMERA_BURST = {"supplies": 1, "sensor": 2}
+CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4}
 HAPTIC_MARKERS = (b"dodge: haptic PMIH010X v1 ", b"dodge: haptic PCM ready ",
                   b"dodge: haptic burst v1 ", b"dodge: haptic exit v1 ")
 PERF_MARKERS = (b"dodge: performance trial ", b"dodge: placement v1 ", b"dodge: foreground v1 ",
@@ -381,6 +382,7 @@ def encode_xnup_payload(
         incompatible = ("adreno8_preempt", "adreno8_inflight", "adreno8_direct_ring", "adreno8_floor",
                         "adreno8_touch_ms", "adreno8_gmuclk", "adreno8_ifpc", "ax_rm", "ax_rt")
         if (not trial or window != EXTENDED_WINDOW or not required.issubset(args) or
+                (trial == "ab-floor" and b"dodge: partial v1 " not in kernel) or
                 any(a.partition("=")[0] in incompatible for a in args) or
                 not all(m in kernel for m in PERF_MARKERS)):
             raise ValueError("performance trial needs its matching kernel and isolated timed native RAM profile")
@@ -448,6 +450,10 @@ def encode_xnup_payload(
                   trials or haptics not in ([], ["dodge_haptic=1"]) or "batt_dsp=4" not in args or
                   "dodge_camera_rx=1" not in args or b"dodge: sensor burst v1 " not in kernel):
         raise ValueError("camera burst requires the .402 receiver, telemetry and compatible kernel")
+    if burst and burst[0] in ("dodge_burst=3", "dodge_burst=4") and (
+            b"dodge: PHY5 link v1 " not in kernel or b"dodge: CSI packets v1 " not in kernel or
+            b"dodgemain-402-phy5.bin" not in helper):
+        raise ValueError("PHY5 needs the link kernel and --camera-phy-module")
     if any(a.startswith("dodge_camera_rx=") for a in args) and (
             "dodge_camera_rx=1" not in args or "dodge_camera_mode=7" not in args or
             b"dodge: camera receiver verified " not in kernel):
@@ -784,7 +790,7 @@ def main() -> int:
         parser.add_argument("--camera-receiver-check", action="store_true",
                             help="Also check idle CSID/IFE-lite0 versions with the main sensor in standby")
         parser.add_argument("--camera-burst", choices=CAMERA_BURST,
-                            help="Probe PHY5 supplies or check a bounded mode-7 sensor start and stop")
+                            help="Probe supplies, sensor operation, PHY5 clocks or CSI packet reception")
         parser.add_argument("--battery-dsp", action="store_true",
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")

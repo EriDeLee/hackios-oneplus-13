@@ -77,6 +77,26 @@ firmware(void)
 	msg[12] = 10;
 	dodge_activity_add(&a, msg);
 	CHECK(a.rejected == 3);
+	CHECK(a.empty == 1 && a.one_tick == 1 && !a.longer);
+	msg[1] = 1;
+	msg[12] = 960000;
+	for (unsigned i = 0; i < 11; i++) dodge_activity_add(&a, msg);
+	CHECK(!dodge_activity_floor(&a, 1200000000)); /* reject the foreign context */
+	a = (struct dodge_activity){0};
+	for (unsigned i = 0; i < 4; i++) dodge_activity_add(&a, msg);
+	CHECK(dodge_activity_floor(&a, 500000000) == 400);
+	msg[12] = 1920001;
+	dodge_activity_add(&a, msg);
+	CHECK(!dodge_activity_permille(&a, 500000000) && dodge_activity_floor(&a, 500000000) == 400);
+	msg[12] = 0;
+	dodge_activity_add(&a, msg);
+	CHECK(!dodge_activity_floor(&a, 500000000)); /* too many missing jobs */
+	msg[12] = 960000;
+	for (unsigned i = 0; i < 8; i++) dodge_activity_add(&a, msg);
+	CHECK(dodge_activity_floor(&a, 1200000000) == 500);
+	msg[12] = 1920002;
+	dodge_activity_add(&a, msg);
+	CHECK(a.longer == 1 && !dodge_activity_floor(&a, 1200000000));
 	uint32_t table[] = {0, 781250, 2136718, 5285156, 6074218, 6671875, 8171875,
 	                    10687500, 12449218, 14398437, 16500000, 18597656};
 	for (unsigned i = 1; i < 12; i++) {

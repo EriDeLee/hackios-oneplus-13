@@ -199,14 +199,14 @@ dodge_bw_reset(void)
 		/* Gen8 switched the performance table""")
     change(hfi, '\tpower = adreno8_get(&adreno8_gmu, "power clock status after DCVS", GMU_PWR_CLK_STATUS);',
            r"""	unsigned trial = dodge_perf_trial();
-	if ((trial == DODGE_AB_PROBE || trial == DODGE_AB_LOAD) && !adreno8_direct_ring &&
+	if ((trial == DODGE_AB_PROBE || trial == DODGE_AB_LOAD || trial == DODGE_AB_FLOOR) && !adreno8_direct_ring &&
 	    !adreno8_gpu8_preempt && adreno8_speed_bin == 232 && adreno8_gx_count == 15 &&
 	    dodge_hfi_version == 0x20070001u && adreno8_bw_kb[BW_COUNT - 1] == 18597656u) {
 		const uint32_t query[] = { 122, 0 };
 		struct dodge_ab_reply answer = {0};
 		if (!dodge_hfi_exchange(12, query, 2, "GMU_AB_VOTE", &answer)) return false;
 		dodge_bw_trial = trial;
-		dodge_can_vote = trial == DODGE_AB_LOAD && dodge_ab_supported(&answer);
+		dodge_can_vote = (trial == DODGE_AB_LOAD || trial == DODGE_AB_FLOOR) && dodge_ab_supported(&answer);
 		uint32_t trace = 0;
 		dodge_bw_trace = PE_parse_boot_argn("xfm_log", &trace, sizeof(trace)) && trace == 1;
 		printf("dodge: GMU AB v1 %u %u %u %u\n", trial, answer.value, answer.error,
@@ -218,6 +218,8 @@ dodge_bw_reset(void)
     change(hfi, "\t\tadreno8_speed_ticked = now;", r"""		if (dodge_bw_trial && adreno8_speed_ticked && since) {
 			sampled = true;
 			dodge_loading = dodge_activity_permille(&dodge_busy, since);
+			uint32_t partial = dodge_bw_trial == DODGE_AB_FLOOR ?
+			    dodge_activity_floor(&dodge_busy, since) : dodge_loading;
 			if (dodge_bw_trace && dodge_bw_reports < 1024) {
 				uint64_t stamp, elapsed, diff[6];
 				absolutetime_to_nanoseconds(now, &stamp);
@@ -227,6 +229,9 @@ dodge_bw_reset(void)
 				    (unsigned long long)stamp, (unsigned long long)(since / 1000), (unsigned long long)dodge_busy.span,
 				    (unsigned long long)dodge_busy.active, dodge_busy.samples, dodge_busy.rejected,
 				    dodge_loading, adreno8_speed_now);
+				if (dodge_busy.rejected)
+					annibale_tl("dodge: partial v1 %llu %u %u %u %u\n",
+					    (unsigned long long)stamp, dodge_busy.empty, dodge_busy.one_tick, dodge_busy.longer, partial);
 				if (dodge_gbif_sample(stamp, &elapsed, diff))
 					annibale_tl("dodge: GBIF v1 %llu %llu %llu %llu %llu %llu %llu %llu\n",
 					    (unsigned long long)stamp, (unsigned long long)elapsed,
@@ -235,6 +240,7 @@ dodge_bw_reset(void)
 					    (unsigned long long)diff[4], (unsigned long long)diff[5]);
 				if (dodge_bw_reports == 1024) dodge_gbif_stop();
 			}
+			dodge_loading = partial;
 		}
 		if (dodge_bw_trial) dodge_busy = (struct dodge_activity){0};
 		adreno8_speed_ticked = now;""")

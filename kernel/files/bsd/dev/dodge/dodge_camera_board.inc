@@ -6,6 +6,7 @@
 #include "dodge_camera_receiver.inc"
 #include "dodge_camera_burst.inc"
 #include "dodge_camera_rail.h"
+#include "dodge_camera_link.inc"
 
 /* The four AO clock enables at the end of cam_cc_sun_probe in the
  * original .402 vendor_boot. No resets or PLL programming are needed. */
@@ -18,6 +19,7 @@ struct dodge_cam_board {
 	uint32_t ahb, xo, cam_ahb, vote, cfg, cmd, clock, sleep_clock, sleep_cmd, sleep_cfg;
 	bool pins, mclk, branch, sleep_owned, sleep_root, b14_vote_only, titan_owned;
 	const uint8_t *program;
+	const uint8_t *phy_program;
 	bool mode_ok;
 	struct dc_rx rx;
 	uint32_t phy_votes, burst;
@@ -466,7 +468,30 @@ dc_burst_probe(struct dodge_cam_board *b)
 		    i, r->ppid, vrm, (unsigned)mapped, (unsigned)s.type, (unsigned)s.status, (unsigned)s.enable,
 		    (unsigned)s.low | (unsigned)s.high << 8, (unsigned)s.mode, (unsigned)initial[i]);
 	}
-	if (!initial[0] || !initial[1] || b->burst != 2 || !cam_native_idle()) return;
+	if (!initial[0] || !initial[1] || b->burst < 2 || !cam_native_idle()) return;
+	if (b->burst >= 3) {
+		/* The two powered high-performance supplies were independently
+		 * confirmed twice in R143/R145. No vote or down-transition here. */
+		if (initial[0] != DC_PHY_POWERED || initial[1] != DC_PHY_POWERED || !b->phy_program) return;
+		struct dc_link link = {0};
+		struct dc_phy_state state;
+		bool ready = dc_link_up(&link);
+		bool packets = false;
+		if (ready && b->burst == 4 && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
+		    dc_phy_observe(b, 1, &state) == DC_PHY_POWERED) {
+			packets = dc_link_packets(&link, b->phy_program, &b->observed);
+		}
+		if (b->observed.attempted && !b->observed.stopped) {
+			if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
+			dc_burst_wait(1000);
+		}
+		if (!b->rx.blocked && !dc_link_down(&link)) b->rx.blocked = true;
+		b->burst_ok = ready && !b->rx.blocked && (b->burst == 3 || packets);
+		printf("dodge: PHY5 link v1 %u %u %u %u %u %u %u %u %u %u\n",
+		    b->burst, link.step, link.level, (unsigned)ready, (unsigned)packets, link.gates, link.roots,
+		    (unsigned)link.crm, (unsigned)b->rx.blocked, (unsigned)b->burst_ok);
+		return;
+	}
 	for (unsigned i = 0; i < 2; ++i) {
 		struct dc_phy_state s;
 		const struct dc_phy_rail *r = &dc_phy_rails[i];
@@ -541,7 +566,11 @@ dodge_camera_identify(void)
 		uint32_t rx = 0;
 		board.rx.requested = PE_parse_boot_argn("dodge_camera_rx", &rx, sizeof(rx)) && rx == 1;
 		if (PE_parse_boot_argn("dodge_burst", &board.burst, sizeof(board.burst)) &&
-		    (!board.rx.requested || board.burst < 1 || board.burst > 2)) return;
+		    (!board.rx.requested || board.burst < 1 || board.burst > 4)) return;
+		if (board.burst >= 3 && !(board.phy_program = dc_phy_program())) {
+			printf("dodge: invalid PHY5 program before power\n");
+			return;
+		}
 	}
 	const struct dodge_cam_ops ops = {&board, dc_claim, dc_release, dc_delay, NULL, NULL, dc_id};
 	bool ok = dodge_camera_probe_main(&ops, &r);

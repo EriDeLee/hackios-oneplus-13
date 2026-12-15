@@ -191,3 +191,21 @@ def main_standby_program(data: bytes) -> bytes:
     require(len(out) == 1695 and hashlib.sha256(out).hexdigest() ==
             "33fa4db6ffc35951d322b061bbf9313c95667636853b024eac9825760dd32ab7", "mode 7 digest mismatch")
     return bytes(out)
+
+
+def main_phy5_program(module: bytes) -> bytes:
+    """Read the two immutable PHY v2.3.0 tables from the stock .402 ELF.
+
+    Offsets are relative to .data, checked against the symbol table and
+    the PHY 5 default rate relocation in inspect_dodge_camera.py. Keep
+    the driver tags; the hardware path supplies the mode's settle value.
+    """
+    require(len(module) == 7565712 and hashlib.sha256(module).hexdigest() ==
+            "300c0a399f54f9d9ddd22547ea633f60d83f60fab6dee03b92b7323d9a81cd4a", "expected .402 camera.ko")
+    sections, = struct.unpack_from("<Q", module, 40)
+    base, size = struct.unpack_from("<QQ", module, sections + 23 * 64 + 24)
+    require(0x9e8d4 + 576 <= size <= len(module) - base, "PHY5 data bounds")
+    program = module[base+0x9e8d4:base+0x9e8d4+576] + module[base+0x9db54:base+0x9db54+1152]
+    require(hashlib.sha256(program).hexdigest() == "876db442bea1f8f65a39fbe5b29ccda0b88b62b59eae9de3ba9557f199066e5a",
+            "unexpected .402 PHY5 rate and three-trio program")
+    return program

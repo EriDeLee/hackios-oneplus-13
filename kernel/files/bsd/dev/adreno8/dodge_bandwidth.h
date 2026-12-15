@@ -35,6 +35,7 @@ dodge_ab_supported(const struct dodge_ab_reply *reply)
 struct dodge_activity {
 	uint64_t span, active;
 	uint32_t samples, rejected;
+	uint32_t empty, one_tick, longer;
 };
 
 /* HFI 2.7.1 TS_RETIRE, 15 words. Reject bogus activity independently of
@@ -45,9 +46,16 @@ dodge_activity_add(struct dodge_activity *a, const uint32_t *msg)
 	uint64_t sop = msg[6] | ((uint64_t)msg[7] << 32);
 	uint64_t eop = msg[8] | ((uint64_t)msg[9] << 32);
 	uint64_t active = msg[12] | ((uint64_t)msg[13] << 32);
-	if (msg[1] != 1 || eop <= sop || !active || active > eop - sop ||
+	if (msg[1] != 1 || eop <= sop ||
 	    eop - sop > 0xffffffffull || a->span > 0xffffffffull - (eop - sop)) {
 		a->rejected++;
+		return;
+	}
+	if (!active || active > eop - sop) {
+		a->rejected++;
+		if (!active) a->empty++;
+		else if (active == eop - sop + 1) a->one_tick++;
+		else a->longer++;
 		return;
 	}
 	a->span += eop - sop;
@@ -63,6 +71,21 @@ dodge_activity_permille(const struct dodge_activity *a, uint64_t elapsed_ns)
 	/* 19.2 MHz. A retirement can straddle the observation edge. */
 	uint64_t load = a->active * 10000000ull / 192 / elapsed_ns;
 	return load > 1000 ? 1000 : (uint32_t)load;
+}
+
+/* Count only verified work, without extrapolating, in the separate
+ * partial-window trial. R135 had 364 windows with at least one rejection.
+ * A wrong context, broken timestamp, overflow, or a larger discrepancy
+ * still rejects the whole window. A rejected job contributes zero ticks. */
+static inline uint32_t
+dodge_activity_floor(const struct dodge_activity *a, uint64_t elapsed_ns)
+{
+	if (!a->rejected) return dodge_activity_permille(a, elapsed_ns);
+	if (a->rejected > a->samples / 4 || a->longer ||
+	    (uint64_t)a->empty + a->one_tick != a->rejected) return 0;
+	struct dodge_activity valid = *a;
+	valid.rejected = 0;
+	return dodge_activity_permille(&valid, elapsed_ns);
 }
 
 static inline uint32_t

@@ -16,18 +16,18 @@ CPU_CHANGE = re.compile(r"\btl: cf ([01]) (\d+) (\d+) at (\d+) t[01] w[01] o[01]
 GPU_VOTE = re.compile(r"AnnibaleGPU: GPU at (\d+) MHz, (\d+) speed changes since it started\s*$")
 SHAPE = re.compile(r": (\d+) buffers, (\d+) big, (\d+) words\s*$")
 PANEL = re.compile(r"dodge: grid control begin at (\d+) us (\d+) state 1 views 0 0\s*$")
-BUS_TRACE = re.compile(r"dodge: (activity|GBIF|bus) v1 (\d+(?: \d+)+)\s*$")
+BUS_TRACE = re.compile(r"dodge: (activity|GBIF|bus|partial) v1 (\d+(?: \d+)+)\s*$")
 
 
 def bus_samples(lines, start, end):
     """Whole sampled windows only. Keep requested bandwidth and counters separate."""
-    events = {k: {} for k in ("activity", "GBIF", "bus")}
+    events = {k: {} for k in ("activity", "GBIF", "bus", "partial")}
     for line in lines:
         if "dodge: " not in line or not (m := BUS_TRACE.search(line)):
             continue
         kind = m[1]
         at, *data = map(int, m[2].split())
-        if not start <= at <= end or len(data) != (4 if kind == "bus" else 7):
+        if not start <= at <= end or len(data) != (4 if kind in ("bus", "partial") else 7):
             continue
         frames.unique(events[kind], at, tuple(data))
     windows, votes = [], []
@@ -50,6 +50,20 @@ def bus_samples(lines, start, end):
         row = {"end_us": at, "duration_us": us, "level": level, "jobs": samples,
                "rejected": rejected, "span_ticks": span, "active_ticks": active,
                "load_permille": load if samples and not rejected else None}
+        if at in events["partial"]:
+            empty, tick, longer, used = events["partial"][at]
+            rest = rejected - empty - tick - longer
+            if not rejected or rest < 0 or used > 1000 or (used and (longer or rest or rejected * 4 > samples)):
+                raise ValueError("invalid partial GMU activity")
+            # Keep the full-window load missing even when a lower bound
+            # was usable. Wall time is reported truncated to microseconds.
+            if used:
+                hi = min(1000, active * 10000000 // 192 // (us * 1000))
+                lo = min(1000, active * 10000000 // 192 // (us * 1000 + 999))
+                if not lo <= used <= hi:
+                    raise ValueError("partial load not accounted for by accepted activity")
+            row["partial"] = {"empty": empty, "over_by_one": tick, "over_by_more": longer,
+                              "invalid": rest, "floor_permille": used or None}
         if at in events["GBIF"]:
             elapsed, r0, r1, w0, w1, s0, s1 = events["GBIF"][at]
             if abs(elapsed - us) <= 1 and at - elapsed >= start:

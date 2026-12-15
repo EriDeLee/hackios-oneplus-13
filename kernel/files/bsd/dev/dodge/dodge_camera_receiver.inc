@@ -16,12 +16,13 @@ enum {
 
 struct dc_rx {
 	uint32_t cfg[DC_RX_ROOTS], cmd[DC_RX_ROOTS], changed, enabled;
-	bool requested, identified;
+	bool requested, identified, blocked;
 };
 
 static bool
 dc_rx_release(struct dc_rx *r)
 {
+	if (r->blocked) return false;
 	for (unsigned i = DC_RX_GATES; i; i--) {
 		uint32_t bit = 1u << (i - 1), off = dc_rx_gates[i - 1];
 		if (!(r->enabled & bit)) continue;

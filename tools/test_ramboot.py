@@ -245,11 +245,21 @@ class ResidentKernelTests(unittest.TestCase):
         for n, mode in enumerate(("supplies", "sensor"), 1):
             cmd = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"][:-1].decode()
             self.assertIn("dodge_camera_id=1 dodge_camera_mode=7 dodge_camera_rx=1 dodge_burst=" + str(n), cmd)
-        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=3"), cmd.replace("dodge_camera_rx=1", "")):
+        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=5"), cmd.replace("dodge_camera_rx=1", "")):
             with self.assertRaisesRegex(ValueError, "camera burst"):
                 ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
         with self.assertRaisesRegex(ValueError, "camera burst"):
             self.build(*args, "--battery-dsp", "--camera-burst", "sensor", "--haptic", "pulse")
+        for mode in ("link", "packets"):
+            with self.assertRaisesRegex(ValueError, "PHY5"):
+                self.build(*args, "--battery-dsp", "--camera-burst", mode)
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: PHY5 link v1 \0dodge: CSI packets v1 ")
+        with self.assertRaisesRegex(ValueError, "camera-phy-module"):
+            self.build(*args, "--battery-dsp", "--camera-burst", "packets")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodgemain-402-phy5.bin")
+        for mode, value in (("link", 3), ("packets", 4)):
+            full = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"]
+            self.assertIn(f"dodge_camera_rx=1 dodge_burst={value}".encode(), full)
 
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
@@ -406,6 +416,9 @@ class ResidentKernelTests(unittest.TestCase):
                     original.replace("dodge_timing=1", "dodge_timing=0") + " dodge_perf=5"):
             with self.subTest(cmd=bad), self.assertRaises(ValueError):
                 ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: partial v1 ")
+        partial = self.build(*args, "--perf-trial", "ab-floor")[b"cmdline"]
+        self.assertEqual(partial.replace(b" dodge_perf=10 ", b" "), base)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

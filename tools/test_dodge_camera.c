@@ -4,6 +4,7 @@
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_probe.inc"
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_burst.inc"
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_rail.h"
+#include "../kernel/files/bsd/dev/dodge/dodge_camera_link.h"
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 #define BIT(x) (1u << (x))
@@ -132,6 +133,47 @@ run(struct fake *f, struct dodge_cam_result *r)
 int
 main(void)
 {
+	struct dc_packet empty = {0}, packet = { .count = 1488, .header = 0x2b09b0 };
+	CHECK(dc_packets_match(&empty, &packet));
+	for (unsigned fail = 0; fail < 8; ++fail) {
+		struct dc_packet old = empty, v = packet;
+		if (!fail) old.count++;
+		else if (fail == 1) old.header = v.header;
+		else if (fail == 2) v.count--;
+		else if (fail == 3) v.ecc++;
+		else if (fail == 4) v.crc++;
+		else if (fail == 5) v.header ^= 1u << 22;
+		else if (fail == 6) v.header--;
+		else v.rx = 0x800;
+		CHECK(!dc_packets_match(&old, &v));
+	}
+	uint8_t table[DC_PHY5_BYTES] = {0};
+	CHECK(!dc_phy_valid(table, sizeof(table)));
+	for (unsigned i = 0; i < 108; ++i) {
+		uint8_t *r = table + 16 * i;
+		r[0] = 4;
+		r[1] = 2;
+		r[12] = 1;
+		if (i < 24 && i % 8 == 4) {
+			r[0] = 0x78;
+			r[1] += (uint8_t)(4 * (i / 8));
+			r[12] = 0;
+			r[13] = 8;
+		} else if (i >= 24 && i < 36 && i % 4 < 2) {
+			r[0] = (i & 1) ? 8 : 12;
+			r[1] += (uint8_t)(4 * ((i - 24) / 4));
+			r[12] = (i & 1) ? 8 : 4;
+		}
+		r[4] = 0x8a;
+	}
+	CHECK(dc_phy_valid(table, sizeof(table)) && !dc_phy_valid(table, sizeof(table) - 1));
+	CHECK(dc_phy_value(table + 24 * 16) == 63 && !dc_phy_value(table + 25 * 16));
+	CHECK(dc_phy_value(table + 4 * 16) == 0x8a);
+	for (unsigned i = 0; i < 108; ++i) {
+		table[i * 16 + 1] |= 0x10;
+		CHECK(!dc_phy_valid(table, sizeof(table)));
+		table[i * 16 + 1] &= 0xf;
+	}
 	for (unsigned i = 0; i < 2; ++i) {
 		const struct dc_phy_rail *rail = &dc_phy_rails[i];
 		struct dc_phy_state s = { .type = 4 };

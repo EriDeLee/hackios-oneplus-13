@@ -33,12 +33,12 @@ from dissect.apfs.exception import Error as APFSError
 if __package__:
     from . import ir3_cache
     from .air_variants import variant_seeds
-    from .camera_module import main_standby_program
+    from .camera_module import main_phy5_program, main_standby_program
     from .cli_compat import renamed_option
 else:
     import ir3_cache
     from air_variants import variant_seeds
-    from camera_module import main_standby_program
+    from camera_module import main_phy5_program, main_standby_program
     from cli_compat import renamed_option
 
 
@@ -1717,6 +1717,7 @@ def build_helper_vtree(
     offscreen_reference: Path | None = None,
     icon_expiry: str | None = None,
     offscreen_pair: bool = False,
+    camera_phy_module: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1805,6 +1806,11 @@ def build_helper_vtree(
             raise ValueError("expected the .402 dodgemain module")
         program = main_standby_program(main_camera_module.read_bytes())
         v_put_bytes(root, "fw/dodgemain-402-mode7.bin", program, mode=0o600)
+    if camera_phy_module is not None:
+        if main_camera_module is None or camera_phy_module.stat().st_size != 7565712:
+            raise ValueError("PHY5 needs the .402 main module and matching camera.ko")
+        phy = main_phy5_program(camera_phy_module.read_bytes())
+        v_put_bytes(root, "fw/dodgemain-402-phy5.bin", phy, mode=0o600)
     if radio_firmware:
         if not with_audio:
             raise ValueError("Bluetooth audio requires the on-demand audio service and HAL")
@@ -2213,6 +2219,7 @@ def main() -> int:
                    help="Omit on-demand services from the helper image")
     ap.add_argument("--camera-bridge", action="store_true", help="Test the 23G90 capture service bridge in the helper")
     ap.add_argument("--main-camera-module", type=Path, help="Original .402 com.qti.sensormodule.dodgemain.bin for the standby check")
+    ap.add_argument("--camera-phy-module", type=Path, help="Use only the .402 camera.ko PHY5 mode-7 data tables")
     ap.add_argument("--radio-firmware", type=Path, help="Private OxygenOS .402 Peach v2 and Ganges 2.0 files")
     ap.add_argument("--dsp-firmware", type=Path, help="Private OxygenOS .402 ADSP files for the resident system disk")
     ap.add_argument("--speaker-profile", type=Path, help="Stock .402 ODM firmware/aw882xx_acf.bin for the helper")
@@ -2247,6 +2254,8 @@ def main() -> int:
         ap.error("--dsp-firmware belongs to the resident system disk")
     if args.main_camera_module and args.target == "system":
         ap.error("--main-camera-module belongs to the helper")
+    if args.camera_phy_module and (not args.main_camera_module or args.target == "system"):
+        ap.error("--camera-phy-module needs --main-camera-module in the helper")
     if args.profile_gpu_passes and not args.gesture_test:
         ap.error("--profile-gpu-passes requires --gesture-test")
     if args.offscreen_pair and (not args.offscreen_reference or args.target == "system" or args.ir3_seed or
@@ -2302,6 +2311,7 @@ def main() -> int:
                 radio_firmware=args.radio_firmware, pipeline_cache=args.pipeline_cache,
                 gesture_test=args.gesture_test, speaker_profile=args.speaker_profile,
                 main_camera_module=args.main_camera_module, profile_gpu_passes=args.profile_gpu_passes,
+                camera_phy_module=args.camera_phy_module,
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed,

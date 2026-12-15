@@ -17,6 +17,7 @@ enum {
 	DODGE_PLACEMENT = 7,
 	DODGE_CPU_OBSERVE = 8,
 	DODGE_DRAW_SLOTS = 9,
+	DODGE_AB_FLOOR = 10,
 };
 
 #ifdef __cplusplus

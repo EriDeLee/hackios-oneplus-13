@@ -1843,6 +1843,26 @@ On R33 the hardware reported CSID `0x30000004`, IFE `0x20050000`,
 no inherited translation. R34 repeated all three main camera checks.
 The test does not submit an image buffer.
 
+The optional `--camera-burst supplies` and `--camera-burst sensor` tests
+add a read of the two PHY5 supplies and a bounded sensor start/stop,
+respectively. They require battery telemetry. R143/R145 saw both shared
+supplies powered at 1,200 and 880 mV and never changed their votes. The
+sensor counter advanced three times before returning to standby.
+
+For the separate receiver experiments, pass `--camera-phy-module
+PATH_TO_STOCK_CAMERA_KO` as well as `--main-camera-module` when building
+the helper. Only the two verified mode-7 register tables (1,728 bytes)
+are staged from this module. `--camera-burst link` checks the receive
+clock path and PHY5 reference generator. `--camera-burst packets` also
+checks fresh VC0 RAW10 headers, word count and receive errors. Neither
+experiment enables an image writer.
+
+`--haptic identify` checks the PMIH010X channels, `--haptic pulse`
+requests a bounded two-period drive and `--haptic ios` accepts the iOS
+actuator's 48 kHz waveform. These experiments require `--battery-dsp`.
+The [R143–R146 results](docs/overnight-2026-12-16.zh-CN.md) cover both
+the controller and native icon-menu feedback.
+
 To test the power transaction and the separate CCI queue path on a host:
 
 ```sh
@@ -1882,8 +1902,8 @@ timeout was running. A separate test of virtual watchdog expiry reached
 Qualcomm USB `900E` and required manual recovery. The optional
 [DXE deadline](uefi/dodge_dxe_deadline.S) uses a different mechanism:
 core 5 requests a normal PSCI reset after 20 seconds. The pre-UEFI proof
-returned to RR A in 39.661 s on PJZ110. The normal handoff also passed,
-including three iOS boots. A hang inside an actual DXE driver has not
+returned to RR A in 39.661 s on PJZ110. The normal handoff also passed
+in R133 through R146. A hang inside an actual DXE driver has not
 recurred. The default assembler reproduces the original image.
 
 Only the pinned #17 screen firmware and its 176-byte shim are accepted.
