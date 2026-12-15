@@ -1,6 +1,6 @@
 import unittest
 
-from frame_profile import Timeline, opening_stats, profile
+from frame_profile import Timeline, opening_stats, profile, reversal_stats
 from gesture_timing import Touch
 
 
@@ -29,6 +29,24 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_turns_use_gap_start_and_independent_job_start(self):
+        # Two cycles, one complete Today-side reversal. Both endpoints
+        # resemble this reversal modulo one second, but neither is a turn.
+        t = Touch(1000000, 3000000, (1000000, 1016500, 1470000, 1486500,
+                                     1969999, 1986499, 2119999, 2136499, 2970000, 2986500))
+        trace = Timeline(["tl: R clock ao 90000 mach 91000",
+                          *job(1, "backboardd", 980000, 990000, 996000),
+                          *job(2, "backboardd", 1950000, 1970000, 1977000),
+                          *job(3, "backboardd", 2119000, 2120000, 2128000),
+                          *job(4, "backboardd", 3010000, 3020000, 3030000)], [t])
+        groups = reversal_stats(t, trace, 2)
+        self.assertEqual(sum(g["intervals"] for g in groups.values()), 9)
+        self.assertEqual([groups[k]["between_16_17ms"] for k in ("today", "interior", "outside")],
+                         [1, 1, 3])
+        self.assertEqual(groups["today"]["compositor"]["median_us"], 7000)
+        self.assertEqual(groups["outside"]["compositor"]["median_us"], 8000)
+        self.assertIsNone(reversal_stats(t, Timeline([], [t]), 2)["today"]["compositor"])
+
     def test_opening_keeps_cold_pull_and_missing_second_separate(self):
         touches = [
             Touch(100, 150000, (101, 120100)),

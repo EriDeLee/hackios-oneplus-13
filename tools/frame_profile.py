@@ -233,6 +233,44 @@ def opening_stats(touches, tail, trace):
     return stats
 
 
+def reversal_stats(touch, trace, cycles):
+    """Attribute by scheduled phase, never by the presence of a slow frame.
+
+    The original glide traverses 125 samples in each direction at 4 ms.
+    Pair the interior turns with the Today-side turns. Exclude the initial
+    down and final lift from the windows, not from the score or totals.
+    """
+    def phase(start):
+        turn, offset = divmod(start - touch.down + 30_000, 500_000)
+        if not 1 <= turn < cycles * 2 or offset >= 150_000:
+            return "outside"
+        return "interior" if turn % 2 else "today"
+
+    names = ("today", "interior", "outside")
+    gaps = {name: [] for name in names}
+    for start, gap in zip(touch.frames, touch.gaps()):
+        gaps[phase(start)].append(gap)
+    jobs = {name: [] for name in names}
+    for job in trace.jobs:
+        if job.client == COMPOSITOR and touch.down <= job.start < touch.up:
+            jobs[phase(job.start)].append(job.end - job.start)
+    groups = {}
+    for name in names:
+        durations = sorted(jobs[name])
+        groups[name] = {
+            "intervals": len(gaps[name]),
+            "between_16_17ms": sum(16_000 <= g < 17_000 for g in gaps[name]),
+            "at_least_25ms": sum(g >= 25_000 for g in gaps[name]),
+            "compositor": {
+                "jobs": len(durations),
+                "median_us": median(durations) if durations else None,
+                "p90_us": durations[(9 * len(durations) - 1) // 10] if durations else None,
+                "at_least_7ms": sum(d >= 7_000 for d in durations),
+            } if trace.jobs else None,
+        }
+    return groups
+
+
 def profile(lines, sequence, scene):
     touches = timing.capture(lines, sequence, scene)
     trace = Timeline(lines, touches)
@@ -263,6 +301,8 @@ def profile(lines, sequence, scene):
             "between_16_17ms": sum(16000 <= v < 17000 for v in gaps),
             "tail_stages": timing.tail_stages(touches, stages, clip=True),
             "tail": tail, "edges": edges,
+            "reversals": reversal_stats(touches[0], trace, 600 if scene == "glide-600" else 40)
+                         if scene in ("glide", "glide-600") else None,
             "opening": opening_stats(touches, tail, trace) if scene.startswith(("control-", "notices-")) else None,
             "gpu": trace.contact_stats(touches) if trace.jobs else None}
 
