@@ -1,5 +1,6 @@
 import unittest
 
+import dispatch_profile
 from frame_profile import Timeline, access_stats, opening_stats, profile, reversal_stats
 from gesture_timing import Touch
 
@@ -29,6 +30,82 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_panel_uses_only_the_first_submission_after_an_unambiguous_setup(self):
+        lines = [s for s in scene() if not s.startswith(("tl: Q 5", "tl: R 5"))]
+        lines += ["dodge: grid control begin at 1001000 us 6000 state 1 views 0 0",
+                  "dodge: grid control begin at 1007000 us 100 state 0 views 0 0",
+                  *job(5, "backboardd", 1025000, 1026000, 1030000),
+                  *job(6, "other", 1210000, 1211000, 1212000)]
+        pulls = [Touch(1000000, 1050000, ()), Touch(1150000, 1200000, ())]
+        trace = Timeline(lines, pulls)
+        first, missing = dispatch_profile.control_pulls(lines, trace, pulls)
+        self.assertEqual(first, {"entry_us": 1000, "setup_us": 6000, "return_to_q_us": 18000,
+                                 "down_to_q_us": 25000, "busy_before_q_us": 10000, "q_to_start_us": 1000})
+        self.assertEqual(missing, {})
+        ambiguous = lines + ["dodge: grid control begin at 1002000 us 1000 state 1 views 0 0"]
+        self.assertEqual(dispatch_profile.control_pulls(ambiguous, trace, pulls), [{}, {}])
+
+    def test_clock_groups_require_matching_change_counter_through_retirement(self):
+        def vote(mhz, changes):
+            return f"AnnibaleGPU: GPU at {mhz} MHz, {changes} speed changes since it started"
+        lines = ["tl: R clock ao 1 mach 1001", *job(1, "other", 4000, 4100, 5000),
+                 vote(1100, 2), *job(2, "backboardd", 6000, 6500, 7500), vote(1100, 2),
+                 *job(3, "backboardd", 8000, 8100, 11500), vote(1100, 4), vote(967, 5),
+                 *job(4, "backboardd", 12000, 12100, 14100), vote(967, 5),
+                 *job(5, "backboardd", 16000, 16100, 19100),
+                 *job(6, "other", 24000, 25000, 26000)]
+        trace = Timeline(lines, [Touch(5500, 21000, ())])
+        row, = dispatch_profile.stable_shapes(lines, trace, 5500, 21000)
+        self.assertEqual(row["by_mhz"], {"1100": {"jobs": 1, "median_us": 1000},
+                                         "967": {"jobs": 1, "median_us": 2000}})
+        with self.assertRaisesRegex(ValueError, "clock reports"):
+            dispatch_profile.stable_shapes(lines + [vote(1100, 5)], trace, 5500, 21000)
+
+    def test_dispatch_splits_previous_work_from_idle_and_logged_source_wait(self):
+        # Two poster jobs are still ahead of the compositor. The displayed
+        # interval begins 1 ms after Q, so its overlap is shorter than the queue wait.
+        part = dispatch_profile.profile(scene(), 7, "glide")["groups"]["single_touch"]
+        self.assertEqual(part["wall_us"], {"MercuryPosterExtension": 8000, "backboardd": 2000,
+                                           "before_q": 40000})
+        self.assertEqual(part["older_at_q"], {"2": 1})
+        self.assertEqual(part["poster_ahead_median_us"], 8000)
+        self.assertEqual(part["logged_slow"]["poster_ahead_us"], 7000)
+        self.assertEqual(part["logged_slow"]["wait_us"], 10000)
+        no_source = [s for s in scene() if not s.startswith("dodge: source")]
+        unmatched = dispatch_profile.profile(no_source, 7, "glide")["groups"]["single_touch"]
+        self.assertNotIn("poster_ahead_us", unmatched["logged_slow"])
+        self.assertEqual(unmatched["logged_slow"]["wait_us"], 10000)
+
+    def test_dispatch_clips_idle_at_release_and_handles_late_queue_log(self):
+        lines = [s for s in scene() if not s.startswith(("tl: Q 5", "tl: R 5"))]
+        lines += [*job(5, "unknown-client", 1049000, 1052000, 1054000),
+                  *job(6, "backboardd", 1054001, 1054000, 1055000),
+                  *job(7, "backboardd", 1056500, 1056000, 1058000),
+                  *job(8, "other", 1070000, 1073000, 1080000),
+                  "dodge: shown 2 93 93 1 1100000"]
+        groups = dispatch_profile.profile(lines, 7, "glide", 10000)["groups"]
+        self.assertEqual(groups["single_touch"]["wall_us"]["after_q"], 1000)
+        post = groups["single_post"]
+        self.assertEqual(post["wall_us"], {"after_q": 2000, "before_q": 3000,
+                                          "other": 2000, "backboardd": 3000})
+        self.assertEqual(post["older_at_q"], {"unknown": 1, "0": 1})
+        self.assertEqual(post["q_after_start"], 2)
+        self.assertIsNone(post["idle_q_to_start_median_us"])
+        self.assertNotIn("unknown-client", repr(groups))
+
+    def test_dispatch_does_not_extend_boot_state_or_infer_gpu_coverage(self):
+        lines = [s for s in scene() if not s.startswith("dodge: ao")]
+        vote = "tl: cf 1 2 1401 at 1010000 t1 w0 o1"
+        lines += ["tl: cf 1 6 2438 at 990000 t0 w0 o0", vote, vote,
+                  "tl: cf 1 3 1689 at 1040000 t1 w1 o0"]
+        result = dispatch_profile.profile(lines, 7, "glide")
+        self.assertEqual(result["cpu_requests"][0]["us_by_mhz"], {"unknown": 50000})
+        self.assertEqual(result["cpu_requests"][1]["us_by_mhz"],
+                         {"unknown": 10000, "1401": 30000, "1689": 10000})
+        self.assertNotIn("wall_us", result["groups"]["single_touch"])
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            dispatch_profile.profile(lines + [vote.replace("1401", "2438")], 7, "glide")
+
     def test_poster_roles_require_agreement_on_id_and_kernel_prior_use(self):
         touches = [Touch(997000, 1010000, (1001000,))]
         lines = [s for s in scene() if "dodge: refs" not in s]

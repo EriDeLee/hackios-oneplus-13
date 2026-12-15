@@ -1,0 +1,169 @@
+# D 路线调查：一加 13 的 GPU 排队、内存带宽和 CPU 调度
+
+2026-12-15 · PJZ110 · 23G90 · [性能目标与架构](a830-performance-plan.zh-CN.md) · [离线复算工具](../tools/dispatch_profile.py)
+
+**通知中心要缩短绘制时间，控制中心要让绘制请求更早到。** R109 重复下拉通知中心，抬手后每次送屏对应 21.48 ms 的 GPU 执行区间，110 FPS 的预算只有 9.09 ms。控制中心重复下拉，从按下到面板准备完后的第一笔合成提交，中位数为 72.93 ms；这笔提交到 GPU 开始执行只隔了 0.64 ms。
+
+R109、R110 是带逐笔记录的诊断轮；R114、R115、R117 是正式计时轮。R121 手动试用用于核对启动、固件、调频与慢间隔的关系。
+
+## 1. 同样下拉，等待发生在哪里
+
+在两个面板各 24 次下拉中单列首次。对其余 23 次，每次从抬手起看 350 ms，各有 8.05 秒观察时间。每次独立裁剪，表中只合计耗时与次数。
+
+| R109 重复下拉后 | 通知中心 | 控制中心 |
+|---|---:|---:|
+| 确认送屏 | 374 | 710 |
+| 壁纸执行 | 4,884.629 ms | 0 |
+| 合成器执行 | 3,148.664 ms | 5,578.560 ms |
+| 上一笔已结束，内核还没有记录下一笔提交 | 10.364 ms | 1,932.849 ms |
+| 已有提交记录，GPU 空着等下一笔开始 | 6.343 ms | 538.591 ms |
+| 提交时还有 3 笔旧任务未结束 | 1,249 / 1,323 | 1 / 2,150 |
+| 合成提交后遇到在前面执行的壁纸 | 740 / 747 | 0 / 2,150 |
+
+**通知中心。** 94.4% 的提交在记录时占到当前四笔上限的最后一位。747 笔合成任务中，排在前面的壁纸占用时间中位数为 14.19 ms，含没有等壁纸的 7 笔。几个任务可能在等同一段壁纸绘制，不能累加这些等待。改用实际送屏来源复核：351 个抬手后内部间隔中，344 个有 ≥12 ms 的分段记录，全部匹配到合成任务。其中 214 个在等来源图时遇到前序壁纸执行，合计 1.063 秒，占这 344 个间隔里等待图像就绪时间的 29.4%。共享图是否已写完仍要逐图确认。
+
+这组通知动画里，记录提交后 GPU 空等的时间平均每次送屏只有 `6,343 ÷ 374 ≈ 17 µs`。更换执行顺序可能让个别画面早点出来，但按原来的任务构成，持续达到 110 FPS 需要把每次送屏的串行执行时间缩短约 **57.7%**。优先用 #115 的整段绘制计时与 #116 的后续读写记录，找出代价高的着色器、图像写回和后续读取。不能仅凭下一个使用者是壁纸进程就删帧。
+
+**控制中心。** 按下到进入面板处理 27.223 ms，处理本身 26.012 ms，返回后到下一笔合成提交 17.669 ms，各列取独立中位数。按下到这笔提交直接测得 72.929 ms；15/23 次其间没有 GPU 执行，其余最多 1.043 ms。若只取按下后第一笔合成提交，中位数是 69.220 ms，可能包含准备期间的旧工作。下一步应拆开手势识别、主线程布局、进程间等待和动画提交。第二次确认送屏也要用画面核对是否已响应触摸。
+
+**正式轮交叉检查。** R117 每场去掉可能横跨起手的首份内核汇总，余下各 10 个约五秒的窗口。按提交数对窗口均值加权，通知中心 8,176 笔平均每笔在提交函数中花 3.565 ms，其中队列准入阶段 1.752 ms；控制中心 10,816 笔分别为 1.007 和 0.102 ms。该阶段包括检查和等待空位，发生在提交日志之前。这些是并发调用耗时，不是可直接扣除的帧时间。
+
+## 2. 哪些地方和原厂、平板不同
+
+对照 [OnePlusOSS `.402` 源码][oos] 和完整 OTA 清单校验过的 `vendor_boot`、`dtbo`、`vendor`、`vendor_dlkm`。设备树取 SoC 618、版本 131072、覆盖项 5，GPU 为 Adreno830v2；R121 读到速度分组 232。主机逐字节核对了内核 #95、#101、#113 中的 14 组 GPU 频率、电压等级、总线索引和 12 个内存带宽档位。
+
+| 项目 | OxygenOS `.402` 的驱动 | 一加平板参考 | 一加 13 当前路径 |
+|---|---|---|---|
+| 工作分派 | [按优先级处理上下文][kgsl-jobs]，普通图形任务映射到 4 级队列；[提交和同步对象分开处理][kgsl-submit] | [只开放直接环形队列][pad-ring]；记录前序其他进程的工作 | [固件调度、单上下文][xnu-queue]，最多 4 笔在途。R121 已确认 `preempt=0` |
+| GPU 管理核（GMU） | [500 / 650 MHz][stock-clock]，随总线档位切换；[阈值][kgsl-vote]为 6,074,218 KB/s | [管理核 500 MHz，互连时钟 200 MHz][pad-clock] | R109、R110、R121 启动都选了 [19.2 MHz 晶振][xnu-clock]。实际绘图核心另有调频，最高请求 1,100 MHz |
+| 内存峰值请求（IB） | [967 / 1,050 / 1,100 MHz 三档的最小、默认、最大索引都是 11][stock-bin] | 默认主机请求第 11 档，省电模式可回落到显示下限；另有显示供数不足时的临时抬升 | 三档也都请求 11。R121 日志显示主机沿用启动时的请求 |
+| 平均带宽请求（AB） | [根据读写量与等待计数调节][kgsl-bus]；GMU 接受时发给固件，否则通过系统互连请求 | [查询能力][pad-query]，支持时在换档时按负载计算。其[初始带宽表][pad-table]也给平均值填了数 | [初始平均值为零][xnu-bw]，运行时只发峰值档位，没有单独请求平均带宽 |
+
+第 11 档单通道表值为 18,597,656 KB/s。原厂按四通道合计 74,390,624 KB/s 归一化平均请求。这是编码基准，现场还缺实际吞吐量、内存等待和显示供数不足的同步读数。原厂还在设备树中给两组 CPU 各配了访存延迟与内存频率表，不能只凭 GPU 的请求反推系统内存速度。
+
+### 固件支持平均带宽查询
+
+本地 GMU 固件与 `.402` 的 `/vendor/firmware/gen80000_gmu.bin` 逐字节一致，88,896 字节。核对了三处：
+
+1. `.402` 的 `msm_kgsl.ko` 首次打开时确实查询属性 122，比较返回值是否等于 1，再检查通道数。[公开源码][kgsl-open]同样先启动调度器，再查询。
+2. 静态读取这份固件的命令分派和应答分支。`GET_VALUE`（消息 12）读取属性 122 时，正常应答的数据为 1、错误码为 0。R121 报告接口版本 2.7.1。仍需确认这台手机在运行中收到匹配的应答。
+3. [当前 XNU 通用应答处理][xnu-ack]把这类消息的非零数据当失败。直接加一次询问就会误判“支持”。应让查询单独返回数据和状态，并保留其他消息原来的检查。
+
+原厂[启动前建表][kgsl-table]时尚未完成查询，随后才有[运行时平均请求][kgsl-encode]。平板则在建表时就同时填入平均值和峰值，且[运行时同档同总线会提前返回][pad-vote]。把平板整张表搬过来会同时改变多个变量。第一轮只验证查询、活动时间和内存等待；下一轮才在同一峰值档位下单独比较平均请求。
+
+### 管理核时钟能解释多少
+
+R110 连续桌面拖动中，排除时间边界不确定的记录，5,922 笔提交在记录前已无前序任务，记录到执行开始的中位数为 0.624 ms。这个空档包括通知、固件调度和硬件启动，不能全归给管理核。通知中心抬手后几乎全程有旧任务在执行，管理核提速对空档的直接收益更小。
+
+现有[时钟试验路径][xnu-pll]要求显式设置三个启动条件，并保留电源请求。这里的 `touchscreen` 指上游触控配置；本机的 [S3910][dodge-touch] 用 `synaptics` 启动，也会使用同一电源控制器。需要核对共享资源、唤醒、失败恢复和空闲功耗，才能把它列为日用对照。
+
+### 不能直接打开抢占
+
+原厂[设置抢占等级、片上图像保存策略和超时][kgsl-preempt]。当前 [XNU 的可选分支][xnu-preempt]只传开关和零参数。[上游 K90 的试验][k90-preempt]补上等级和超时后仍有 GPU 不再接受任务的记录。当前[缓冲区归还][xnu-memory]还依赖最后一笔完成编号；不同队列间不存在统一的完成先后。优先在提交前识别依赖、缩短昂贵的批次，跨队列要另外验证共享图、回收、读回和故障恢复。
+
+原厂对 2.7.1 的[完成通知][kgsl-active]另取 `active` 统计活动时间。[当前驱动][xnu-retire]只记录开始至结束的跨度。表中的占用率描述串行任务覆盖了多少墙钟时间，里面可能包含访存等待。后续同时记录这两个数，并配对 [GPU 总线的读写和等待计数][kgsl-counters]。
+
+## 3. 同一内存峰值档，哪些任务对 GPU 频率敏感
+
+从每轮通知中心第二次下拉到最后一次收起后 350 ms，含动作间隙。只取提交和结束记录都夹在两份同频率、同累计换档次数报告之间的任务。按进程、缓冲区总数、其中 ≥4 MiB 的数量、命令字数分组。表中是单笔执行中位数和样本数。
+
+| 任务特征 | 967 MHz | 1,050 MHz | 1,100 MHz | 两端耗时差 |
+|---|---:|---:|---:|---:|
+| R109 壁纸 31 / 11 / 2957 | 8.591 ms（929） | 8.009 ms（249） | 7.696 ms（160） | −10.4% |
+| R91 壁纸 31 / 11 / 2957 | 8.561 ms（545） | 8.013 ms（134） | 7.677 ms（495） | −10.3% |
+| R109 合成 35 / 13 / 12100 | 4.510 ms（81） | 4.410 ms（17） | 4.371 ms（8） | −3.1% |
+| R91 合成 35 / 13 / 12100 | 4.527 ms（15） | 4.432 ms（56） | 4.369 ms（16） | −3.5% |
+
+壁纸这一组值得先做着色器和采样优化。合成这一组优先测内存等待、片上分块和写回。相同的计数特征未必画了相同像素，温度也随时间变化；这里只据此选择回放样本。
+
+## 4. 四核和 2.5 GHz 是怎么来的
+
+- **原厂为 6 颗大核和 2 颗超大核。** `.402` 的 `vendor/etc/perf/targetconfig.xml` 对 SoC 618 标为 `big` 和 `prime`。设备树的三组温度传感器分别为 14、6、8 个，与当前 CPU 两组和 GPU 的读取范围一致。
+- **当前启动布局最多列出 7 颗。** R121 加载器留在 0 号核，XNU 从 5 号核启动。[加载器][loader]按距离列出 `5、6、4、7、3、2、1`。[启动参数][boot]取前四颗，两大核加两超大核，四颗都已运行。七核增加的是三颗大核；八核需要重新安排驻留加载器的监看和返回路径。七核尚未在这台手机上验证。
+- **限四核早于电量读取。** [桌面配置][desktop]已写入四核和 2,500 MHz，之后[电量配置][battery]把四核纳入已验证组合。上游曾在桌面观察到 3,072 MHz 未改善帧时间；[K90 四核与七核对照][k90-cpu]也没有一致的前台收益。本机尚缺这两项单变量对照。
+- **调频分两组，调度按一组。** 调频器按物理编号分组；当前[内核配置][board]最多一个调度簇。[加载器][loader]给部分核标 `small-core`，而 [XNU 12377 的拓扑解析][topology]看 `cluster-type`，缺省按同类核心处理。不能指望增加核心数后系统自动把界面主线程送到超大核。应记录线程等待运行的时间、实际落核与当时频率。
+
+R121 固件报告两组持续档为 3,532.8 / 4,089.6 MHz。按 [2,500 MHz 上限向下取档][cpu-level]，实际请求最高 2,400 / 2,438 MHz，触摸保底也是这两档，持续 550 ms。只抬上限到 3,100 MHz 会允许负载或超时触发 3,072 MHz，触摸保底不会随之提高。
+
+**热机下，超大核的请求频率可能低于大核。** R117 控制中心从第一次按下到最后一次抬手共 54.572 秒，含间隙。超大核在 8.836 秒后降到 1,401 MHz，随后连续 45.735 秒（83.8%）保持该档；大核同期处于 2,400 或 2,227 MHz。第 8 个温度窗口持续 30.042 秒，599 次采样都有效，最高 69.1°C、最低 66.4°C。按[当前保护策略][cpu-heat]，到 70°C 降一档，低于 65°C 才累计回升机会，75°C 或无读数降到最低档。这解释了该窗口为何没有再撞热限、也没恢复高档。R117 记录的是固件接受的请求，缺少各线程的实际运行核和实测频率。
+
+**R121 手动试用时，即使两组 CPU 都请求到配置上限，仍有长停顿。** 先核对两份快照的 86 条变档记录，两个调频域在第 6～13 个完整统计窗口内的变档数逐窗相符。沿用[手动取样口径](a830-performance-plan.zh-CN.md#r121-手动使用暴露的问题)，只取连续至少 3 个慢间隔、每个间隔都有新输入且输入距完成不超过 10 ms 的片段。28 段共 144 个间隔，其中 107 个全程保持 2,400 / 2,438 MHz 请求，仍有 20 个达到 50 ms。这 107 个间隔中，41 个等待新显示请求至少 8 ms，18 个等待图像就绪至少 8 ms，两类重叠 1 个。
+
+再要求相邻两份送屏分段记录都位于同档、同累计变档次数的 GPU 报告之间，能确认其中 60 个间隔还同时请求了 1,100 MHz。仍有 12 个达到 50 ms。最有辨识度的是连续 7 个显示请求：6 个请求间隔依次为 100.078、99.756、99.885、99.943、100.151、100.238 ms。显示驱动收到请求时就已有这个节奏。另一个连续 16 个间隔的片段有 14 次请求提前到达，平均还等了 9.89 ms 才能用图。手动记录没有页面标记，两段都需要按动作复现。
+
+## 5. 固件基线与试验顺序
+
+R91、R109、R110、R114～R117 和 R121 的启动日志都记录了同样长度的两份 GPU 命令微码。当前[助手构建][helper]优先使用指定目录，内核装入时[去掉头四个字节][ucode]。
+
+| 文件 | 历史运行的有效载荷 | `.402` 有效载荷 |
+|---|---:|---:|
+| `gen80000_sqe.fw` | 111,888 字节 | 111,472 字节 |
+| `gen80000_aqe.fw` | 25,336 字节 | 25,040 字节 |
+
+GMU 文件一致；ZAP 文件的可加载段相同，差异落在非加载段。主机已在内存中核对 #97、#116 的离屏及界面助手，分别比较历史输入、仅替换两份命令微码、整套 `.402`。这验证了可分开组装，性能差异和稳定性仍需真机对照。
+
+| 顺序 | 单独验证的变量 | 据什么判断 |
+|---|---|---|
+| 1 | 历史组合与 `.402` 成套命令微码；先离屏，再同场景 | E0、内存计数、E1 原生尺寸图像、启动与恢复；若有差异，单独核对完整固件组 |
+| 2 | 仅观测平均请求能力、实际活动时间、总线读写和等待；同时记录界面线程的等待与落核 | 同一张图的提交前耗时、GPU 执行跨度和等待来源；用轻量组检查记录成本 |
+| 3 | 分开测试壁纸绘制、合成写回、平均带宽请求 | 同画质下分别看 GPU 耗时、内存等待、确认送屏和温度。以 Freedreno 为对照 |
+| 4 | 四核下单测动态上限，再单测前台调度；最后同频比较四核与七核 | 冷启动、热机、应用切换、资源库及后台并发，保留温控和完整外设 |
+| 5 | 单测管理核时钟与提交前排队策略 | 区分空队启动、已排队的旧工作、交互尾延迟和空闲功耗 |
+
+同机原厂 90% 和逐动作 110 FPS 仍按[两套标准](a830-performance-plan.zh-CN.md#1-验收标准)验收。新 AIR 库单独训练 IR3。图形库、内核和固件不同时换组。
+
+## 复算口径
+
+```text
+python tools/dispatch_profile.py R109_LOG notices-48 2 --post-ms 350
+python tools/dispatch_profile.py R109_LOG control-48 1 --post-ms 350
+python tools/dispatch_profile.py R117_LOG control-48 4
+```
+
+`LOG` 取覆盖该次动作的本地日志，滚动快照按时序用 `--next PATH` 追加。工具要求连贯的送屏批次。`cpu_requests` 从首次按下到末次抬手，首条变档前记为未知。`groups` 按方向、首次或重复、移动或停住、抬手后分别统计；跨边界的长间隔不计入内部慢帧。
+
+`control_pulls` 按下拉顺序保留各次[交互入口](../userland/dodge_today.inc#L1156-L1174)的计时。取第二项起的各列中位数即可复算第 1 节。缺失、跨越抬手或有多个入口的记录留空。R116 有 24 个面板起点，但只有 12 次完整的入口耗时。
+
+`Q` 是内核已经发布命令后写日志的时刻。`wall_us` 先按 GPU 开始和结束切出执行区间，再按 `Q` 把其余空档分为 `before_q` 和 `after_q`。`older_at_q` 按提交时未结束的前序笔数分组，落在时钟误差带内记为未知。仅有开机时钟锚点或没有 GPU 日志时，工具不输出这些细分项。`stable_shapes_with_gaps` 用同一 GPU 时钟的开始与结束时间相减，按第 3 节口径列出至少有两档记录的任务组。
+
+已用 7 轮保存记录复算 22 场、613 次接触。R109 和 R110 的阶段窗口共覆盖 24,892 笔提交，2,445 个带分段记录的内部慢间隔全部对上来源。这里包括 R109 抬手后 350 ms；[原有按住计分](a830-performance-plan.zh-CN.md#r117-最终计时)单独保留。
+
+[oos]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/commit/5660ca564f2f9aadc31e063c327f7efa43acff65
+[kgsl-jobs]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_hwsched.c#L685-L692
+[kgsl-submit]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched_hfi.c#L3325-L3441
+[kgsl-vote]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched.c#L1204-L1263
+[kgsl-bus]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/governor_gpubw_mon.c#L89-L208
+[kgsl-open]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched.c#L332-L349
+[kgsl-table]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_gmu.c#L2402-L2405
+[kgsl-encode]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno.c#L3515-L3560
+[kgsl-preempt]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched_hfi.c#L1817-L1869
+[kgsl-active]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched_hfi.c#L153-L180
+[kgsl-counters]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno.c#L1964-L2014
+[stock-bin]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-devicetree/gpu/sun-v2-gpu-pwrlevels.dtsi#L361-L405
+[stock-clock]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-devicetree/gpu/sun-gpu.dtsi#L190-L192
+[pad-ring]: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp#L1152-L1159
+[pad-clock]: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750GpuPower.c#L324-L331
+[pad-query]: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Hfi.cpp#L465-L472
+[pad-table]: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.c#L387-L432
+[pad-vote]: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L719-L761
+[xnu-queue]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8.c#L64-L73
+[xnu-clock]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_cx.c#L643-L665
+[xnu-bw]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c#L551-L580
+[xnu-ack]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c#L311-L338
+[xnu-pll]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_rpmh.c#L333-L357
+[xnu-preempt]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_hwsched.c#L136-L170
+[xnu-memory]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc#L70-L130
+[xnu-retire]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c#L138-L198
+[dodge-touch]: ../kernel/files/bsd/dev/dodge/dodge_synaptics.c#L291-L305
+[loader]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnuloader/loader_05_layout_run_kernel.inc#L902-L961
+[boot]: ../tools/ramboot.py#L89-L93
+[desktop]: https://github.com/EriDeLee/hackios-oneplus-13/commit/995ecf92103f738505eedd314c3faf0aedc27973
+[battery]: https://github.com/EriDeLee/hackios-oneplus-13/commit/fd7d36685d29fbc915a4a900c065d3551320c0e3
+[board]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu26/patches/71-pexpert%25pexpert%25arm64%25board_config.h.patch
+[topology]: https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/osfmk/arm64/machine_routines.c#L1181-L1263
+[cpu-level]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/annibale/annibale_cpufreq.c#L386-L465
+[cpu-heat]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/annibale/annibale_cpufreq.c#L503-L546
+[k90-cpu]: https://github.com/iola1999/hackios-redmi-k90-annibale/blob/e5583d305f5ac723df5d60fedc8b79508cd31ac6/docs/analysis/2026-12-01-rca-eng16-cpus-ab.md
+[k90-preempt]: https://github.com/iola1999/hackios-redmi-k90-annibale/blob/e5583d305f5ac723df5d60fedc8b79508cd31ac6/docs/analysis/2026-12-01-rca-x4-preempt-gpu-crash.md
+[helper]: ../tools/build_images.py#L1907-L1918
+[ucode]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_gpu.c#L165-L189
