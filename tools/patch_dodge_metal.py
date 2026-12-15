@@ -3,8 +3,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import patch_dodge_variants, patch_dodge_views
+    from . import patch_dodge_tiles, patch_dodge_variants, patch_dodge_views
 else:
+    import patch_dodge_tiles
     import patch_dodge_variants
     import patch_dodge_views
 
@@ -1041,6 +1042,7 @@ def patch_freedreno(fd: Path):
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
     track_tile_inputs(fd)
     patch_dodge_views.patch(fd, change)
+    patch_dodge_tiles.patch(fd, change)
     # R55's expanded sysmem path increased GPU wait on the Today turn.
     # Keep the standard tuner. Elide an identical vertex fetch descriptor
     # only when the driver already tracks this resource in this draw batch.
