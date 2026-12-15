@@ -1882,8 +1882,9 @@ timeout was running. A separate test of virtual watchdog expiry reached
 Qualcomm USB `900E` and required manual recovery. The optional
 [DXE deadline](uefi/dodge_dxe_deadline.S) uses a different mechanism:
 core 5 requests a normal PSCI reset after 20 seconds. The pre-UEFI proof
-returned to RR A in 39.661 s on PJZ110. Recovery during DXE and the normal
-handoff still need device testing. The default assembler reproduces the original image.
+returned to RR A in 39.661 s on PJZ110. The normal handoff also passed,
+including three iOS boots. A hang inside an actual DXE driver has not
+recurred. The default assembler reproduces the original image.
 
 Only the pinned #17 screen firmware and its 176-byte shim are accepted.
 Build the selected `.text` with Clang and LLVM:

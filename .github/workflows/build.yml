@@ -856,7 +856,10 @@ jobs:
             grep -aq 'dodge: IR3 graphics budgets ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: IR3 schedule ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: IR3 skip v1 ' "$dist/libannibaleair.dylib"
-            grep -aq 'dodge: IR3 loop v2 ' "$dist/libannibaleair.dylib"
+            if grep -aq 'dodge: IR3 loop v2 ' "$dist/libannibaleair.dylib"; then
+              echo 'Unexpected pre-RA loop retry in AIR' >&2
+              exit 1
+            fi
             grep -aq 'dodge: Metal memory queries ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: cold images v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: icon expiry v1 ' "$dist/libannibaleair.dylib"
