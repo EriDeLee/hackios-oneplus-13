@@ -630,7 +630,10 @@ and an unblended copy. The [CPU reference](userland/dodge_sample_oracle.h)
 checks the full image and row guards. Only linear-filtered RGB channels
 inside the scissor allow one level of error; masks, clear areas and alpha
 must match exactly. `--memory` also checks purge, restoration and initial
-zeroes. All modes require the native A830 backend.
+zeroes. All modes require the native A830 backend. To include the signed
+reference in a diagnostic RAM helper, pass `--gesture-test --offscreen-reference PATH_TO_DODGE_OFFSCREEN`
+to `tools/build_images.py` outside cache collection. This places it at
+`/annibale/bin/dodge-offscreen` for a separate run.
 
 Build `macos-only` for the Metal front end, AIR and kernel together. On
 R39 both compositor processes use an interactive completion worker.

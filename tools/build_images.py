@@ -1714,6 +1714,7 @@ def build_helper_vtree(
     air_variant_logs: list[Path] | None = None,
     collect_ir3: bool = False,
     ir3_seed: Path | None = None,
+    offscreen_reference: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1742,6 +1743,20 @@ def build_helper_vtree(
         raise ValueError("display/audio requires on-demand jobs")
     if profile_gpu_passes and not gesture_test:
         raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
+    if offscreen_reference is not None:
+        if not gesture_test or not include_on_demand_jobs or collect_ir3 or collect_ui_pipelines or record_air_variants:
+            raise ValueError("use the offscreen reference in a dedicated gesture test, outside cache collection")
+        if not 32 <= offscreen_reference.stat().st_size <= 2 << 20:
+            raise ValueError("unexpected offscreen reference size")
+        executable = offscreen_reference.read_bytes()
+        markers = (b"AnnibaleMetalDevice", b"Adreno (TM) 830", b"rwa_device_name",
+                   b"a830: E0 restored ", b"a830: E1 sampling, blend, masks and mesh passed")
+        if (executable[:16] != struct.pack("<4I", 0xfeedfacf, 0x0100000c, 0x80000002, 2) or
+                any(tag not in executable for tag in markers)):
+            raise ValueError("expected the arm64e A830 E0/E1 reference executable")
+        # Stage exactly the inspected bytes. It is a standalone program,
+        # never a launchd job or a command executed at boot.
+        v_put_bytes(root, "bin/dodge-offscreen", executable, mode=0o755)
     if collect_ui_pipelines and not gesture_test:
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
     if collect_ir3 or ir3_seed:
@@ -2182,6 +2197,8 @@ def main() -> int:
                      help="Use the cache outbox for completed Adreno shaders in a diagnostic gesture boot")
     ir3.add_argument("--ir3-seed", type=Path, help="Private dodge.ir3 from a previous boot with this AIR library")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
+    ap.add_argument("--offscreen-reference", type=Path,
+                    help="Stage the standalone dodge-offscreen E0/E1 executable in a diagnostic gesture helper")
     ap.add_argument("--profile-gpu-passes", action="store_true",
                     help="Measure compositor GPU pass durations in a diagnostic gesture test")
     ap.add_argument("--display-audio-dir", type=Path,
@@ -2196,6 +2213,9 @@ def main() -> int:
         ap.error("--main-camera-module belongs to the helper")
     if args.profile_gpu_passes and not args.gesture_test:
         ap.error("--profile-gpu-passes requires --gesture-test")
+    if args.offscreen_reference and (not args.gesture_test or args.collect_ir3 or
+                                     args.collect_ui_pipelines or args.record_air_variants):
+        ap.error("--offscreen-reference requires --gesture-test outside cache collection")
     if args.collect_ui_pipelines and not args.gesture_test:
         ap.error("--collect-ui-pipelines requires --gesture-test")
     if (args.collect_ir3 or args.ir3_seed) and (not args.pipeline_cache or args.target == "system"):
@@ -2243,6 +2263,7 @@ def main() -> int:
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed,
+                offscreen_reference=args.offscreen_reference,
             )
             write_apfs_from_vtree(
                 mkapfs,
