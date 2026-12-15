@@ -533,6 +533,33 @@ The [A830 Metal performance plan (中文)](docs/a830-performance-plan.zh-CN.md)
 sets out the 110 FPS 1% Low target, the measured bottlenecks and the
 validation steps for a dedicated Adreno 830 command path.
 
+For a local JSON report of the actual slowest 1% and contact edges, use
+`python tools/frame_profile.py FIRST_LOG notices-48 SEQUENCE --next SECOND_LOG`.
+The [profiler](tools/frame_profile.py) works on timing-only captures too.
+Missing stages stay unknown. On a diagnostic boot with `gpu_log=1 gpu_tl=1`,
+it pairs submissions and retirements across the whole scene, including idle
+gaps, then clips GPU execution to each contact. Queue overlap is measured
+per waiting job; two jobs can wait for the same work. Do not add their
+waiting times to estimate GPU utilization.
+
+With the GPU timeline enabled, the kernel records the confirmed slow frame's surface, seed and fence in
+`dodge: source`. `dodge: refs` gives the submission fence, surface buffer
+count, a 32-bit mask of prior uses of the same surface objects (bit 0:
+previous fence), and the count outside that history. This is evidence of
+reuse only. The producer and consumer may both be readers. `dodge: ao`
+brackets the GPU clock with two XNU clock reads. Older logs have only a
+boot anchor. The profiler rejects ambiguous, incomplete or non-serial GPU
+timelines. It does not change the scoring tool.
+
+Kernel builds also publish a separate `dodge-offscreen` diagnostic. Its
+[Metal reference](userland/dodge_offscreen.m) clears and copies overlapping
+regions into a reused BGRA8 texture, waits for completion, then compares
+every pixel and guard against a [CPU oracle](userland/dodge_offscreen.h).
+The six cases use 64×64 and 1440×3168, including tight and padded readback
+rows. CI runs the [host test](tools/test_dodge_offscreen.c) and signs the
+iOS executable. The normal image does not include it. A host pass does
+not verify the GPU result or measure FPS.
+
 Build `macos-only` for the Metal front end, AIR and kernel together. On
 R39 both compositor processes use an interactive completion worker.
 The driver drains completions in FIFO batches, reuses binding lookups
@@ -1051,6 +1078,10 @@ completion marker. `gesture_timing.py FIRST_LOG glide-600 SEQUENCE
 --next SECOND_LOG …` checks the duration and input timing, then tests
 the unrounded 1% Low and the minimum rolling second against 110.
 A pass covers this drag only. The 40 s runs are not endurance results.
+The host [endurance intake](tools/endurance_capture.py) also checks battery
+sample progression and rejects an interrupted helper or a broken snapshot
+join. Minute reports count a gap in the minute in which it ends; the
+rolling-second check still spans minute boundaries.
 
 For the longer tests, use the first five complete `pages` windows and
 the first six `glide` windows. Start on the first home page each time.

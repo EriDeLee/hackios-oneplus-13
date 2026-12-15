@@ -281,11 +281,16 @@ def interval_stages(row):
     return durations
 
 
-def tail_stages(touches, rows, *, clip=False):
-    """Attribute only captured members of the slowest 1%, never substitute other frames."""
+def tail_pairs(touches):
+    """Select the slowest 1% before looking at diagnostic coverage."""
     pairs = sorted(((b - a, b) for t in touches for a, b in pairwise(t.frames)),
                    key=lambda item: (-item[0], item[1]))
-    tail = pairs[:tail_count(pairs, 100)]
+    return pairs[:tail_count(pairs, 100)]
+
+
+def tail_stages(touches, rows, *, clip=False):
+    """Attribute only captured members of the slowest 1%, never substitute other frames."""
+    tail = tail_pairs(touches)
     index = {(r["interval_us"], r["end_us"]): r for r in rows}
     captured = [index[key] for key in tail if key in index]
     result = {"captured": len(captured), "total": len(tail)}

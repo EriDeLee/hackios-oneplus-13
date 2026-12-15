@@ -1,0 +1,85 @@
+import unittest
+
+from frame_profile import Timeline, profile
+from gesture_timing import Touch
+
+
+def job(seq, who, queued, start, end):
+    return [f"tl: Q {seq} {who} at {queued}: 3 buffers, 1 big, 42 words",
+            f"tl: R {seq} ctx 1 sub {start - 1100} sop {start - 1000} eop {end - 1000}"]
+
+
+def scene():
+    return [
+        "tl: R clock ao 90000 mach 91000",
+        "dodge: ao 996000 997000 997001",
+        "say 40 dodge-gestures: dodge-test: begin 7",
+        *job(1, "private-name", 980000, 990000, 996000),
+        *job(2, "MercuryPosterEx", 997000, 998000, 1004000),
+        *job(3, "MercuryPosterEx", 999000, 1004000, 1008000),
+        *job(4, "backboardd", 1000000, 1008000, 1010000),
+        "dodge: refs 4 3 2 1",
+        "dodge: source 90 1021000 24 6 4",
+        "dodge: stages 90 1001000 997500 998000 1011000 1012000 1021000 1018000",
+        "dodge: shown 1 88 92 5 999000 2000 20000 10000 21000",
+        "dodge-test: down-us 1000000", "dodge-test: up-us 1050000",
+        "dodge-test: complete 7",
+        *job(5, "private-name", 1051000, 1053000, 1054000),
+    ]
+
+
+class FrameTests(unittest.TestCase):
+    def test_transfer_gates_and_partial_poster_overlap(self):
+        report = profile(scene(), 7, "glide")
+        self.assertNotIn("private-name", str(report))
+        gpu = report["gpu"]
+        self.assertEqual(gpu["contact_busy_pct"], 20)
+        self.assertEqual(gpu["compositor"]["poster_us"], 8000)
+        self.assertEqual(gpu["compositor"]["prior_surface_match"], 1)
+        self.assertEqual(gpu["compositor"]["poster_not_started"], 1)
+        frame, = report["tail"]
+        self.assertEqual(sum(frame["stages"].values()), 20000)
+        self.assertEqual(frame["gpu"]["during_wait_us"],
+                         {"MercuryPosterExtension": 7000, "backboardd": 2000})
+        self.assertEqual(frame["gpu"]["unassigned_us"], 1000)
+        source = frame["gpu"]["source"]
+        self.assertEqual((source["fence"], source["eop_to_ready_us"]), (4, 1000))
+        self.assertEqual(source["history"]["previous"][0]["fence"], 2)
+        self.assertEqual(source["history"]["unresolved"], 1)
+
+    def test_missing_records_never_replaced_by_nearest_job(self):
+        old = [line for line in scene() if not line.startswith(("dodge: source", "dodge: refs", "dodge: ao"))]
+        report = profile(old, 7, "glide")
+        self.assertIsNone(report["tail"][0]["gpu"]["source"])
+        self.assertEqual(report["gpu"]["compositor"]["prior_surface_unknown"], 1)
+        bare = [line for line in old if not line.startswith(("tl:", "dodge: stages"))]
+        report = profile(bare, 7, "glide")
+        self.assertIsNone(report["gpu"])
+        self.assertEqual(report["tail"][0]["gap_us"], 20000)
+        self.assertIsNone(report["tail"][0]["stages"])
+
+    def test_reject_corrupt_timeline(self):
+        future = [line.replace("24 6 4", "24 6 5") for line in scene()]
+        with self.assertRaisesRegex(ValueError, "readiness"):
+            profile(future, 7, "glide")
+        for bad in (["dodge: source 90 1021000 24 6 5"], ["dodge: ao 996000 998000 998001"],
+                    ["dodge: refs 4 0 1 0"], job(3, "backboardd", 999001, 1004000, 1008000),
+                    ["dodge: GPU recovery completed"]):
+            with self.assertRaises(ValueError):
+                profile(scene() + bad, 7, "glide")
+        for prefix in ("tl: Q 3 ", "tl: R 4 ", "tl: R 5 ", "tl: R clock"):
+            with self.assertRaises(ValueError):
+                profile([s for s in scene() if not s.startswith(prefix)], 7, "glide")
+
+    def test_idle_gap_and_simultaneous_waiters(self):
+        lines = ["tl: R clock ao 1 mach 1001",
+                 *job(1, "other", 4000, 4100, 5000),
+                 *job(2, "MercuryPosterExtension", 7000, 9000, 24000),
+                 *job(3, "backboardd", 10000, 24000, 25000),
+                 *job(4, "backboardd", 11000, 25000, 26000),
+                 *job(5, "other", 32000, 33000, 34000)]
+        touches = [Touch(8000, 12000, (9000,)), Touch(22000, 31000, (27000,))]
+        result = Timeline(lines, touches).contact_stats(touches)
+        self.assertEqual(result["contact_gpu_us"]["MercuryPosterExtension"], 5000)
+        self.assertEqual(result["compositor"]["poster_us"], 27000)
+        self.assertEqual(result["compositor"]["over_one_beat"], 2)

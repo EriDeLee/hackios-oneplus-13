@@ -1,0 +1,250 @@
+"""Join confirmed transfers to the serial A830 diagnostic timeline. No device access."""
+import argparse
+from bisect import bisect_right
+from collections import Counter
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+
+import gesture_timing as timing
+
+
+QUEUE = re.compile(r"tl: Q (\d+) (\S+) at (\d+): \d+ buffers, \d+ big, \d+ words\s*$")
+RETIRE = re.compile(r"tl: R (\d+) ctx (\d+) sub \d+ sop (\d+) eop (\d+)\s*$")
+CLOCK = re.compile(r"tl: R clock ao (\d+) mach (\d+)\s*$")
+SAMPLE = re.compile(r"dodge: ao (\d+) (\d+) (\d+)\s*$")
+REFS = re.compile(r"dodge: refs (\d+) (\d+) (\d+) (\d+)\s*$")
+SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
+POSTER = "MercuryPosterExtension"
+COMPOSITOR = "backboardd"
+
+
+def owner(name):
+    # proc_selfname may truncate. Never publish other process names or raw log text.
+    for known in (POSTER, COMPOSITOR, "SpringBoard", "WidgetRenderer_Default",
+                  "iconservicesagent", "cameracaptured"):
+        if name == known or (len(name) >= 12 and known.startswith(name)):
+            return known
+    return "other"
+
+
+def unique(table, key, value):
+    if table.setdefault(key, value) != value:
+        raise ValueError("conflicting trace records; check reset, wrap or mixed boots")
+
+
+@dataclass(frozen=True)
+class Job:
+    fence: int
+    client: str
+    queued: int
+    start: int
+    end: int
+
+
+def clock_offset(anchors, samples):
+    if len(anchors) != 1:
+        raise ValueError("expected a single GPU clock correlation")
+    anchor, = anchors
+    if not samples:
+        return anchor, {"mode": "boot anchor only", "samples": 0}
+    # Each sample brackets the hardware counter read. Both clocks truncate
+    # to microseconds, so allow a microsecond on either side.
+    if any(hi < lo for _, lo, hi in samples):
+        raise ValueError("reversed clock bracket")
+    low = max(lo - ao - 1 for ao, lo, _ in samples)
+    high = min(hi - ao + 1 for ao, _, hi in samples)
+    if low > high:
+        raise ValueError("GPU and display clocks have no common offset")
+    offset = (low + high) // 2
+    return offset, {"mode": "bracketed", "samples": len(samples),
+                    "width_us": high - low, "boot_delta_us": offset - anchor}
+
+
+class Timeline:
+    def __init__(self, lines, touches):
+        queued, retired, self.refs, self.sources = {}, {}, {}, {}
+        anchors, samples = set(), set()
+        for line in lines:
+            if "tl: Q " in line and (m := QUEUE.search(line)):
+                unique(queued, int(m[1]), (owner(m[2]), int(m[3])))
+            elif "tl: R " in line and (m := RETIRE.search(line)):
+                seq, ctx, start, end = map(int, m.groups())
+                if ctx != 1 or not 0 < seq < 1 << 27:
+                    raise ValueError("requires the single-context A830 profile")
+                unique(retired, seq, (start, end))
+            elif "tl: R clock " in line and (m := CLOCK.search(line)):
+                anchors.add(int(m[2]) - int(m[1]))
+            elif "dodge: ao " in line and (m := SAMPLE.search(line)):
+                samples.add(tuple(map(int, m.groups())))
+            elif "dodge: refs " in line and (m := REFS.search(line)):
+                fence, count, mask, outside = map(int, m.groups())
+                if mask >= 1 << 32 or mask.bit_count() + outside > count:
+                    raise ValueError("invalid surface history")
+                unique(self.refs, fence, (count, mask, outside))
+            elif "dodge: source " in line and (m := SOURCE.search(line)):
+                swap, end, sid, seed, fence = map(int, m.groups())
+                unique(self.sources, (swap, end), (sid, seed, fence))
+            elif "GPU recovery completed" in line or "dodge: GPU terminal" in line:
+                raise ValueError("GPU recovery or loss in capture")
+
+        self.jobs = []
+        self.clock = None
+        if not (queued or retired or anchors or samples or self.refs or self.sources):
+            return
+        offset, self.clock = clock_offset(anchors, samples)
+        down, up = touches[0].down, touches[-1].up
+        # Include work submitted before down and a sentinel after up.
+        # Never fill holes with an assumed idle GPU or nearest submission.
+        paired = queued.keys() & retired.keys()
+        lo = max((i for i in paired if queued[i][1] <= down and retired[i][1] + offset <= down),
+                 default=None)
+        hi = min((i for i in paired if queued[i][1] > up and retired[i][0] + offset >= up),
+                 default=None)
+        if lo is None or hi is None or hi <= lo or hi - lo >= len(paired):
+            raise ValueError("incomplete GPU coverage across contact edges")
+        for fence in range(lo, hi + 1):
+            if fence not in paired:
+                raise ValueError(f"missing GPU submission or retirement {fence}")
+            start, end = retired[fence]
+            job = Job(fence, *queued[fence], start + offset, end + offset)
+            if not 0 < start <= end or job.queued > job.end:
+                raise ValueError("inconsistent GPU timestamps")
+            if self.jobs and (self.jobs[-1].end > job.start or self.jobs[-1].queued > job.queued):
+                raise ValueError("overlapping or unordered GPU jobs")
+            self.jobs.append(job)
+        self.ends = [j.end for j in self.jobs]
+        self.by_fence = {j.fence: j for j in self.jobs}
+
+    def intersect(self, start, end):
+        for i in range(bisect_right(self.ends, start), len(self.jobs)):
+            job = self.jobs[i]
+            if job.start >= end:
+                break
+            us = min(end, job.end) - max(start, job.start)
+            if us > 0:
+                yield job, us
+
+    def history(self, job):
+        """Last uses of the same surface objects, not a read/write dependency graph."""
+        if job.fence not in self.refs:
+            return None
+        count, mask, outside = self.refs[job.fence]
+        previous = []
+        for bit in range(mask.bit_length()):
+            if mask & (1 << bit):
+                prior = self.by_fence.get(job.fence - bit - 1)
+                if prior:
+                    previous.append({"client": prior.client, "fence": prior.fence,
+                                     "pending_us": max(0, prior.end - job.queued)})
+                else:
+                    outside += 1
+        return {"surface_buffers": count, "previous": previous, "unresolved": outside}
+
+    def contact_stats(self, touches):
+        work = Counter()
+        ahead = Counter()
+        for touch in touches:
+            for job, us in self.intersect(touch.down, touch.up):
+                work[job.client] += us
+        downs = [touch.down for touch in touches]
+        for job in self.jobs:
+            index = bisect_right(downs, job.queued) - 1
+            if job.client != COMPOSITOR or index < 0 or job.queued > touches[index].up:
+                continue
+            ahead["submissions"] += 1
+            poster = [(j, us) for j, us in self.intersect(job.queued, job.start)
+                      if j.client == POSTER and j.fence < job.fence]
+            overlap = sum(us for _, us in poster)
+            ahead["poster_us"] += overlap
+            ahead["over_4ms"] += overlap > 4000
+            ahead["over_one_beat"] += overlap * 120 > 1_000_000
+            ahead["poster_not_started"] += any(j.start >= job.queued for j, _ in poster)
+            if not poster:
+                continue
+            ahead["with_poster"] += 1
+            ref = self.refs.get(job.fence)
+            if ref is not None and any(job.fence - j.fence <= 32 and
+                                       ref[1] & (1 << (job.fence - j.fence - 1)) for j, _ in poster):
+                ahead["prior_surface_match"] += 1
+            elif ref is None or ref[2] or job.fence - poster[0][0].fence > 32:
+                ahead["prior_surface_unknown"] += 1
+            else:
+                ahead["no_direct_match"] += 1
+        duration = sum(t.up - t.down for t in touches)
+        frames = sum(len(t.frames) for t in touches)
+        return {
+            "clock": self.clock,
+            "paired": sum(touches[0].down <= j.queued <= touches[-1].up for j in self.jobs),
+            "contact_gpu_us": dict(work),
+            "contact_busy_pct": round(sum(work.values()) * 100 / duration, 2),
+            "gpu_us_per_transfer": round(sum(work.values()) / frames, 2) if frames else None,
+            "compositor": dict(ahead),
+        }
+
+    def describe(self, row, clipped):
+        ready = row["end_us"] - row["transfer_us"] - row["launch_us"]
+        start = ready - clipped["gpu_wait_us"]
+        work = Counter()
+        for job, us in self.intersect(start, ready):
+            work[job.client] += us
+        info = {"during_wait_us": dict(work), "unassigned_us": ready - start - sum(work.values()),
+                "source": None}
+        origin = self.sources.get((row["swap"], row["end_us"]))
+        if origin:
+            sid, seed, fence = origin
+            job = self.by_fence.get(fence)
+            if not job:
+                return info
+            if not sid or job.queued > ready or job.end > ready + self.clock.get("width_us", 0) + 1:
+                raise ValueError("source fence inconsistent with frame readiness")
+            info["source"] = {"sid": sid, "seed": seed, "fence": fence, "client": job.client,
+                              "gpu_us": job.end - job.start, "eop_to_ready_us": ready - job.end,
+                              "queue_to_start_us": job.start - job.queued,
+                              "history": self.history(job)}
+        return info
+
+
+def profile(lines, sequence, scene):
+    touches = timing.capture(lines, sequence, scene)
+    trace = Timeline(lines, touches)
+    stages = list(timing.slow_frames(lines, touches, 0))
+    by_end = {s["end_us"]: s for s in stages}
+    downs = [t.down for t in touches]
+    gaps = [gap for touch in touches for gap in touch.gaps()]
+    tail = []
+    for gap, end in timing.tail_pairs(touches):
+        i = bisect_right(downs, end) - 1
+        frame = {"contact": i + 1, "at_us": end - gap - downs[i], "gap_us": gap,
+                 "stages": None, "gpu": None}
+        if row := by_end.get(end):
+            clipped = timing.interval_stages(row)
+            frame.update(swap=row["swap"], stages=clipped)
+            if trace.jobs:
+                frame["gpu"] = trace.describe(row, clipped)
+        tail.append(frame)
+    first = {r["contact"]: r for r in timing.first_stages(lines, touches)}
+    edges = [{"contact": i, "frame_count": len(t.frames),
+              "first_us": t.frames[0] - t.down if t.frames else None,
+              "last_us": t.up - t.frames[-1] if t.frames else None,
+              "in_flight": first.get(i, {}).get("in_flight")}
+             for i, t in enumerate(touches, 1)]
+    return {"scene": scene, "sequence": sequence, "summary": timing.summary(touches),
+            "intervals": len(gaps), "at_least_12ms": sum(v >= 12000 for v in gaps),
+            "between_16_17ms": sum(16000 <= v < 17000 for v in gaps),
+            "tail_stages": timing.tail_stages(touches, stages, clip=True),
+            "tail": tail, "edges": edges,
+            "gpu": trace.contact_stats(touches) if trace.jobs else None}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("scene", choices=timing.SCENES)
+    parser.add_argument("sequence", type=int)
+    parser.add_argument("--next", action="append", type=Path, default=[])
+    args = parser.parse_args()
+    lines = timing.join_snapshots(p.read_text("utf-8", errors="replace").splitlines()
+                                  for p in [args.log, *args.next])
+    print(json.dumps(profile(lines, args.sequence, args.scene), indent=2))
