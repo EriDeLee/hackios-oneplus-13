@@ -75,6 +75,25 @@ scan_schedule(void)
 	CHECK(dodge_scan_action(&history, 5745, false, true, true, true, second, true, 6 * second) == DODGE_REUSE);
 	CHECK(dodge_scan_action(&history, 5745, false, false, false, true, second, true, 6 * second) == DODGE_VISIT);
 	CHECK(dodge_scan_action(&history, 5745, false, true, true, true, second, true, 7 * second) == DODGE_VISIT);
+	/* The split 23G90 list has every enabled 5 GHz channel, even
+	 * though it does not ask for a single 2.4 GHz channel. */
+	struct dodge_scan_band five = { 0 };
+	for (unsigned ch = 1; ch <= 11; ch++) dodge_scan_note(&five, 2407 + ch * 5, false, false);
+	dodge_scan_note(&five, 5975, false, false);
+	for (unsigned i = 0; i < 24; i++) dodge_scan_note(&five, 5180 + i * 20, true, i >= 9);
+	CHECK(five.enabled == 24 && five.fast == 9 && dodge_scan_whole_band(&five));
+	dodge_scan_note(&five, 5785, false, false);
+	CHECK(!dodge_scan_whole_band(&five));
+	five = (struct dodge_scan_band){ 0 };
+	dodge_scan_note(&five, 5300, true, true);
+	CHECK(!dodge_scan_whole_band(&five));
+	history.seen[52] = second;
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 20 * second) == DODGE_REUSE);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 21 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, false, false, 0, true, 4 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, false, true, false, 0, true, 2 * second) == DODGE_VISIT);
+	CHECK(!dodge_scan_fresh(second, 0, 60) && !dodge_scan_fresh(second, second + 1, 60));
+	CHECK(!dodge_scan_fresh(61 * second, second, 60));
 	return 0;
 }
 
@@ -170,8 +189,11 @@ typedef void *event_t;
 #define thread_wakeup(p) ((void)0)
 #define clock_interval_to_deadline(n, unit, out) (*(out) = (n) * (unit))
 #define mach_absolute_time() tick
+#define absolutetime_to_nanoseconds(t, out) (*(out) = (t) * 1000000000ull)
 #define memset_s(p, capacity, value, count) memset(p, value, count)
-#define annibale_wifi_tell(...) ((void)0)
+static void simulated_report(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void simulated_report(const char *format, ...) { (void)format; }
+#define annibale_wifi_tell simulated_report
 static void drive(void);
 #define lck_mtx_sleep_deadline(...) drive()
 static void
@@ -199,6 +221,15 @@ drive(void)
 	default:
 		if (annibale_sta_eap_key(id, fixture) || annibale_sta_eap_key(id, fixture) != EALREADY) failed++;
 		if (scenario == CLEAR && annibale_sta_eap_key(id, NULL)) failed++;
+	}
+	static const char *const reason[] = { NULL, NULL, "link-lost", "leave", "replacement",
+	    "powered-off", "detached", NULL, NULL };
+	const char *actual = dodge_eap_stop();
+	if (!!actual != !!reason[scenario]) failed++;
+	else if (actual) {
+		unsigned i = 0;
+		while (actual[i] && actual[i] == reason[scenario][i]) i++;
+		if (actual[i] != reason[scenario][i]) failed++;
 	}
 }
 

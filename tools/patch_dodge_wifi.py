@@ -20,12 +20,20 @@ def patch_apple(apple, change):
            'static const char name[256] = "OnePlus 13: ath12k for Peach v2";')
     change(apple, 'EVENT_SCAN_DONE = 10, EVENT_LQM_CHANGED = 39',
            'EVENT_SCAN_DONE = 10, EVENT_RSN_DONE = 20, EVENT_LQM_CHANGED = 39')
+    change(apple, '\twhat->dwell_ms = asked->dwell_ms;', r'''	what->dwell_ms = asked->dwell_ms;
+	what->specific = asked->scan_type != 1 || asked->name_count || asked->ssid_length ||
+	    (memcmp(asked->bssid, "\0\0\0\0\0\0", 6) && memcmp(asked->bssid, "\xff\xff\xff\xff\xff\xff", 6));''')
     change(apple, 'case ANNIBALE_STA_SCAN_DONE:\n\t\tlck_mtx_lock',
            '''case ANNIBALE_STA_RSN_DONE:
 \t\tpost(EVENT_RSN_DONE, NULL, 0);
 \t\tbreak;
 \tcase ANNIBALE_STA_SCAN_DONE:
 \t\tlck_mtx_lock''')
+    change(apple, '\t\t\tif (now_usec >= requested_usec && now_usec - requested_usec < 20000ULL) {',
+           r'''			if (now_usec >= requested_usec)
+				annibale_wifi_tell("dodge: Peach association work %llu ms result %d\n",
+				    (unsigned long long)((now_usec - requested_usec) / 1000), status);
+			if (now_usec >= requested_usec && now_usec - requested_usec < 20000ULL) {''')
     # eapolclient registers a second listener. Keep wifid's filter, avoid
     # replaying link-up on every listener and deliver RSN completion once.
     change(apple, '\tif (!event_allowed(code)) {', '\tif (code != EVENT_RSN_DONE && !event_allowed(code)) {')
@@ -86,6 +94,7 @@ def patch_apple(apple, change):
 
 
 def patch_worker(sta, header, change):
+    change(header, '\tbool passive;', '\tbool passive, specific;')
     change(header, 'ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK };',
            'ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_WPA2_EAP };')
     change(header, 'struct annibale_sta_state {', 'struct annibale_sta_state {\n\tint security;')
@@ -114,6 +123,8 @@ static void
 heard_one(''')
     # Leave pending acknowledgements in order: join takes priority over
     # scans, which can then use the results while en0 starts DHCP.
+    change(sta, 'while (sta_ops == ops && !asked_leave && !asked_power) {',
+           'while (sta_ops == ops && !asked_leave && !asked_power && !asked_join) {')
     change(sta, '\tasked_join = true;\n\tasked_scans_count = 0;\n\tasked_leave = false;',
            '\tasked_join = true;\n\tasked_leave = false;')
     change(sta, '\t\t\tjoin = asked_join_what;', '\t\t\tjoin = asked_join_what;\n\t\t\tdodge_eap.lost = false;')
@@ -243,33 +254,81 @@ def patch_scans(src, change):
     change(join, 'attempt < 3 && !target->found', 'attempt < 2 && !target->found')
     change(join, 'in three scans', 'in two scans')
     change(join, '\t\tlx_scan(radio, name, name_length, false, NULL);',
-           '''\t\tif (lx_scan(radio, name, name_length, false, NULL) == ECANCELED) break;''')
+           '''\t\tif (lx_scan(radio, name, name_length, false, NULL) == ECANCELED) {
+\t\t\tlx_os_lock();
+\t\t\tradio->selecting = false;
+\t\t\tlx_os_unlock();
+\t\t\treturn ECANCELED;
+\t\t}''')
+    # A completed sweep ages the AP list, but a user can tap a network
+    # after a long idle with no intervening sweep. Match the same 60 s cap.
+    change(join, '\tvif = radio->vif;\n\tlx_os_lock();\n\tfor (unsigned i = 0; i < radio->heard_count; i++) {',
+           '''\tvif = radio->vif;
+\tlx_os_lock();
+\tuint64_t selected_at = lx_os_nanoseconds();
+\tfor (unsigned i = 0; i < radio->heard_count; i++) {''')
+    change(join, '\tif (network->name_length == name_length && memcmp(network->name, name, name_length) == 0',
+           '''\tif (dodge_scan_fresh(selected_at, network->last, 60) &&
+\t\t    network->name_length == name_length && memcmp(network->name, name, name_length) == 0''')
+    change(rx, '\tnetwork->times++;\n\tnetwork->last = lx_os_nanoseconds();',
+           '''\tbool new_sweep = network->last < radio->scans.started;
+\tif (new_sweep) network->says_channel = 0;
+\tnetwork->times++;
+\tnetwork->last = lx_os_nanoseconds();''')
+    change(rx, '\tif (signal > network->signal) {', '\tif (new_sweep || signal > network->signal) {')
     change(rx, '\tradio->vif_memory = NULL;',
            '''\tradio->vif_memory = NULL;
 \tbzero(&radio->scans, sizeof(radio->scans));
 \tradio->heard_count = 0;''')
     change(rx, '\tint channels = 0, ret;', '''\tint channels = 0, ret;
-\tbool ordinary = what && !name_length && !quiet && !what->dwell_ms;
-\tbool broad = ordinary && !what->frequency_count;
+\tbool ordinary = what && !what->specific && !name_length && !quiet && !what->dwell_ms;
+\tbool fallback = false;
 \tbool reused = false, cancelled = false;
 \tuint64_t now = lx_os_nanoseconds();''')
-    change(rx, '\t\t\t\trequest->req.channels[request->req.n_channels++] = &has->channels[i];',
-           '''\t\t\t\tenum dodge_scan_action action = dodge_scan_action(&radio->scans,
-\t\t\t\t    has->channels[i].center_freq, (has->channels[i].flags & IEEE80211_CHAN_RADAR) != 0,
-\t\t\t\t    ordinary, broad, radio->joined, radio->joined_at, radio->heard_count != 0, now);
-\t\t\t\tif (action == DODGE_REUSE) reused = true;
-\t\t\t\tif (action == DODGE_VISIT)
-\t\t\t\t\trequest->req.channels[request->req.n_channels++] = &has->channels[i];''')
+    change(rx, '\trequest->req.wiphy = hw->wiphy;', '''\trequest->req.wiphy = hw->wiphy;
+select_channels:
+\trequest->req.n_channels = 0;
+\tstruct dodge_scan_band five = { 0 };''')
+    change(rx, '\t\t\tif (wanted && !(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {',
+           '''\t\t\tif (has->channels[i].flags & IEEE80211_CHAN_DISABLED) continue;
+\t\t\tdodge_scan_note(&five, has->channels[i].center_freq, wanted,
+\t\t\t    (has->channels[i].flags & (IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR)) != 0);
+\t\t\tif (wanted && dodge_scan_channel(has->channels[i].center_freq)) {''')
     change(rx, '\tif (request->req.n_channels == 0) {\n\t\tkfree(request);',
-           '''\tif (request->req.n_channels == 0) {
-\t\tkfree(request);
-\t\tif (reused) {
-\t\t\t/* Give the asynchronous request time to return before SCAN_DONE. */
-\t\t\tlx_pause_ms(25);
-\t\t\tradio->frames = 0;
-\t\t\tlx_tell("dodge: Peach recent results, %u access points\\n", radio->heard_count);
-\t\t\treturn 0;
-\t\t}''')
+           r'''	bool broad = ordinary && dodge_scan_whole_band(&five);
+	unsigned eligible = request->req.n_channels, deferred = 0, selected = 0;
+	lx_os_lock();
+	bool joined = radio->joined, results = radio->heard_count != 0;
+	uint64_t joined_at = radio->joined_at;
+	lx_os_unlock();
+	for (unsigned i = 0; i < eligible; i++) {
+		unsigned mhz = request->req.channels[i]->center_freq;
+		bool slow = mhz >= 5000 &&
+		    (request->req.channels[i]->flags & (IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR)) != 0;
+		if (fallback && !slow) continue;
+		enum dodge_scan_action action = dodge_scan_action(&radio->scans, mhz, slow,
+		    ordinary && !fallback, broad, joined, joined_at, results, now);
+		if (action == DODGE_REUSE) reused = true;
+		if (action == DODGE_SKIP) deferred++;
+		if (action == DODGE_VISIT) request->req.channels[selected++] = request->req.channels[i];
+	}
+	request->req.n_channels = selected;
+	if (broad) {
+		static unsigned reports;
+		if (reports++ < 32)
+			lx_tell("dodge: Peach list eligible %u visit %u deferred %u fallback %u\n",
+			    eligible, selected, deferred, (unsigned)fallback);
+	}
+	if (request->req.n_channels == 0) {
+		kfree(request);
+		if (reused) {
+			/* Give the asynchronous request time to return before SCAN_DONE. */
+			lx_pause_ms(25);
+			radio->frames = 0;
+			lx_tell("dodge: Peach recent results, %u access points\n", radio->heard_count);
+			return 0;
+		}''')
+    change(rx, '\tradio->scan = 1;', '\tradio->scans.started = began;\n\tradio->scan = 1;')
     # A foreground join should not wait for the rest of a 10-second
     # firmware scan. Cancel through ath12k, with neither lock held on entry.
     change(rx, '\t\t\tlx_os_sleep(&radio->scan, 100 * 1000000ull);',
@@ -290,6 +349,22 @@ def patch_scans(src, change):
 \t\t\tif (index) radio->scans.seen[index] = now;
 \t\t}
 \t\tif (broad) radio->scans.last_list = now;
+\t\t/* An empty fast 5 GHz sweep must not hide a passive-only site.
+\t\t * Finish the slow part on this worker, with just one SCAN_DONE.
+\t\t * Never use a 2.4 GHz beacon as evidence of a populated 5 GHz band. */
+\t\tif (deferred && !fallback && !joined) {
+\t\t\tbool populated = false;
+\t\t\tlx_os_lock();
+\t\t\tfor (unsigned i = 0; i < radio->heard_count && !populated; i++)
+\t\t\t\tpopulated = radio->heard[i].frequency >= 5000 &&
+\t\t\t\t    dodge_scan_fresh(now, radio->heard[i].last, 2);
+\t\t\tlx_os_unlock();
+\t\t\tif (!populated && !lx_os_scan_pending_control()) {
+\t\t\t\tfallback = true;
+\t\t\t\treused = false;
+\t\t\t\tgoto select_channels;
+\t\t\t}
+\t\t}
 \t}
 \tkfree(request);
 \tif (cancelled) {

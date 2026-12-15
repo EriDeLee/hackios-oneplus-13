@@ -7,18 +7,25 @@ static struct {
 	uint8_t pmk[32];
 } dodge_eap;
 
-static bool
-dodge_eap_current(void)
+/* All callers hold sta_lock. Sample the stop reason before the worker
+ * consumes a pending leave/join, without recording any account or frames. */
+static const char *
+dodge_eap_stop(void)
 {
-	return dodge_eap.waiting && !dodge_eap.lost && sta_ops && sta_on &&
-	    !asked_leave && !asked_join && !(asked_power && !asked_power_on);
+	if (!dodge_eap.waiting) return "inactive";
+	if (dodge_eap.lost) return "link-lost";
+	if (!sta_ops) return "detached";
+	if (!sta_on || (asked_power && !asked_power_on)) return "powered-off";
+	if (asked_leave) return "leave";
+	if (asked_join) return "replacement";
+	return NULL;
 }
 
 uint64_t
 annibale_sta_eap_generation(void)
 {
 	lck_mtx_lock(&sta_lock);
-	uint64_t generation = dodge_eap_current() ? dodge_eap.generation : 0;
+	uint64_t generation = dodge_eap_stop() ? 0 : dodge_eap.generation;
 	lck_mtx_unlock(&sta_lock);
 	return generation;
 }
@@ -28,7 +35,7 @@ annibale_sta_eap_key(uint64_t generation, const uint8_t *msk)
 {
 	int error = 0;
 	lck_mtx_lock(&sta_lock);
-	if (!dodge_eap_current() || generation != dodge_eap.generation) {
+	if (dodge_eap_stop() || generation != dodge_eap.generation) {
 		error = ENOTCONN;
 	} else if (!msk) {
 		/* A clear before EAP starts is normal. Do not reuse a pending key. */
@@ -48,7 +55,7 @@ annibale_sta_eap_key(uint64_t generation, const uint8_t *msk)
 static int
 dodge_eap_associated(const struct annibale_sta_ops *ops)
 {
-	uint64_t deadline;
+	uint64_t began = mach_absolute_time(), deadline, elapsed;
 	uint8_t pmk[32] = { 0 };
 	int error = 0;
 	clock_interval_to_deadline(90, NSEC_PER_SEC, &deadline);
@@ -56,7 +63,7 @@ dodge_eap_associated(const struct annibale_sta_ops *ops)
 	dodge_eap.generation++;
 	dodge_eap.waiting = true;
 	dodge_eap.ready = false;
-	bool active = dodge_eap_current() && sta_ops == ops;
+	bool active = !dodge_eap_stop() && sta_ops == ops;
 	lck_mtx_unlock(&sta_lock);
 
 	if (active) {
@@ -66,7 +73,7 @@ dodge_eap_associated(const struct annibale_sta_ops *ops)
 		annibale_apple80211_event(ANNIBALE_STA_LINK, 1);
 	}
 	lck_mtx_lock(&sta_lock);
-	while (active && dodge_eap_current() && !dodge_eap.ready && sta_ops == ops) {
+	while (active && !dodge_eap_stop() && !dodge_eap.ready && sta_ops == ops) {
 		if (mach_absolute_time() >= deadline) {
 			error = ETIMEDOUT;
 			break;
@@ -76,7 +83,7 @@ dodge_eap_associated(const struct annibale_sta_ops *ops)
 		 * request stays in order for the station worker after EAP. */
 		if (asked_scans_count && heard_count) {
 			const struct annibale_sta_scan *scan = &asked_scans[asked_scans_head];
-			if (!scan->ssid_length && !scan->passive && !scan->dwell_ms) {
+			if (!scan->specific && !scan->ssid_length && !scan->passive && !scan->dwell_ms) {
 				asked_scans_head = (asked_scans_head + 1) % ASKED_SCANS_MOST;
 				asked_scans_count--;
 				lck_mtx_unlock(&sta_lock);
@@ -88,13 +95,19 @@ dodge_eap_associated(const struct annibale_sta_ops *ops)
 		}
 		(void)lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT, deadline);
 	}
-	if (!active || !dodge_eap_current() || sta_ops != ops) {
+	const char *stop = dodge_eap_stop();
+	if (!stop && sta_ops != ops) stop = "station-changed";
+	if (!stop && !active) stop = "superseded";
+	if (stop) {
 		error = dodge_eap.lost ? ECONNRESET : ECANCELED;
 	}
 	if (!error) memcpy(pmk, dodge_eap.pmk, sizeof(pmk));
 	memset_s(dodge_eap.pmk, sizeof(dodge_eap.pmk), 0, sizeof(dodge_eap.pmk));
 	dodge_eap.waiting = dodge_eap.ready = false;
 	lck_mtx_unlock(&sta_lock);
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+	annibale_wifi_tell("dodge: 802.1X wait ended: %s after %llu ms\n",
+	    stop ? stop : error ? "timeout" : "native-result", (unsigned long long)(elapsed / 1000000));
 	if (!error) error = ops->authorize(pmk);
 	memset_s(pmk, sizeof(pmk), 0, sizeof(pmk));
 	if (error) {
