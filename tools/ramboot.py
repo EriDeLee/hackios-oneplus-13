@@ -435,7 +435,15 @@ def encode_xnup_payload(
         raise ValueError("speaker profile missing from helper; rebuild with --speaker-profile")
     if "dodge_radio=1" in args and b"dodge: Peach config " in kernel and b"qdss_trace_config_v2.cfg" not in helper:
         raise ValueError("Peach v2 needs qdss_trace_config_v2.cfg in the .402 radio helper")
-    if any(arg.startswith("dodge_gestures=") for arg in args) and (
+    if b"org.hakios.dodge.a830-pair.plist" in helper:
+        required = {"rootdev=md0", NATIVE_UI_ARG, "metal=1", "batt_dsp=4", "gpu_recover=1",
+                    "dodge_gestures=1", "dodge_direct=1", "dodge_adaptive_refresh=1", "dodge_surface_hold=1"}
+        if (window != EXTENDED_WINDOW or not required.issubset(args) or not usb or
+                b"org.hakios.dodge.gestures.plist" in helper or b"dodge-offscreen" not in helper or
+                any(a.startswith(("dodge_perf=", "dodge_timing=", "gpu_tl=", "gpu_log=", "xfm_log=",
+                                  "ufs=", "root_apfs=")) for a in args)):
+            raise ValueError("A830 comparison requires the isolated native RAM helper with battery telemetry")
+    elif any(arg.startswith("dodge_gestures=") for arg in args) and (
             "dodge_gestures=1" not in args or not direct or "rootdev=md0" not in args or
             any(arg.startswith(("ufs=", "root_apfs=")) for arg in args) or
             b"org.hakios.dodge.gestures.plist" not in helper):

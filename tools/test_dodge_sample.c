@@ -9,17 +9,17 @@ static uint16_t short_indices[DODGE_ELEMENTS];
 static uint32_t long_indices[DODGE_ELEMENTS], storage[1472 * 3168 * 2 + 2 * DODGE_GUARD];
 
 static int
-geometry(unsigned gen)
+geometry(unsigned gen, bool wide)
 {
-	dodge_mesh(pos, uv, gen ? (void *)long_indices : (void *)short_indices, gen);
+	dodge_mesh(pos, uv, wide ? (void *)long_indices : (void *)short_indices, gen, wide);
 	unsigned lo, hi;
-	dodge_index_range((const uint8_t *)(gen ? (void *)long_indices : (void *)short_indices),
-	                  DODGE_ELEMENTS, gen ? 4 : 2, &lo, &hi);
+	dodge_index_range((const uint8_t *)(wide ? (void *)long_indices : (void *)short_indices),
+	                  DODGE_ELEMENTS, wide ? 4 : 2, &lo, &hi);
 	if (lo || hi != DODGE_VERTICES - 1) return 1;
 	for (unsigned i = 0; i < DODGE_ELEMENTS; i += 3) {
-		const uint32_t a = gen ? long_indices[i] : short_indices[i];
-		const uint32_t b = gen ? long_indices[i + 1] : short_indices[i + 1];
-		const uint32_t c = gen ? long_indices[i + 2] : short_indices[i + 2];
+		const uint32_t a = wide ? long_indices[i] : short_indices[i];
+		const uint32_t b = wide ? long_indices[i + 1] : short_indices[i + 1];
+		const uint32_t c = wide ? long_indices[i + 2] : short_indices[i + 2];
 		unsigned cell = i / 6, start = cell + cell / DODGE_GRID;
 		if ((i % 6 == 0 && (a != start || b != start + 1 || c != start + DODGE_GRID + 1)) ||
 		    (i % 6 != 0 && (a != start + DODGE_GRID + 1 || b != start + 1 || c != a + 1))) return 2;
@@ -104,7 +104,16 @@ sample(struct dodge_image_case image, unsigned gen, unsigned target)
 int main(void)
 {
 	for (unsigned g = 0; g < 2; g++) {
-		int rc = geometry(g);
+		dodge_quad(pos, uv, g);
+		const unsigned corners[] = {0, 1, 2, 2, 1, 3};
+		for (unsigned j = 0; j < 6; j++) {
+			unsigned u = corners[j] % 2, v = corners[j] / 2;
+			if (pos[4*j] != (u ? 1 : -1) || pos[4*j+1] != (v ? 1 : -1) ||
+			    pos[4*j+2] || pos[4*j+3] != 1 || uv[2*j] != (g ^ u) || uv[2*j+1] != v) return 7;
+		}
+		int rc = geometry(g, false);
+		if (rc) return rc;
+		rc = geometry(g, true);
 		if (rc) return rc;
 		dodge_ramp(ramp, g);
 		for (unsigned i = 0; i < 4; i++) {

@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "../userland/dodge_pm4.h"
+#include "../userland/dodge_pm4_trial.h"
 
 static unsigned
 odd(unsigned x)
@@ -31,6 +32,25 @@ rejected(unsigned cap, unsigned start, unsigned count, unsigned width, dodge_ind
 
 int main()
 {
+   /* Missing, skipped and mismatched checks must never authorize a draw.
+    * A match belongs only to the context, size and index width that ran. */
+   for (unsigned shape = 0; shape < DODGE_PAIR_SHAPES; ++shape) {
+      dodge_pm4_trial t = {}, other = {};
+      if (dodge_pair_command(&t, DODGE_PAIR_NATIVE, shape)) return 8;
+      if (!dodge_pair_command(&t, DODGE_PAIR_CHECK, shape) ||
+          dodge_pair_command(&t, DODGE_PAIR_END, shape)) return 9;
+      if (!dodge_pair_command(&t, DODGE_PAIR_CHECK, shape)) return 10;
+      t.result = DODGE_PAIR_CHECK;
+      if (!dodge_pair_command(&t, DODGE_PAIR_END, shape) ||
+          dodge_pair_command(&other, DODGE_PAIR_NATIVE, shape)) return 11;
+      for (unsigned mode = DODGE_PAIR_MESA; mode <= DODGE_PAIR_NATIVE; ++mode) {
+         if (!dodge_pair_command(&t, mode, shape)) return 12;
+         t.result = mode;
+         if (!dodge_pair_command(&t, DODGE_PAIR_END, shape)) return 13;
+      }
+      if (dodge_pair_command(&t, DODGE_PAIR_NATIVE, (shape + 1) % DODGE_PAIR_SHAPES) ||
+          dodge_pair_command(&t, DODGE_PAIR_NATIVE, shape)) return 14;
+   }
    const unsigned widths[] = {0, 2, 4};
    for (unsigned width : widths) {
       for (unsigned i = 0; i < 65536; i++) {

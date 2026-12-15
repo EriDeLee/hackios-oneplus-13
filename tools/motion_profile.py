@@ -18,6 +18,8 @@ PRODUCER = re.compile(r"dodge: producer v1 ((?:\d+ ){7}\d+)\s*$")
 TURN_CPU = re.compile(r"dodge: turn (\d+) at (\d+) cpu1 ((?:\d+ ){5}\d+)(?:\s|$)")
 ICON_COMMIT = re.compile(r"annibalemetal\[iconservicesagent (\d+)\]: tl: cb (\d+) encode (\d+) "
                          r"refresh (\d+) flush (\d+) at (\d+)\s*$")
+COMPOSITOR_GAP = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: compositor gap v1 ((?:\d+ ){8}\d+)\s*$")
+COMMIT_PHASES = ("before_request", "acquire_slot", "record", "enter_commit", "replay", "flush")
 RUN_STATES = ("unavailable", "runnable", "stopped", "waiting", "uninterruptible", "halted")
 
 
@@ -91,6 +93,52 @@ def sampled_turns(samples, span):
         ca = max(lo, min(s["before_ca_us"], hi))
         result.append({**s, "start_relative_us": s["woke_us"] - span.down,
                        "pre_ca_overlap_us": ca - lo, "ca_band_overlap_us": hi - ca})
+    return result
+
+
+def compositor_gaps(lines):
+    """Partition serial completions, allowing the next recording to start early."""
+    rows = {}
+    for line in lines:
+        if "compositor gap v1 " not in line or not (m := COMPOSITOR_GAP.search(line)):
+            continue
+        serial, deferred, prev, *marks = map(int, m[2].split())
+        if (not serial or deferred > 1 or not marks[0] or marks != sorted(marks) or
+                not 0 < prev <= marks[3] or marks[-1] <= prev):
+            raise ValueError("invalid compositor commit timestamps")
+        frames.unique(rows, (int(m[1]), serial), (prev, deferred, marks))
+    ordered = sorted(rows.values())
+    if len({pid for pid, _ in rows}) > 1 or any(a[2][-1] > b[0] for a, b in pairwise(ordered)):
+        raise ValueError("overlapping or restarted compositor")
+    return ordered
+
+
+def commit_overlap(gaps, touch):
+    """Observed portions only. A long gap need not belong to the displayed buffer."""
+    result = []
+    for left, right in pairwise(touch.frames):
+        if right - left < 25000:
+            continue
+        phases = Counter()
+        deferred_ticks = 0
+        for previous, deferred, marks in gaps:
+            lo, hi = max(previous, 24 * left), min(marks[-1], 24 * right)
+            if lo >= hi:
+                continue
+            if deferred:
+                # Shared-event wait and deferral can straddle the second
+                # call to commit. Never label that time as recording.
+                deferred_ticks += hi - lo
+                continue
+            for phase, mark in zip(COMMIT_PHASES, marks, strict=True):
+                stop = min(hi, max(lo, mark))
+                phases[phase] += stop - lo
+                lo = stop
+        if phases or deferred_ticks:
+            result.append({"begin_relative_us": left - touch.down, "interval_us": right - left,
+                           "observed_us": {k: round(v / 24, 3) for k, v in phases.items()},
+                           "deferred_us": round(deferred_ticks / 24, 3),
+                           "unobserved_us": round(right - left - (sum(phases.values()) + deferred_ticks) / 24, 3)})
     return result
 
 
@@ -182,6 +230,7 @@ def motion(lines, sequence, scene, post_us=None):
     first = {r["contact"]: r for r in timing.first_stages(lines, spans)}
     samples = producer_samples(lines)
     cpu = cpu_samples(lines)
+    gaps = compositor_gaps(lines)
     commits = icon_commits(lines)
     icons = list(icon_intervals(*icon_records(lines)))
     actions = []
@@ -197,6 +246,7 @@ def motion(lines, sequence, scene, post_us=None):
             "sampled_main_turns": sampled_turns(samples, span),
             "springboard_thread_windows": thread_windows(cpu, span),
             "icon_service": icon_window(commits, icons, touch, post, span, trace),
+            "long_gap_commits": commit_overlap(gaps, touch),
         }
         if stop is not None:
             entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],

@@ -17,6 +17,22 @@ def tap():
 
 
 class MotionTests(unittest.TestCase):
+    def test_compositor_recording_can_begin_before_previous_commit_finishes(self):
+        def stamp(i, deferred, *marks):
+            ticks = " ".join(str(24 * n) for n in marks)
+            return f"annibalemetal[backboardd 33]: dodge: compositor gap v1 {i} {deferred} {ticks}"
+        a = stamp(10, 0, 998000, 1010000, 1011000, 1015000, 1016000, 1020000, 1025000)
+        b = stamp(11, 0, 1025000, 1013000, 1014000, 1032000, 1034000, 1038000, 1040000)
+        d = stamp(13, 1, 1045000, 1046000, 1047000, 1055000, 1060000, 1062000, 1079000)
+        action, = motion(tap() + [d, b, a, b], 10, "action-settings")["actions"]
+        gap, = action["long_gap_commits"]
+        self.assertEqual(gap["observed_us"], dict(before_request=5000, acquire_slot=1000, record=11000,
+                                                  enter_commit=3000, replay=8000, flush=7000))
+        self.assertEqual((gap["interval_us"], gap["deferred_us"], gap["unobserved_us"]), (65000, 25000, 5000))
+        for bad in (b.replace(" 33]", " 41]"), b.replace("24600000", "24599999"), a.replace(" 10 0 ", " 12 0 ")):
+            with self.assertRaises(ValueError):
+                motion(tap() + [a, bad], 10, "action-settings")
+
     def test_icon_close_overlaps_only_the_idle_part_before_queue(self):
         icon = "annibalemetal[iconservicesagent 88]: "
         commit = icon + "tl: cb 2209 encode 93424 refresh 500 flush 223 at 1120000"

@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_pm4_draw.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -243,8 +246,12 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && github.event.before == '621d41fa784c4f3a0a6b26cc0565112e269ed2cc' &&
+      startsWith(github.event.head_commit.message, 'graphics: run checked A830 draw packets in an isolated Metal comparison')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -289,7 +296,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -377,7 +384,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -396,7 +403,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -780,6 +787,7 @@ jobs:
             /usr/bin/codesign --force --sign - "$dist/dodge-blue"
             /usr/bin/codesign --verify --strict "$dist/dodge-blue" "$dist/dodge-cache"
             grep -aq "WidgetRenderer_Default" "$dist/libannibale-sbmetal-experiment.dylib"
+            grep -aq "dodge-offscreen" "$dist/libannibale-sbmetal-experiment.dylib"
             grep -aq "dodge: turn " "$dist/libannibale-sb26.dylib"
             grep -aq " cpu1 " "$dist/libannibale-sb26.dylib"
             cp "$obj/AnnibaleMetal" "$bundle/"
@@ -794,6 +802,7 @@ jobs:
               grep -aq "rwa_dodge_primary" "$metal"
               grep -aq "rwa_dodge_allocated" "$metal"
               grep -aq "rwa_dodge_icon_expire" "$metal"
+              grep -aq "dodge: compositor gap v1 " "$metal"
               grep -aq "dodge: poster GPU ranges enabled" "$metal"
               grep -aq "dodge: per-commit draw slots enabled" "$metal"
               grep -aq "dodge: AIR variant v2 " "$metal"
@@ -847,6 +856,8 @@ jobs:
             grep -aq 'dodge: cold images v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: icon expiry v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: PM4 shadow v1 ' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: compact fragments 8192 ' "$dist/libannibaleair.dylib"
+            xcrun nm -gU "$dist/libannibaleair.dylib" | grep -E ' T _rwa_dodge_pair_v1$'
             xcrun nm -gU "$dist/libannibaleair.dylib" | grep -E ' T _rwa_dodge_icon_expire$'
             grep -aq 'kern.memorystatus_available_pages' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR access v1 ' "$dist/libannibaleair.dylib"
@@ -910,7 +921,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -919,7 +930,7 @@ jobs:
       - name: Replay frame timing and endurance cases
         if: matrix.part == 'kernel' || matrix.part == 'display-audio'
         working-directory: repo/tools
-        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile
+        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile test_pm4_pair
 
       - name: Check A830 pixel oracles and cross-build the standalone Metal reference
         if: matrix.part == 'kernel'
@@ -939,13 +950,16 @@ jobs:
           grep -aq 'a830: E0 memory before ' dodge-offscreen
           grep -aq 'a830: E0 restored ' dodge-offscreen
           grep -aq 'a830: E1 sampling, blend, masks and mesh passed' dodge-offscreen
+          grep -aq 'a830-pair v1 case ' dodge-offscreen
+          grep -aq 'rwa_dodge_pair_v1' dodge-offscreen
+          grep -aq -- '--wait-pair' dodge-offscreen
           grep -aq 'texturedFragment2DFloat' dodge-offscreen
           grep -aq 'Adreno (TM) 830' dodge-offscreen
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: matrix.part == 'kernel'
         with:
-          name: dodge-offscreen-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-offscreen-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dodge-offscreen
           if-no-files-found: error
           retention-days: 7
@@ -954,7 +968,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

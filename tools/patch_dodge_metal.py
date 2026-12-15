@@ -366,6 +366,61 @@ dodge_serial(const char *name)
            '\t\t\tif (sync && sample)\n\t\t\t\t[self thumbWork:work index:work_index after:NO];')
 
 
+def compositor_gaps(driver: Path):
+    """Bracket backboardd's long inter-commit gaps without waiting on the GPU."""
+    diag = driver / "annibalemetal_diag.inc"
+    command = driver / "annibalemetal_commandbuffer.inc"
+    submit = driver / "annibalemetal_commandbuffer_submit.inc"
+    change(diag, "static bool dodge_poster_trace, dodge_draw_reuse;",
+           "static bool dodge_poster_trace, dodge_draw_reuse, dodge_commit_clock;")
+    anchor = '\tif (!strcmp(self, "backboardd")) {\n\t\tchar flags[1024] = {0};'
+    change(diag, anchor, anchor + """
+		const char *passes = getenv("ANNIBALE_PASS_TIMES");
+		dodge_commit_clock = passes && !strcmp(passes, "1");""")
+    change(command, "\tunsigned _phase;", "\tunsigned _phase;\n\tuint64_t _dodgeAsked, _dodgeObtained;")
+    anchor = "\tself = [super initWithQueue:queue retainedReferences:YES synchronousDebugMode:NO];"
+    change(command, anchor, "\tuint64_t asked = dodge_commit_clock ? mach_absolute_time() : 0;\n" + anchor)
+    change(command, "\t_queue = [queue retain];", """	if (asked) {
+		_dodgeAsked = asked;
+		_dodgeObtained = mach_absolute_time();
+	}
+	_queue = [queue retain];""")
+    change(submit, "\tuint64_t prev_started = commit_started;", """	uint64_t prev_started = commit_started;
+	uint64_t dodge_locked = dodge_commit_clock && !prev_started ? mach_absolute_time() : 0;
+	uint64_t dodge_encoded = 0, dodge_previous = 0, dodge_finished = 0;
+	uint64_t dodge_asked = 0, dodge_obtained = 0;""")
+    change(submit, "\tencode_us = rw_ticks_us(mach_absolute_time() - started);",
+           """	dodge_encoded = mach_absolute_time();
+	encode_us = rw_ticks_us(dodge_encoded - started);""")
+    anchor = "\trw_timing_commit(commit_count, encode_us, refresh_us, flush_us);"
+    change(submit, anchor, """	/* Serialized, outer commits only. Record both ends of the slot
+	 * acquisition and retain the original recording interval. */
+	if (dodge_locked) {
+		static uint64_t last_finished;
+		static unsigned reports;
+		uint64_t now = mach_absolute_time();
+		if (last_finished && now > last_finished && _dodgeAsked && reports < 2048 &&
+		    (rw_ticks_us(now - last_finished) >= 25000 || rw_ticks_us(now - started) >= 8000)) {
+			dodge_previous = last_finished;
+			dodge_finished = now;
+			dodge_asked = _dodgeAsked;
+			dodge_obtained = _dodgeObtained;
+			reports++;
+		}
+		last_finished = now;
+	}
+""" + anchor)
+    anchor = "\t[self annibaleCompleteLater:this_commit fence:submission_fence];"
+    change(submit, anchor, anchor + r'''
+	if (dodge_finished) {
+		rw_print("dodge: compositor gap v1 %u %u %llu %llu %llu %llu %llu %llu %llu\n",
+		    this_commit, (unsigned)on_defer_q, (unsigned long long)dodge_previous,
+		    (unsigned long long)dodge_asked, (unsigned long long)dodge_obtained,
+		    (unsigned long long)started, (unsigned long long)dodge_locked,
+		    (unsigned long long)dodge_encoded, (unsigned long long)dodge_finished);
+	}''')
+
+
 def draw_scratch(driver: Path):
     """Reduce repeated table initialization under the serial Metal commit lock."""
     command = driver / "annibalemetal_commandbuffer.inc"
@@ -936,6 +991,29 @@ def patch_air(air: Path):
     fold_initial_clear(air)
     patch_dodge_memory.patch_air(air, change)
     patch_dodge_icons.patch_air(air, change)
+    anchor = "const char *\nrwa_device_name(struct rwa_device *device)"
+    change(air / "air_metal.c", anchor, """/* Dedicated test context only. Commands carry a shape and a mode,
+ * never a resource, GPU address or command stream from the caller. */
+#ifdef GALLIUM_FREEDRENO
+unsigned fd_dodge_pair_control(struct pipe_context *, unsigned, unsigned);
+#endif
+__attribute__((visibility("default")))
+unsigned rwa_dodge_pair_v1(struct rwa_device *device, unsigned mode, unsigned shape);
+
+unsigned
+rwa_dodge_pair_v1(struct rwa_device *device, unsigned mode, unsigned shape)
+{
+#ifdef GALLIUM_FREEDRENO
+   RWA_LOCKED;
+   const char *client = getprogname(), *trial = getenv("DODGE_OFFSCREEN");
+   if (device && !device->software && client && !strcmp(client, "dodge-offscreen") &&
+       trial && !strcmp(trial, "pair-v1"))
+      return fd_dodge_pair_control(device->pipe, mode, shape);
+#endif
+   return 0;
+}
+
+""" + anchor)
     bind = air / "air_metal_bind.inc"
     draw = air / "air_metal_render_draw.inc"
     compute = air / "air_metal_dispatch.inc"
@@ -1382,6 +1460,7 @@ def patch(driver: Path) -> None:
     compact_work(driver)
     draw_scratch(driver)
     patch_dodge_icons.patch_driver(driver, change)
+    compositor_gaps(driver)
 
 
 if __name__ == "__main__":

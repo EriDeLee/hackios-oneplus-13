@@ -314,6 +314,25 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertEqual(profiled.replace(b" xfm_log=1", b""), timed)
         self.assertNotIn(b"touch_lat=", profiled)
 
+    def test_pair_replaces_input_and_rejects_timing_or_another_trial(self):
+        self.kernel.write_bytes(b"\0".join((
+            ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
+            ramboot.DOUBLE_BUFFER_MARKER, ramboot.FRAME_SOURCE_MARKER, *ramboot.ADAPTIVE_REFRESH_MARKERS,
+            *ramboot.DIRECT_MARKERS, b"dodge: no memory for signature blob", b"GPU recovery completed; submissions resumed",
+            ramboot.BATTERY_MARKER, b"dodge: shown ", b"dodge_timing", *ramboot.PERF_MARKERS)))
+        pair = b"org.hakios.dodge.a830-pair.plist\0dodge-offscreen"
+        self.root.write_bytes(pair)
+        opts = ("adaptive-display", 16, "--adaptive-refresh", "--direct-display", "--gpu-max-mhz", "1100")
+        self.assertEqual(self.build(*opts, "--gesture-test", "--battery-dsp")[b"ramdisk"], pair)
+        for extra in ((), ("--gesture-test",), ("--battery-dsp",),
+                      ("--gesture-test", "--battery-dsp", "--gesture-timing"),
+                      ("--gesture-test", "--battery-dsp", "--motion-profile", "--perf-trial", "foreground")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "A830 comparison"):
+                self.build(*opts, *extra)
+        self.root.write_bytes(pair + b"\0org.hakios.dodge.gestures.plist")
+        with self.assertRaisesRegex(ValueError, "A830 comparison"):
+            self.build(*opts, "--gesture-test", "--battery-dsp")
+
     def test_isolated_performance_trials_and_battery_constraint(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
                    ramboot.DOUBLE_BUFFER_MARKER, ramboot.FRAME_SOURCE_MARKER, *ramboot.ADAPTIVE_REFRESH_MARKERS,

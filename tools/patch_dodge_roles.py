@@ -76,8 +76,24 @@ fd_dodge_pass(struct fd_submit *submit, unsigned tag, unsigned draws, const stru
 
 struct fd_submit *
 fd_submit_ref(""")
+    trial = roles.with_name("dodge_pm4_trial.h")
+    change(fd / "freedreno_context.h", "struct fd_vertex_stateobj;",
+           trial.read_text("utf-8") + "\nstruct fd_vertex_stateobj;")
     change(fd / "freedreno_context.h", "   uint32_t submit_count;",
-           "   uint32_t submit_count;\n   unsigned dodge_surface_profile;")
+           "   uint32_t submit_count;\n   unsigned dodge_surface_profile;\n   struct dodge_pm4_trial dodge_pair;")
+    anchor = "unsigned fd_dodge_icon_screen(struct pipe_screen *screen);"
+    change(fd / "freedreno_resource.c", anchor, """unsigned fd_dodge_pair_control(struct pipe_context *, unsigned, unsigned);
+unsigned
+fd_dodge_pair_control(struct pipe_context *pipe, unsigned mode, unsigned shape)
+{
+   if (!pipe || !pipe->screen || pipe->screen->resource_get_param != fd_resource_get_param) return 0;
+   struct fd_context *ctx = fd_context(pipe);
+   if (ctx->screen != fd_screen(pipe->screen) || ctx->screen->gen != 8 || !ctx->screen->dev_id ||
+       ctx->screen->dev_id->chip_id != 0x44050001ull) return 0;
+   return dodge_pair_command(&ctx->dodge_pair, mode, shape);
+}
+
+""" + anchor)
     change(fd / "a6xx/fd6_texture.cc", '   const char *profile = getenv("DODGE_VIEW_STATS");',
            """   const char *passes = getenv("ANNIBALE_PASS_TIMES");
    const char *client = CHIP == A8XX && passes && !strcmp(passes, "1") ? getprogname() : NULL;
@@ -118,35 +134,22 @@ fd_submit_ref(""")
            "static uint64_t dodge_poster_serial;\n\nenum draw_type {")
     # Compare the words actually emitted by the finished fd_pkt7. Read
     # the current segment only, after any grow, before streamout writes.
-    pm4 = Path(__file__).resolve().parents[1] / "userland/dodge_pm4.h"
+    pm4 = roles.with_name("dodge_pm4.h")
     anchor = "static void\nfixup_draw_state("
-    change(fd / "a6xx/fd6_draw.cc", anchor, pm4.read_text("utf-8") + r"""
-static unsigned
-dodge_pm4_check(const struct fd_ringbuffer *ring, const struct pipe_draw_info *info,
-                const struct pipe_draw_start_count_bias *draw, unsigned offset, bool indexed)
-{
-   if (info->mode != MESA_PRIM_TRIANGLES || info->instance_count != 1 ||
-       info->start_instance || info->primitive_restart || indexed != !!info->index_size)
-      return 0;
-   struct dodge_index_span span = {};
-   if (indexed) {
-      if (info->has_user_indices || !info->index.resource) return 0;
-      struct fd_bo *bo = fd_resource(info->index.resource)->bo;
-      if (!bo) return 0;
-      span = {bo->iova, bo->size, info->index.resource->width0, offset};
-   } else if (offset) {
-      return 0;
-   }
-   uint32_t scratch[8];
-   unsigned words = dodge_pm4_triangles(scratch, 8, draw->start, draw->count, info->index_size, span);
-   if (!words) return 0;
-   if (!ring || !ring->start || !ring->cur || !ring->end || ring->cur < ring->start ||
-       ring->cur > ring->end || (size_t)(ring->cur - ring->start) < words) return 3;
-   return memcmp(scratch, ring->cur - words, words * sizeof(uint32_t)) ? 2 : 1;
-}
-
-""" + anchor)
-    after_draw = '''         draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
+    change(fd / "a6xx/fd6_draw.cc", anchor, pm4.read_text("utf-8") + "\n" +
+           pm4.with_name("dodge_pm4_draw.inc").read_text("utf-8") + "\n" + anchor)
+    direct = "         draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);"
+    change(fd / "a6xx/fd6_draw.cc", direct, """         if (CHIP == A8XX && unlikely(ctx->dodge_pair.mode)) {
+            bool allowed = PIPELINE == NO_TESS_GS && !ctx->prog.gs && !emit.prog->stream_output &&
+                           num_draws == 1 && !indirect && !ctx->last.index_start &&
+                           !ctx->last.instance_start && ctx->last.primitive_restart == !!info->index_size &&
+                           ctx->last.restart_index == (info->index_size == 2 ? 0xffffu : 0xffffffffu);
+            dodge_pair_draw<DRAW>(&ctx->dodge_pair, ctx->batch, cs, &draw0, info, draws, index_offset, allowed);
+         } else {
+            draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
+         }""")
+    after_draw = '''            draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
+         }
          ended = fd_draw_stamp_take();
          fd_draw_seg_say("emit", &began, &ended);
       }'''

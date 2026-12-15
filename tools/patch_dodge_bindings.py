@@ -8,13 +8,22 @@ def patch(air: Path, change):
     compute = air / "air_metal_dispatch.inc"
     helper = Path(__file__).resolve().parents[1] / "userland/dodge_bindings.inc"
     anchor = "/*\n * Everything a stage declares has to be bound"
-    change(bind, anchor, helper.read_text("utf-8") + "\n" + anchor)
+    fragment = helper.with_name("dodge_fragment.inc")
+    change(bind, anchor, helper.read_text("utf-8") + "\n" + fragment.read_text("utf-8") + "\n" + anchor)
+    change(air / "air_metal_reflect_vertex.inc", "struct rwa_render {",
+           "struct rwa_render {\n   struct dodge_fragment_layout dodge_fragment;")
+    change(air / "air_metal_render_create.inc", "   if (info)\n      *info = out;\n   return render;",
+           """   if (device->dodge_window_server && device->ubo_offset_align == 64 && !render->filter_count)
+      render->dodge_fragment = dodge_fragment_layout(&render->finfo);
+   if (info)
+      *info = out;
+   return render;""")
     change(bind, "check_bindings(const struct air_shader_info *info,",
-           "check_bindings(struct dodge_stage *stage, const struct air_shader_info *info,")
+           "check_bindings(struct dodge_stage *stage, bool fragment, const struct air_shader_info *info,")
     change(bind, "      bool member = r->argbuf_set != ~0u;",
            """      bool member = r->argbuf_set != ~0u;
       if (stage) {
-         if (member || r->kind != AIR_RESOURCE_CONSTANT_BUFFER) stage->direct = false;
+         if (member || (!fragment && r->kind != AIR_RESOURCE_CONSTANT_BUFFER)) stage->direct = false;
          if (member && r->kind == AIR_RESOURCE_TEXTURE) stage->planes = true;
       }""")
     change(bind, "            if (unbound && r->kind == AIR_RESOURCE_DEVICE_BUFFER",
@@ -30,15 +39,22 @@ def patch(air: Path, change):
            """         const struct rwa_texture *t = member ? mtexture : bindings->textures[r->index];
          if (stage && !stored && !member && t->chroma) stage->planes = true;""")
     change(compute, "   if (check_bindings(&compute->info,",
-           "   if (check_bindings(NULL, &compute->info,")
+           "   if (check_bindings(NULL, false, &compute->info,")
     change(draw, "   if (check_bindings(&render->finfo,", """   struct dodge_stage fs, vs;
-   fs.planes = vs.planes = fs.direct = false;
-   vs.count = 0;
+   fs.planes = vs.planes = false;
+   fs.count = vs.count = 0;
+   fs.direct = render->dodge_fragment.valid && !began;
    vs.direct = !device->software && !began && device->ubo_offset_align == 64 &&
                !render->generated_vertex && !render->vinfo.const_win_size &&
                render->vinfo.num_resources <= ARRAY_SIZE(vs.cb);
-   if (check_bindings(&fs, &render->finfo,""")
-    change(draw, "      if (check_bindings(&render->vinfo,", "      if (check_bindings(&vs, &render->vinfo,")
+   if (check_bindings(&fs, true, &render->finfo,""")
+    change(draw, "      if (check_bindings(&render->vinfo,", "      if (check_bindings(&vs, false, &render->vinfo,")
+    change(draw, "   if (bind_stage(device, MESA_SHADER_FRAGMENT,",
+           """   int compact = fs.direct && !fs.planes ?
+      dodge_bind_fragment(device, &fs, render->dodge_fragment, &draw->fragment,
+                          render->frag_compare_sampler[0], why, why_size) : 0;
+   if (compact < 0) goto unbind;
+   if (!compact && bind_stage(device, MESA_SHADER_FRAGMENT,""")
     # A direct non-planar texture needs neither the UV-slot search nor the
     # RGB2P preparation walk. Resolve indirect textures afresh as before.
     change(draw, "   struct rwa_yuv_key fyuv, vyuv = { 0 };", "   struct rwa_yuv_key fyuv = { 0 }, vyuv = { 0 };")
@@ -60,12 +76,17 @@ def patch(air: Path, change):
        bind_stage(device, MESA_SHADER_VERTEX,""")
     change(air / "air_metal_resource_private.h", "   struct dodge_access *dodge_access;",
            """   struct dodge_access *dodge_access;
-   unsigned dodge_draws, dodge_vertex, dodge_direct, dodge_plain;""")
+   unsigned dodge_draws, dodge_vertex, dodge_direct, dodge_plain, dodge_compact, dodge_compact_tex;""")
     change(draw, "      if (fragment_cso != render->fs_cso) plan->incomplete = true;",
-           r"""      device->dodge_vertex += !render->generated_vertex;
+           r"""      device->dodge_compact += compact > 0;
+      device->dodge_compact_tex += compact > 0 && render->dodge_fragment.views;
+      device->dodge_vertex += !render->generated_vertex;
       device->dodge_direct += vs.direct;
       device->dodge_plain += !fs.planes && !vs.planes;
       if (++device->dodge_draws == 8192) {
+         printf("dodge: compact fragments 8192 bound %u sampled %u\n",
+                device->dodge_compact, device->dodge_compact_tex);
+         device->dodge_compact = device->dodge_compact_tex = 0;
          printf("dodge: AIR stages 8192 vertex %u direct %u plain %u\n",
                 device->dodge_vertex, device->dodge_direct, device->dodge_plain);
          device->dodge_draws = device->dodge_vertex = device->dodge_direct = device->dodge_plain = 0;

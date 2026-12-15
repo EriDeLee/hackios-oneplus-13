@@ -13,6 +13,15 @@ TALLY = "[backboardd 33] annibaledrm[33]: calls in 4002 ms, selector:calls/us 0x
 
 
 class DriverTests(unittest.TestCase):
+    def test_only_complete_window_server_fragment_groups_count(self):
+        line = BB + "compact fragments 8192 bound 5200 sampled 4200"
+        data = report([line, line, line[:-5]])
+        self.assertEqual(data["fragment_bindings"], {"draws": 16384, "compact": 10400, "with_texture": 8400})
+        self.assertEqual(data["incomplete_lines"], {"driver": 1})
+        for bad in (line.replace(BB, WP), line.replace("5200", "4100"), line.replace("5200", "8193")):
+            with self.assertRaises(ValueError):
+                report([bad])
+
     def test_packet_uses_the_exact_poster_sample(self):
         match = WP + "PM4 shadow v1 1 2 21600 1"
         different = WP + "PM4 shadow v1 509 2 21600 2"

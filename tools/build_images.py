@@ -1716,6 +1716,7 @@ def build_helper_vtree(
     ir3_seed: Path | None = None,
     offscreen_reference: Path | None = None,
     icon_expiry: str | None = None,
+    offscreen_pair: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1744,6 +1745,9 @@ def build_helper_vtree(
         raise ValueError("display/audio requires on-demand jobs")
     if profile_gpu_passes and not gesture_test:
         raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
+    if offscreen_pair and (not offscreen_reference or not gesture_test or profile_gpu_passes or
+                           icon_expiry or ir3_seed or collect_ir3 or collect_ui_pipelines or record_air_variants):
+        raise ValueError("the A830 pair needs a separate gesture helper and offscreen reference outside profiling")
     if icon_expiry is not None:
         if not gesture_test or icon_expiry not in ("observe", "idle") or (icon_expiry == "observe" and not profile_gpu_passes):
             raise ValueError("icon expiry requires a gesture helper; observe also requires GPU pass diagnostics")
@@ -1762,8 +1766,12 @@ def build_helper_vtree(
         if (executable[:16] != struct.pack("<4I", 0xfeedfacf, 0x0100000c, 0x80000002, 2) or
                 any(tag not in executable for tag in markers)):
             raise ValueError("expected the arm64e A830 E0/E1 reference executable")
-        # Stage exactly the inspected bytes. It is a standalone program,
-        # never a launchd job or a command executed at boot.
+        if offscreen_pair:
+            if (not all(tag in executable for tag in (b"--wait-pair", b"a830-pair v1 case ", b"rwa_dodge_pair_v1")) or
+                    b"rwa_dodge_pair_v1" not in (userland_dist / "libannibaleair.dylib").read_bytes() or
+                    b"dodge-offscreen\0" not in (userland_dist / METAL_COMPAT_LIB).read_bytes()):
+                raise ValueError("A830 pair requires matching comparison, AIR and Metal registration artifacts")
+        # Staging alone never enables the one-shot mailbox.
         v_put_bytes(root, "bin/dodge-offscreen", executable, mode=0o755)
     if collect_ui_pipelines and not gesture_test:
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
@@ -2123,7 +2131,15 @@ def build_helper_vtree(
             if not program_present(path):
                 raise ValueError(f"missing iOS Wi-Fi service: {path}")
     cache_tool = userland_dist / "dodge-cache"
-    if gesture_test:
+    if offscreen_pair:
+        label = "org.hakios.dodge.a830-pair"
+        job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-offscreen", "--wait-pair"],
+               "RunAtLoad": True, "UserName": "mobile", "ProcessType": "Interactive",
+               "EnvironmentVariables": {"RWA_PACKED16": "1", "ANNIBALE_SB_METAL": "1", "DODGE_OFFSCREEN": "pair-v1"},
+               "StandardErrorPath": "/dev/console", "StandardOutPath": "/dev/console"}
+        job_dicts[label + ".plist"] = job
+        v_put_bytes(root, f"LaunchDaemons/{label}.plist", plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+    elif gesture_test:
         tool = audio / "dodge-gestures"
         data = tool.read_bytes()
         if (data[:16] != struct.pack("<4I", 0xfeedfacf, 0x0100000c, 0x80000002, 2) or
@@ -2145,7 +2161,7 @@ def build_helper_vtree(
         raise ValueError("IR3 export needs a matching dodge-cache helper")
     # A replay boot has the complete UI packet already. Do not relaunch
     # the background exporter every minute unless explicitly training.
-    if cache_tool.is_file() and (len(seeds) <= 1 or collect_ui_pipelines or collect_ir3):
+    if not offscreen_pair and cache_tool.is_file() and (len(seeds) <= 1 or collect_ui_pipelines or collect_ir3):
         v_put_host_file(root, "bin/dodge-cache", cache_tool, mode=0o755)
         label = "org.hakios.dodge.pipeline-cache"
         job = {"Label": label, "ProgramArguments": ["/annibale/bin/dodge-cache"], "StartInterval": 60,
@@ -2215,6 +2231,8 @@ def main() -> int:
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--offscreen-reference", type=Path,
                     help="Stage the standalone dodge-offscreen E0/E1 executable in a diagnostic gesture helper")
+    ap.add_argument("--offscreen-pair", action="store_true",
+                    help="Replace gesture input with one host-requested A830 offscreen comparison")
     ap.add_argument("--profile-gpu-passes", action="store_true",
                     help="Measure compositor GPU pass durations in a diagnostic gesture test")
     ap.add_argument("--icon-expiry", choices=("observe", "idle"),
@@ -2231,6 +2249,9 @@ def main() -> int:
         ap.error("--main-camera-module belongs to the helper")
     if args.profile_gpu_passes and not args.gesture_test:
         ap.error("--profile-gpu-passes requires --gesture-test")
+    if args.offscreen_pair and (not args.offscreen_reference or args.target == "system" or args.ir3_seed or
+                                args.icon_expiry or args.profile_gpu_passes):
+        ap.error("--offscreen-pair needs its own --offscreen-reference helper outside profiling")
     if args.icon_expiry and (not args.gesture_test or args.target == "system" or
                              (args.icon_expiry == "observe" and not args.profile_gpu_passes)):
         ap.error("--icon-expiry requires a gesture helper; observe requires --profile-gpu-passes")
@@ -2284,7 +2305,7 @@ def main() -> int:
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed,
-                offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry,
+                offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry, offscreen_pair=args.offscreen_pair,
             )
             write_apfs_from_vtree(
                 mkapfs,

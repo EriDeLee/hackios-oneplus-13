@@ -25,6 +25,7 @@ STAGE = re.compile(
 STAGE_KEYS = ("width", "height", "elements", "instructions", "nops", "preamble", "regs",
               "wave", "texture", "sfu", "ss_estimate", "sy_estimate")
 BIND = re.compile(r"AIR stages 8192 vertex (\d+) direct (\d+) plain (\d+)")
+FRAGMENTS = re.compile(r"compact fragments 8192 bound (\d+) sampled (\d+)")
 LAYOUT = re.compile(
     r"AIR native 8192 masked (\d+) shader (\d+) eligible (\d+) bound (\d+) initialized (\d+) "
     r"fp16 (\d+) imported (\d+) views (\d+)")
@@ -209,7 +210,7 @@ def icon_stats(draws, expiry):
 def report(lines):
     schedule, drm = defaultdict(Counter), defaultdict(dict)
     loop_trials = []
-    mesh, bind, layout = Counter(), Counter(), Counter()
+    mesh, bind, layout, fragments = Counter(), Counter(), Counter(), Counter()
     samples, queries, trims, retries = {}, {}, {}, Counter()
     packets, draws, expiry = {}, {}, {}
     partial = Counter()
@@ -249,6 +250,11 @@ def report(lines):
             if client != COMPOSITOR or not direct <= vertex <= 8192 or plain > 8192:
                 raise ValueError("inconsistent AIR binding group")
             bind.update(draws=8192, vertex=vertex, direct=direct, plain=plain)
+        elif m := FRAGMENTS.fullmatch(body):
+            bound, sampled = map(int, m.groups())
+            if client != COMPOSITOR or not sampled <= bound <= 8192:
+                raise ValueError("inconsistent compositor fragment bindings")
+            fragments.update(draws=8192, compact=bound, with_texture=sampled)
         elif m := LAYOUT.fullmatch(body):
             masked, shader, eligible, bound, initialized, fp16, imported, views = map(int, m.groups())
             if (client != COMPOSITOR or not bound <= eligible <= shader <= masked <= 8192 or
@@ -275,7 +281,7 @@ def report(lines):
                 raise ValueError("inconsistent cold image report")
             unique(trims, (pid, seq), (pages, seen, idle, cold, count, kib, us))
         elif body.startswith(("IR3 schedule ", "IR3 loop ", "PM4 shadow ",
-                              "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
+                              "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ", "compact fragments ",
                               "Metal memory queries ", "surface close retries ", "cold images v1 ")):
             partial["driver"] += 1
     if mesh:
@@ -296,6 +302,7 @@ def report(lines):
         "poster_stage_shapes": [dict(zip(STAGE_KEYS, shape, strict=True), **counts)
                                 for shape, counts in sorted(groups.items())],
         "compositor_bindings": dict(bind) or None,
+        "fragment_bindings": dict(fragments) or None,
         "native_two_target_draws": dict(layout) or None,
         "compositor_memory": {"query_milestone": max(seq for _, seq in queries),
                               "max_sampled_active_kib": max(queries.values())} if queries else None,

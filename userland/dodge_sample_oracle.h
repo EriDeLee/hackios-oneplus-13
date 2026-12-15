@@ -11,6 +11,18 @@
 enum { DODGE_GRID = 60, DODGE_VERTICES = 61 * 61, DODGE_ELEMENTS = 6 * 60 * 60 };
 
 static inline void
+dodge_quad(float *pos, float *uv, unsigned gen)
+{
+	const unsigned order[] = {0, 1, 2, 2, 1, 3};
+	for (unsigned i = 0; i < 6; i++) {
+		float u = order[i] & 1, v = order[i] >> 1;
+		*pos++ = 2 * u - 1; *pos++ = 2 * v - 1;
+		*pos++ = 0; *pos++ = 1;
+		*uv++ = gen ? 1 - u : u; *uv++ = v;
+	}
+}
+
+static inline void
 dodge_ramp(float *texels, unsigned gen)
 {
 	for (unsigned y = 0; y < 8; y++) {
@@ -24,7 +36,7 @@ dodge_ramp(float *texels, unsigned gen)
 }
 
 static inline void
-dodge_mesh(float *pos, float *uv, void *indices, unsigned gen)
+dodge_mesh(float *pos, float *uv, void *indices, unsigned gen, bool wide)
 {
 	for (unsigned y = 0; y <= DODGE_GRID; y++) {
 		for (unsigned x = 0; x <= DODGE_GRID; x++) {
@@ -40,7 +52,7 @@ dodge_mesh(float *pos, float *uv, void *indices, unsigned gen)
 			unsigned a = y * (DODGE_GRID + 1) + x, c = a + DODGE_GRID + 1;
 			unsigned cell[] = {a, a + 1, c, c, a + 1, c + 1};
 			for (unsigned i = 0; i < 6; i++, n++) {
-				if (gen) ((uint32_t *)indices)[n] = cell[i];
+				if (wide) ((uint32_t *)indices)[n] = cell[i];
 				else ((uint16_t *)indices)[n] = (uint16_t)cell[i];
 			}
 		}

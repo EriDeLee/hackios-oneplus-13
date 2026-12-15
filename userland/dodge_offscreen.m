@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #include "dodge_offscreen.h"
 #include "dodge_sample.inc"
 
@@ -114,22 +116,21 @@ allocations(id<MTLDevice> device)
 	}
 }
 
-int
-main(int argc, const char *argv[])
+static int
+reference(BOOL memory, BOOL sampling, struct dodge_pair *pair)
 {
 	@autoreleasepool {
-		BOOL sampling = argc == 2 && !strcmp(argv[1], "--render");
-		if (argc > 2 || (argc == 2 && !sampling && strcmp(argv[1], "--memory"))) return 1;
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (!native_device(device)) return 2;
 		id<MTLCommandQueue> queue = [device newCommandQueue];
 		if (!queue) return 3;
-		if (sampling) return sample_reference(device, queue);
+		if (sampling) return sample_reference(device, queue, NULL);
 		id<MTLTexture> patch = texture(device, DODGE_PATCH, DODGE_PATCH);
 		if (!patch) return 3;
-		if (argc == 2 && !allocations(device)) return 7;
+		if (memory && !allocations(device)) return 7;
 		for (unsigned i = 0; i < sizeof(dodge_images) / sizeof(dodge_images[0]); i++) {
 			@autoreleasepool {
+				if (pair && !pair->active(pair->sequence)) return 8;
 				struct dodge_image_case image = dodge_images[i];
 				id<MTLTexture> output = texture(device, image.width, image.height);
 				if (!output) return 4;
@@ -141,7 +142,107 @@ main(int argc, const char *argv[])
 				if (!ok) return 6;
 			}
 		}
+		puts("a830: E0 readback passed");
+		if (pair) {
+			void *air = dlopen("/annibale/lib/libannibaleair.dylib", RTLD_NOW | RTLD_NOLOAD);
+			if (!air) return 9;
+			pair->device = [(id<DodgeBackend>)device mesaDevice];
+			pair->control = dlsym(air, "rwa_dodge_pair_v1");
+			int result = pair->control ? sample_reference(device, queue, pair) : 9;
+			dlclose(air);
+			return result;
+		}
 	}
-	puts("a830: E0 readback passed");
 	return 0;
+}
+
+/* This one-shot job replaces gesture input only in a separate RAM helper.
+ * It does not open a GPU device until a fresh, fixed mailbox command. */
+static uint64_t pair_deadline;
+
+static bool
+record(const char *line)
+{
+	return sysctlbyname("kern.annibale.say", NULL, NULL, (void *)line, strlen(line) + 1) == 0;
+}
+
+static bool
+read_command(unsigned long long *seq, bool *requested)
+{
+	char text[160] = {0}, *end = NULL;
+	size_t size = sizeof(text);
+	if (sysctlbyname("kern.annibale.cmd", text, &size, NULL, 0) || size < 3 ||
+	    size > sizeof(text) || text[size-1] || strlen(text) + 1 != size ||
+	    text[0] < '0' || text[0] > '9') return false;
+	*seq = strtoull(text, &end, 10);
+	if (*seq > UINT32_MAX || *end != ' ') return false;
+	*requested = !strcmp(end, " dodge-test a830-pair");
+	return true;
+}
+
+static bool
+active(unsigned long long expected)
+{
+	unsigned long long seq;
+	bool requested;
+	return mach_absolute_time() < pair_deadline && read_command(&seq, &requested) &&
+	    seq == expected && requested;
+}
+
+static int
+wait_pair(void)
+{
+	const char *mode = getenv("DODGE_OFFSCREEN");
+	char args[1024] = {0};
+	size_t size = sizeof(args);
+	mach_timebase_info_data_t clock;
+	if (!mode || strcmp(mode, "pair-v1") || !getprogname() || strcmp(getprogname(), "dodge-offscreen") ||
+	    sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size >= sizeof(args) ||
+	    mach_timebase_info(&clock) != KERN_SUCCESS || !clock.denom ||
+	    (uint64_t)clock.numer * 24 != 1000ull * clock.denom) return 21;
+	const char *required[] = {"rootdev=md0", "dodge_gestures=1", "dodge_direct=1", "dodge_ui_scale=4",
+	    "dodge_surface_hold=1", "dodge_adaptive_refresh=1", "batt_dsp=4", "metal=1", "gpu_recover=1"};
+	unsigned mask = 0;
+	char *rest = NULL;
+	for (char *v = strtok_r(args, " ", &rest); v; v = strtok_r(NULL, " ", &rest)) {
+		if (!strncmp(v, "root_apfs=", 10) || !strncmp(v, "ufs=", 4) || !strncmp(v, "dodge_perf=", 11) ||
+		    !strncmp(v, "xfm_log=", 8) || !strncmp(v, "dodge_timing=", 13)) return 21;
+		for (unsigned i = 0; i < sizeof(required) / sizeof(*required); i++)
+			if (!strcmp(v, required[i])) mask |= 1u << i;
+	}
+	if (mask != (1u << (sizeof(required) / sizeof(*required))) - 1) return 21;
+	unsigned long long initial, seq;
+	bool requested;
+	if (!read_command(&initial, &requested) || initial || requested) return 22;
+	pair_deadline = 300ull * 24000000;
+	if (mach_absolute_time() >= pair_deadline || !record("a830-pair v1 ready")) return 23;
+	do {
+		usleep(100000);
+		if (mach_absolute_time() >= pair_deadline || !read_command(&seq, &requested)) return 23;
+	} while (seq == initial);
+	if (!requested || seq != 1) return 24;
+	char line[96];
+	snprintf(line, sizeof(line), "a830-pair v1 begin %llu", seq);
+	if (!record(line)) return 25;
+	pair_deadline = mach_absolute_time() + 120ull * 24000000;
+	struct dodge_pair pair = {.sequence = seq, .active = active, .record = record};
+	int rc = 26;
+	@autoreleasepool {
+		/* Use the same 23G90 registration and native device checks as
+		 * backboardd. Keep the registration library resident. */
+		if (active(seq) && dlopen("/annibale/lib/libannibale-sbmetal-experiment.dylib", RTLD_NOW | RTLD_LOCAL))
+			rc = reference(YES, NO, &pair);
+	}
+	if (!rc && !active(seq)) rc = 27;
+	snprintf(line, sizeof(line), "a830-pair v1 end %llu %d", seq, rc);
+	return record(line) ? rc : 28;
+}
+
+int
+main(int argc, const char *argv[])
+{
+	if (argc == 2 && !strcmp(argv[1], "--wait-pair")) return wait_pair();
+	BOOL sampling = argc == 2 && !strcmp(argv[1], "--render");
+	if (argc > 2 || (argc == 2 && !sampling && strcmp(argv[1], "--memory"))) return 1;
+	return reference(argc == 2 && !sampling, sampling, NULL);
 }
