@@ -43,6 +43,10 @@ fail:""")
    texture->dodge_needs_zero = false;""")
     change(air / "air_metal_texture.inc", "   argbuf_scrub(device, NULL, texture, NULL);",
            "   dodge_release_generation(texture);\n   argbuf_scrub(device, NULL, texture, NULL);")
+    change(air / "air_metal_texture.inc", "   __atomic_fetch_add(&view->storage_owner->references, 1u, __ATOMIC_RELAXED);",
+           """   __atomic_fetch_add(&view->storage_owner->references, 1u, __ATOMIC_RELAXED);
+   if (view->storage_owner->dodge_generation)
+      dodge_view_created(texture->device->dodge_access, view->storage_owner->dodge_generation);""")
     # Read the shader's resolved direct/argument-buffer slots, not the
     # complete Metal binding tables. Merge both stages into one operation.
     change(bind, "         views[r->index] = t->view;",

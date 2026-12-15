@@ -7,6 +7,7 @@
 #define DODGE_ACCESS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
@@ -33,17 +34,34 @@ struct dodge_counts {
    uint64_t bytes, paired_bytes;
 };
 
+/* Follow the earlier root of a disjoint pair across subsequent flushes.
+ * No pointer to a resource survives a call. A release notification refers
+ * to an AIR generation, not the time the kernel can recycle its BO. */
+struct dodge_watch {
+   uint64_t generation;
+   struct dodge_shape shape;
+   bool alias;
+};
+
+struct dodge_follow {
+   unsigned pending, read, clear, write, released, unknown, overflow;
+   uint64_t read_bytes, released_bytes;
+};
+
 struct dodge_access {
    struct dodge_use rows[DODGE_ROOTS];
    uint8_t touched[DODGE_ROOTS];
    unsigned used, count, step;
    bool open, incomplete;
    struct dodge_counts window, total;
+   struct dodge_watch watches[DODGE_ROOTS];
+   struct dodge_follow follow;
    unsigned serial;
    uint64_t since;
    /* Allocation/destruction need not take the context lock. Only these
     * lifetime counters are shared with those threads. */
    uint64_t generations, initialized, still_zero;
+   uint64_t ended[256];
 };
 
 static inline void
@@ -117,9 +135,75 @@ dodge_end(struct dodge_access *p)
 }
 
 static inline void
+dodge_ended(struct dodge_access *p, uint64_t generation)
+{
+   /* Teardown may run outside rwa_lock. An index collision can lose
+    * evidence of release, never mark the wrong generation as released. */
+   if (generation) __atomic_store_n(&p->ended[generation & 255], generation, __ATOMIC_RELEASE);
+}
+
+static inline void
+dodge_view_created(struct dodge_access *p, uint64_t generation)
+{
+   /* A view created and destroyed between two draws would otherwise
+    * evade the checks of the reference count at binding time. */
+   for (unsigned i = 0; i < p->used; i++)
+      if (p->rows[i].generation == generation) p->rows[i].alias = true;
+   for (unsigned i = 0; i < p->follow.pending; i++)
+      if (p->watches[i].generation == generation) p->watches[i].alias = true;
+}
+
+static inline void
+dodge_watch_or_close(struct dodge_access *p, struct dodge_watch w)
+{
+   struct dodge_follow *f = &p->follow;
+   if (__atomic_load_n(&p->ended[w.generation & 255], __ATOMIC_ACQUIRE) == w.generation) {
+      f->released++;
+      f->released_bytes += w.shape.bytes;
+   } else if (f->pending < DODGE_ROOTS) {
+      p->watches[f->pending++] = w;
+   } else {
+      f->overflow++;
+   }
+}
+
+static inline void
+dodge_observe_next(struct dodge_access *p)
+{
+   struct dodge_follow *f = &p->follow;
+   unsigned count = f->pending;
+   f->pending = 0;
+   if (p->open || p->incomplete) {
+      f->unknown += count;
+      return;
+   }
+   for (unsigned i = 0; i < count; i++) {
+      struct dodge_watch w = p->watches[i];
+      unsigned j = 0;
+      while (j < p->used && p->rows[j].generation != w.generation) j++;
+      const struct dodge_use *u = j == p->used ? NULL : &p->rows[j];
+      /* A read followed by teardown before this flush is still a read.
+       * A partial write cannot prove the previous contents are dead. */
+      if (w.alias || (u && (u->alias || !dodge_same_shape(w.shape, u->shape)))) {
+         f->unknown++;
+      } else if (!u) {
+         dodge_watch_or_close(p, w);
+      } else if (u->initial & DODGE_READ) {
+         f->read++;
+         f->read_bytes += w.shape.bytes;
+      } else if (u->initial == (DODGE_WRITE | DODGE_CLEAR)) {
+         f->clear++;
+      } else {
+         f->write++;
+      }
+   }
+}
+
+static inline void
 dodge_close_window(struct dodge_access *p)
 {
    struct dodge_counts *t = &p->total;
+   if (p->follow.pending) dodge_observe_next(p);
    t->windows++;
    if (p->open || p->incomplete) {
       t->incomplete++;
@@ -133,8 +217,8 @@ dodge_close_window(struct dodge_access *p)
       t->war += p->window.war;
       t->waw += p->window.waw;
       /* First-use order, disjoint pairs, neither identity counted twice.
-       * Only a full clear with no simultaneous read is a new start. This
-       * says nothing about use AFTER the flush, or when a BO can retire. */
+       * Only a full clear with no simultaneous read is a new start.
+       * Track what subsequently happens to the earlier generation. */
       for (unsigned i = 1; i < p->used; i++) {
          struct dodge_use *b = &p->rows[i];
          if (b->alias || b->initial != (DODGE_WRITE | DODGE_CLEAR)) continue;
@@ -146,6 +230,8 @@ dodge_close_window(struct dodge_access *p)
             a->paired = b->paired = true;
             t->pairs++;
             t->paired_bytes += b->shape.bytes;
+            dodge_watch_or_close(p, (struct dodge_watch){
+               .generation = a->generation, .shape = a->shape });
             break;
          }
       }

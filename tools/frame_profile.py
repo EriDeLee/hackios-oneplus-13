@@ -26,6 +26,10 @@ ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
                  "released_initialized_kib", "released_pending_zero_kib")
+FOLLOW = re.compile(r"dodge: AIR follow v1 ((?:\d+ ){10}\d+)\s*$")
+FOLLOW_FIELDS = ("follow_pairs", "next_read", "next_clear", "next_partial_write",
+                 "ended_before_next_use", "follow_unknown", "follow_overflow", "follow_pending",
+                 "next_read_kib", "ended_before_next_use_kib")
 POSTER = "MercuryPosterExtension"
 COMPOSITOR = "backboardd"
 
@@ -63,8 +67,17 @@ def surface_roles(payload):
 
 def access_stats(lines, touches):
     """Only whole 64-flush groups inside a scene. Never prorate across touches."""
-    groups = {}
+    groups, follow = {}, {}
     for line in lines:
+        if "dodge: AIR follow " in line and (m := FOLLOW.search(line)):
+            seq, *outcomes = map(int, m[1].split())
+            pairs, read, _, _, ended, _, _, pending, read_kib, ended_kib = outcomes
+            if (not seq or not 1 <= pairs <= 2048 or sum(outcomes[1:8]) != pairs or pending > 64 or
+                    read_kib < 8192 * read or ended_kib < 8192 * ended or
+                    bool(read_kib) != bool(read) or bool(ended_kib) != bool(ended)):
+                raise ValueError("invalid AIR follow counters")
+            unique(follow, seq, outcomes)
+            continue
         if "dodge: AIR access " not in line or not (m := ACCESS.search(line)):
             continue
         seq, begin, end, *counts = map(int, m[1].split())
@@ -95,6 +108,14 @@ def access_stats(lines, touches):
             boundary += 1
             continue
         values = dict(zip(ACCESS_FIELDS, counts, strict=True), duration_us=end - begin)
+        if seq in follow:
+            observed = dict(zip(FOLLOW_FIELDS, follow[seq], strict=True))
+            if (observed["follow_pairs"] != values["pairs"] or
+                    observed["next_read_kib"] + observed["ended_before_next_use_kib"] > values["pair_kib"]):
+                raise ValueError("AIR follow does not match the access group")
+            values.update(observed)
+        elif values["pairs"]:
+            values["pairs_without_follow_record"] = values["pairs"]
         scene.update(values)
         i = bisect_right(downs, begin) - 1
         if end <= touches[i].up:

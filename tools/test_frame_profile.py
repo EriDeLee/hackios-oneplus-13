@@ -87,6 +87,22 @@ class FrameTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access_stats([rows[0], bad], times)
 
+    def test_follow_outcomes_require_the_same_complete_observation_group(self):
+        touch = [Touch(100, 300, (120, 220))]
+        counts = "64 0 180 40 35 35 18 10 6 10 800000 200000 200000 0"
+        rows = [f"dodge: AIR access v1 1 90 110 {counts}", f"dodge: AIR access v1 2 110 180 {counts}",
+                f"dodge: AIR access v1 3 180 260 {counts}"]
+        follow = "dodge: AIR follow v1 2 10 3 1 1 2 1 1 1 60000 40000"
+        stats = access_stats(rows + [follow, follow, follow.replace("v1 2", "v1 1")], touch)
+        s = stats["single_contact_groups"]
+        self.assertEqual((s["pairs"], s["follow_pairs"], s["pairs_without_follow_record"]), (20, 10, 10))
+        self.assertEqual((s["next_read"], s["ended_before_next_use"], s["follow_pending"]), (3, 2, 1))
+        self.assertEqual((s["next_read_kib"], s["ended_before_next_use_kib"]), (60000, 40000))
+        for bad in (follow.replace("10 3", "10 2"), follow.replace("10 3", "11 4"),
+                    follow.replace("60000", "160001"), follow.replace("40000", "16000")):
+            with self.assertRaisesRegex(ValueError, "AIR follow"):
+                access_stats(rows + [bad], touch)
+
     def test_first_use_only_matches_real_source_and_clips_overlap(self):
         lines = [s.replace("1001000 997500 998000", "1001000 1006000 1007000")
                   .replace("backboardd at 1000000", "backboardd at 1005000") for s in scene()]

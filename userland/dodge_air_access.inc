@@ -17,6 +17,7 @@ dodge_release_generation(const struct rwa_texture *t)
    uint64_t bytes = __atomic_load_n(&t->dodge_allocated, __ATOMIC_RELAXED);
    if (!bytes) return;
    struct dodge_access *p = t->device->dodge_access;
+   dodge_ended(p, t->dodge_generation);
    __atomic_fetch_add(t->dodge_needs_zero ? &p->still_zero : &p->initialized,
                       bytes, __ATOMIC_RELAXED);
 }
@@ -65,7 +66,17 @@ dodge_flush_access(struct dodge_access *p)
           t->windows, t->incomplete, t->operations,
           t->roots, t->reads, t->writes, t->raw, t->war, t->waw, t->pairs,
           (unsigned long long)(t->bytes >> 10), (unsigned long long)(t->paired_bytes >> 10),
-          (unsigned long long)(initialized >> 10), (unsigned long long)(pending >> 10));
+           (unsigned long long)(initialized >> 10), (unsigned long long)(pending >> 10));
+   if (t->pairs) {
+      const struct dodge_follow *f = &p->follow;
+      printf("dodge: AIR follow v1 %u %u %u %u %u %u %u %u %u %llu %llu\n",
+             p->serial, t->pairs, f->read, f->clear, f->write, f->released, f->unknown,
+             f->overflow, f->pending, (unsigned long long)(f->read_bytes >> 10),
+             (unsigned long long)(f->released_bytes >> 10));
+   }
+   /* Do not charge the outcome of a candidate in one reported group
+    * to an unrelated action in the next. Pending remains unknown. */
+   p->follow = (struct dodge_follow){0};
    p->since = now;
    *t = (struct dodge_counts){0};
 }
