@@ -8,6 +8,46 @@ struct dc_dma {
 	bool context, route, published, translated;
 };
 
+/* R166: the shared driver's first invalid SMR need not be an empty
+ * slot. Match the PJZ110 Wi-Fi and LPASS criteria: skip residual IDs,
+ * but account for references from all 132 routes, even invalid ones.
+ * A slot with an active masked match is a conflict, never a candidate. */
+static bool
+dc_ife_scan(uint32_t *slot, bool used[83])
+{
+	unsigned residual = 0, invalid = 0;
+	*slot = 132;
+	for (unsigned i = 0; i < 132; ++i) {
+		uint32_t id = reg_rd(cam_smmu_base, CAM_SMMU_SMR(i));
+		uint32_t route = reg_rd(cam_smmu_base, CAM_SMMU_S2CR(i));
+		if (id == UINT32_MAX || route == UINT32_MAX) {
+			printf("dodge: IFE slot %u inaccessible\n", i);
+			return false;
+		}
+		if (!(route & CAM_SMMU_S2CR_TYPE)) {
+			unsigned bank = route & 255;
+			if (bank < 83) used[bank] = true;
+			else if (id & CAM_SMMU_SMR_VALID) {
+				printf("dodge: IFE slot %u invalid active bank %u\n", i, bank);
+				return false;
+			}
+			else ++invalid;
+		}
+		if (id & CAM_SMMU_SMR_VALID) {
+			if (!((id ^ CAM_SMMU_SID_IFE) & 0x7fffu & ~(id >> 16))) {
+				printf("dodge: IFE slot %u already matches\n", i);
+				return false;
+			}
+		} else if (id) {
+			++residual;
+		} else if (*slot == 132) {
+			*slot = i;
+		}
+	}
+	printf("dodge: IFE slots v2 empty %u residual %u unused indices %u\n", *slot, residual, invalid);
+	return true;
+}
+
 static bool
 dc_dma_storage(uint64_t *root)
 {
@@ -29,18 +69,24 @@ dc_dma_up_locked(struct dc_dma *m, uint64_t root)
 {
 	vm_offset_t base = cam_smmu_base;
 	m->step = 2;
+	uint32_t id0 = reg_rd(base, CAM_SMMU_IDR0), id1 = reg_rd(base, CAM_SMMU_IDR1);
+	uint32_t id2 = reg_rd(base, CAM_SMMU_IDR2), ctl = reg_rd(base, CAM_SMMU_CR0);
+	printf("dodge: IFE ID v2 %#x %#x %#x %#x prior %u %u %u\n", id0, id1, id2, ctl,
+	    (unsigned)cam_smmu_bank, (unsigned)cam_smmu_slot, (unsigned)cam_smmu_sync_failed);
 	if (cam_smmu_bank != 0xffu || cam_smmu_slot != 0xffu || cam_smmu_sync_failed ||
-	    reg_rd(base, CAM_SMMU_IDR0) != 0x4c017e84 || reg_rd(base, CAM_SMMU_IDR1) != 0x60000053 ||
-	    reg_rd(base, CAM_SMMU_IDR2) != 0x5111 || (reg_rd(base, CAM_SMMU_CR0) & 9u)) return false;
+	    id0 != 0x4c017e84 || id1 != 0x60000053 || id2 != 0x5111 || (ctl & 9u)) return false;
 	cam_smmu_page_size = 4096;
 	cam_smmu_stream_count = 132;
-	bool referenced[128];
-	if (!cam_smmu_scan(&m->slot, referenced) || m->slot >= 132 ||
+	bool referenced[83] = {false};
+	m->step = 21;
+	if (!dc_ife_scan(&m->slot, referenced) || m->slot >= 132 ||
 	    reg_rd(base, CAM_SMMU_SMR(m->slot))) return false;
+	m->step = 22;
 	m->saved_route = reg_rd(base, CAM_SMMU_S2CR(m->slot));
 	if (m->saved_route == UINT32_MAX) return false;
 	unsigned bank = 6;
 	while (bank < 82 && (referenced[bank] || !cam_smmu_bank_free(bank))) ++bank;
+	printf("dodge: IFE candidate slot %u route %#x bank %u\n", m->slot, m->saved_route, bank);
 	if (bank == 82) return false;
 	m->step = 3;
 	cam_smmu_bank = (uint8_t)bank;
@@ -54,6 +100,8 @@ dc_dma_up_locked(struct dc_dma *m, uint64_t root)
 	    (reg_rd(base, 4096 + CAM_SMMU_GR1_CBA2R(bank)) & 0xffffu) != 1) return false;
 	/* Do not touch the context page until the bank has a valid VMID. */
 	m->step = 4;
+	printf("dodge: IFE initial ctl %#x fsr %#x\n", reg_rd(base, cb + CAM_SMMU_SCTLR),
+	    reg_rd(base, cb + CAM_SMMU_FSR));
 	if ((reg_rd(base, cb + CAM_SMMU_SCTLR) & 1u) ||
 	    (reg_rd(base, cb + CAM_SMMU_FSR) & CAM_SMMU_FSR_FAULT)) return false;
 	m->context = true;
@@ -68,6 +116,8 @@ dc_dma_up_locked(struct dc_dma *m, uint64_t root)
 	reg_wr64(base, cb + CAM_SMMU_TTBR1, 0);
 	reg_wr(base, cb + CAM_SMMU_ACTLR, 1);
 	m->step = 5;
+	printf("dodge: IFE paging tcr %#x/%#x mair %#x actlr %#x\n", reg_rd(base, cb + CAM_SMMU_TCR),
+	    reg_rd(base, cb + CAM_SMMU_TCR2), reg_rd(base, cb + CAM_SMMU_MAIR0), reg_rd(base, cb + CAM_SMMU_ACTLR));
 	if (reg_rd(base, cb + CAM_SMMU_TTBR0) != (uint32_t)ttbr ||
 	    reg_rd(base, cb + CAM_SMMU_TTBR0 + 4) != (uint32_t)(ttbr >> 32) ||
 	    reg_rd(base, cb + CAM_SMMU_TTBR1) || reg_rd(base, cb + CAM_SMMU_TTBR1 + 4) ||
@@ -82,6 +132,7 @@ dc_dma_up_locked(struct dc_dma *m, uint64_t root)
 		return false;
 	m->route = true;
 	reg_wr(base, CAM_SMMU_S2CR(m->slot), CAM_SMMU_FAULT | CAM_SMMU_NSH);
+	printf("dodge: IFE parked %#x\n", reg_rd(base, CAM_SMMU_S2CR(m->slot)));
 	if ((reg_rd(base, CAM_SMMU_S2CR(m->slot)) & CAM_SMMU_S2CR_TYPE) != CAM_SMMU_FAULT) return false;
 	m->step = 7;
 	reg_wr(base, CAM_SMMU_SMR(m->slot), CAM_SMMU_SMR_VALID | CAM_SMMU_SID_IFE);
@@ -122,8 +173,8 @@ dc_dma_down_locked(struct dc_dma *m)
 	}
 	if (m->context) {
 		uint32_t unused;
-		bool referenced[128];
-		if (!cam_smmu_scan(&unused, referenced) || referenced[cam_smmu_bank]) return false;
+		bool referenced[83] = {false};
+		if (cam_smmu_bank >= 82 || !dc_ife_scan(&unused, referenced) || referenced[cam_smmu_bank]) return false;
 		m->fsr = reg_rd(base, cb + CAM_SMMU_FSR);
 		reg_wr(base, cb + CAM_SMMU_SCTLR, 0);
 		if ((reg_rd(base, cb + CAM_SMMU_SCTLR) & 1u) || !cam_smmu_invalidate()) return false;

@@ -51,6 +51,34 @@ def patch_power(kdir: Path, source: Path) -> None:
            " while (!stopping && !link_failed && !glink.broken && glink.channel[CHANNEL_PMIC].open) sleep_ms(50);")
     change(driver, "round = 0; battmgr.wanted && glink.up &&",
            "round = 0; battmgr.wanted && !link_failed && glink.up &&")
+    # R159/R163: 100 interrupted returns could exhaust the outer retry
+    # loop before the main DSP start call finished. .402 qcom_scm-smc.c
+    # continues that call with A6 intact, separate from busy retries.
+    # Bound continuations independently; do not start PAS a second time.
+    change(driver, ' for (int i = 0; i < 100; i++) {\n  register uint64_t x0',
+           ''' bool main_start = function == (SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET) && first == 1;
+ unsigned interrupted = 0;
+ uint64_t start_us = now_us();
+ for (int i = 0; i < 100; i++) {
+  register uint64_t x0''')
+    change(driver, '  if (x0 == SCM_INTERRUPTED) { resume = true; continue; }',
+           r'''  if (x0 == SCM_INTERRUPTED) {
+   if (main_start) {
+    if (++interrupted >= 2048 || now_us() - start_us >= 2000000) break;
+    --i; /* continuation of the same SMC, not an EBUSY retry */
+   }
+   resume = true;
+   continue;
+  }''')
+    change(driver, '   *answer = x1;\n   return (int32_t)x0;',
+           r'''   if (main_start) printf("dodge: PMIC start v2 %u %llu %d\n", interrupted,
+       (unsigned long long)(now_us() - start_us), (int32_t)x0);
+   *answer = x1;
+   return (int32_t)x0;''')
+    change(driver, ' printf("adsp: %u: TrustZone keeps saying the call was interrupted',
+           r''' if (main_start) printf("dodge: PMIC incomplete v2 %u %llu\n", interrupted,
+     (unsigned long long)(now_us() - start_us));
+ printf("adsp: %u: TrustZone keeps saying the call was interrupted''')
     # In Phase 1 only the immutable, verified md0 directory is a source.
     # Never take a same-named file in a writable filesystem or another partition.
     text = driver.read_text(encoding="utf8")

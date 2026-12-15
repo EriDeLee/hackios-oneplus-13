@@ -272,6 +272,9 @@ class ResidentKernelTests(unittest.TestCase):
                                            *ramboot.ADAPTIVE_REFRESH_MARKERS, ramboot.FRAME_SOURCE_MARKER,
                                            b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 ")))
         direct = (*args, "--adaptive-refresh", "--direct-display", "--battery-dsp", "--camera-burst")
+        with self.assertRaisesRegex(ValueError, "IFE mapping"):
+            self.build(*direct, "map")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: IFE slots v2 ")
         self.assertIn(b"dodge_burst=6", self.build(*direct, "map")[b"cmdline"])
         with self.assertRaisesRegex(ValueError, "single RAW10"):
             self.build(*direct, "frame")

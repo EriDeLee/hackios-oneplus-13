@@ -461,7 +461,7 @@ def encode_xnup_payload(
             b"dodge: CSI cold v3 " not in kernel or b"dodge: CSI fabric v1 " not in kernel or
             b"dodge: CSI RT state v3 " not in kernel):
         raise ValueError("camera fabric requires the PJZ110 RT clock and reset-mask checks")
-    if burst_mode >= 6 and (not usb or haptics or not direct or
+    if burst_mode >= 6 and (not usb or haptics or not direct or b"dodge: IFE slots v2 " not in kernel or
                             not all(m in kernel for m in (b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 "))):
         raise ValueError("IFE mapping requires isolated USB RAM boot, direct display and translated camera memory")
     if burst_mode == 7 and not all(m in kernel for m in (
