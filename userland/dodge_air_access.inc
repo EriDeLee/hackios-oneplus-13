@@ -1,0 +1,71 @@
+/* The identity belongs to one generation of a private, single-level
+ * colour target, never to an address. Only the diagnostic compositor
+ * has a plan. Counting ends independently of the BO's retirement. */
+static void
+dodge_new_generation(struct rwa_texture *t)
+{
+   struct dodge_access *p = t->device->dodge_access;
+   uint64_t bytes = __atomic_load_n(&t->dodge_allocated, __ATOMIC_RELAXED);
+   t->dodge_generation = p && bytes >= (8ull << 20) ?
+      __atomic_add_fetch(&p->generations, 1, __ATOMIC_RELAXED) : 0;
+}
+
+static void
+dodge_release_generation(const struct rwa_texture *t)
+{
+   if (!t->dodge_generation) return;
+   uint64_t bytes = __atomic_load_n(&t->dodge_allocated, __ATOMIC_RELAXED);
+   if (!bytes) return;
+   struct dodge_access *p = t->device->dodge_access;
+   __atomic_fetch_add(t->dodge_needs_zero ? &p->still_zero : &p->initialized,
+                      bytes, __ATOMIC_RELAXED);
+}
+
+/* Called with rwa_lock held. Never retain a pointer from the binding
+ * table in the plan: an argument encoder may replace that slot. */
+static void
+dodge_texture_use(struct dodge_access *p, const struct rwa_texture *t, unsigned access)
+{
+   if (!t || !access) return;
+   const struct rwa_texture *root = t->storage_owner ? t->storage_owner : t;
+   if (!root->dodge_generation) return;
+   const struct pipe_resource *r = root->res;
+   if (!r || root->device->dodge_access != p || t->res != r || t->chroma) {
+      p->incomplete = true;
+      return;
+   }
+   if (root != t || __atomic_load_n(&root->references, __ATOMIC_RELAXED) != 1)
+      access |= DODGE_ALIAS;
+   dodge_use(p, root->dodge_generation, (struct dodge_shape){
+      __atomic_load_n(&root->dodge_allocated, __ATOMIC_RELAXED),
+      r->width0, r->height0, r->format, r->bind }, access);
+}
+
+static void
+dodge_cpu_access(const struct rwa_texture *t)
+{
+   if (!t) return;
+   const struct rwa_texture *root = t->storage_owner ? t->storage_owner : t;
+   if (root->dodge_generation) root->device->dodge_access->incomplete = true;
+}
+
+/* These are 64 explicit AIR flushes, not frames or retirements. Never
+ * print storage identities or add the same root twice in one window. */
+static void
+dodge_flush_access(struct dodge_access *p)
+{
+   dodge_close_window(p);
+   struct dodge_counts *t = &p->total;
+   if (t->windows != 64) return;
+   uint64_t initialized = __atomic_exchange_n(&p->initialized, 0, __ATOMIC_RELAXED);
+   uint64_t pending = __atomic_exchange_n(&p->still_zero, 0, __ATOMIC_RELAXED);
+   uint64_t now = device_us();
+   printf("dodge: AIR access v1 %u %llu %llu %u %u %u %u %u %u %u %u %u %u %llu %llu %llu %llu\n",
+          ++p->serial, (unsigned long long)p->since, (unsigned long long)now,
+          t->windows, t->incomplete, t->operations,
+          t->roots, t->reads, t->writes, t->raw, t->war, t->waw, t->pairs,
+          (unsigned long long)(t->bytes >> 10), (unsigned long long)(t->paired_bytes >> 10),
+          (unsigned long long)(initialized >> 10), (unsigned long long)(pending >> 10));
+   p->since = now;
+   *t = (struct dodge_counts){0};
+}

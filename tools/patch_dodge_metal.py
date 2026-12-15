@@ -3,8 +3,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import patch_dodge_memory, patch_dodge_variants, patch_dodge_views
+    from . import patch_dodge_access, patch_dodge_memory, patch_dodge_variants, patch_dodge_views
 else:
+    import patch_dodge_access
     import patch_dodge_memory
     import patch_dodge_variants
     import patch_dodge_views
@@ -939,6 +940,7 @@ dodge_release_constants(const struct rwa_bound *bound)
    }
     device->pipe->set_framebuffer_state(device->pipe, fb);""")
     bind_used_colors(air)
+    patch_dodge_access.patch(air, change)
 
 
 def track_tile_inputs(fd: Path):

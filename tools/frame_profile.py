@@ -18,6 +18,10 @@ SAMPLE = re.compile(r"dodge: ao (\d+) (\d+) (\d+)\s*$")
 REFS = re.compile(r"dodge: refs (\d+) (\d+) (\d+) (\d+)\s*$")
 SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 SCRATCH = re.compile(r"dodge: scratch (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
+ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
+ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
+                 "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
+                 "released_initialized_kib", "released_pending_zero_kib")
 POSTER = "MercuryPosterExtension"
 COMPOSITOR = "backboardd"
 
@@ -34,6 +38,48 @@ def owner(name):
 def unique(table, key, value):
     if table.setdefault(key, value) != value:
         raise ValueError("conflicting trace records; check reset, wrap or mixed boots")
+
+
+def access_stats(lines, touches):
+    """Only whole 64-flush groups inside a scene. Never prorate across touches."""
+    groups = {}
+    for line in lines:
+        if "dodge: AIR access " not in line or not (m := ACCESS.search(line)):
+            continue
+        seq, begin, end, *counts = map(int, m[1].split())
+        n, invalid, ops, roots, reads, writes, raw, war, waw, pairs, kib, paired = counts[:12]
+        if (not seq or not 0 < begin < end or n != 64 or invalid > n or
+                (invalid == n and ops) or roots > 64 * (n - invalid) or
+                roots > reads + writes or max(reads, writes) > min(64, roots) * ops or
+                max(raw, war) > min(reads, writes) or waw > writes or
+                pairs * 2 > min(roots, writes) or pairs > reads or
+                kib < roots * 8192 or paired < pairs * 8192 or paired * 2 > kib or
+                bool(roots) != bool(kib) or bool(pairs) != bool(paired)):
+            raise ValueError("invalid AIR access counters")
+        unique(groups, seq, (begin, end, counts))
+    if not groups:
+        return None
+    scene, contact = Counter(), Counter()
+    prior_end = prior_seq = missing = boundary = 0
+    downs = [t.down for t in touches]
+    for seq, (begin, end, counts) in sorted(groups.items()):
+        if begin < prior_end or (prior_seq and seq == prior_seq + 1 and begin != prior_end):
+            raise ValueError("inconsistent AIR access timeline")
+        if prior_seq and prior_end >= downs[0] and begin <= touches[-1].up:
+            missing += seq - prior_seq - 1
+        prior_end, prior_seq = end, seq
+        if end <= downs[0] or begin >= touches[-1].up:
+            continue
+        if begin < downs[0] or end > touches[-1].up:
+            boundary += 1
+            continue
+        values = dict(zip(ACCESS_FIELDS, counts, strict=True), duration_us=end - begin)
+        scene.update(values)
+        i = bisect_right(downs, begin) - 1
+        if end <= touches[i].up:
+            contact.update(values)
+    return {"scene_with_gaps": dict(scene) or None, "single_contact_groups": dict(contact) or None,
+            "boundary_groups_excluded": boundary, "interior_groups_missing": missing}
 
 
 @dataclass(frozen=True)
@@ -332,7 +378,7 @@ def profile(lines, sequence, scene):
             "intervals": len(gaps), "at_least_12ms": sum(v >= 12000 for v in gaps),
             "between_16_17ms": sum(16000 <= v < 17000 for v in gaps),
             "tail_stages": timing.tail_stages(touches, stages, clip=True),
-            "tail": tail, "edges": edges,
+             "tail": tail, "edges": edges, "air_access": access_stats(lines, touches),
             "reversals": reversal_stats(touches[0], trace, 600 if scene == "glide-600" else 40)
                          if scene in ("glide", "glide-600") else None,
             "opening": opening_stats(touches, tail, trace) if scene.startswith(("control-", "notices-")) else None,

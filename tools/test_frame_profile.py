@@ -1,6 +1,6 @@
 import unittest
 
-from frame_profile import Timeline, opening_stats, profile, reversal_stats
+from frame_profile import Timeline, access_stats, opening_stats, profile, reversal_stats
 from gesture_timing import Touch
 
 
@@ -29,6 +29,26 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_private_access_groups_keep_contact_and_scene_edges_separate(self):
+        times = [Touch(100, 180, (115, 154)), Touch(210, 310, (236, 289))]
+        counts = "64 2 320 4 12 20 5 4 7 1 144000 36000 96000 36000"
+        rows = [f"[backboardd 33] dodge: AIR access v1 {seq} {a} {b} {counts}"
+                for seq, a, b in [(1, 50, 115), (2, 115, 160), (3, 160, 231),
+                                  (5, 251, 295), (6, 295, 340)]]
+        stats = access_stats(rows + rows[-2:], times)
+        self.assertEqual(stats["boundary_groups_excluded"], 2)
+        self.assertEqual(stats["interior_groups_missing"], 1)
+        self.assertEqual(stats["scene_with_gaps"]["duration_us"], 160)
+        self.assertEqual(stats["scene_with_gaps"]["pair_kib"], 108000)
+        self.assertEqual(stats["single_contact_groups"]["flushes"], 128)
+        self.assertEqual(stats["single_contact_groups"]["incomplete"], 4)
+        self.assertIsNone(profile(scene(), 7, "glide")["air_access"])
+        for bad in (rows[0].replace("64 2", "64 65"), rows[0].replace("36000", "88000"),
+                    rows[0].replace("12 20 5", "12 20 13"), rows[1].replace("115", "114"),
+                    rows[1].replace("115", "116"), rows[1].replace(" 2 115", " 1 115")):
+            with self.assertRaises(ValueError):
+                access_stats([rows[0], bad], times)
+
     def test_first_use_only_matches_real_source_and_clips_overlap(self):
         lines = [s.replace("1001000 997500 998000", "1001000 1006000 1007000")
                   .replace("backboardd at 1000000", "backboardd at 1005000") for s in scene()]
