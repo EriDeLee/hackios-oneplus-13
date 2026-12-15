@@ -328,7 +328,16 @@ R91 控制中心同口径 GPU 执行占接触时间的 53.1%，没有壁纸任�
 
 ## 4. 目标架构
 
-**当前实现**：Metal API → AnnibaleMetal → Mesa Gallium / Freedreno → XNU → Adreno 830。NativeMetal V2 的读写规划在 AIR 层旁路验证；按小米 15 的思路在驱动分配处记账，按一加平板的思路在资源真正空闲后复用。红魔的 A830 编译规则逐项对照，先接入寄存器预算。下图左路已由 Freedreno 生成 PM4，右路指以后可能另外开发的专用命令生成器。
+**当前实现：Metal API → AnnibaleMetal → Mesa Gallium / Freedreno → XNU → Adreno 830。** R121 真机上，合成器和设置进程都记录了 `Adreno (TM) 830`。下列改动沿用这条路径，按实际掌握资源和提交信息的位置接入。
+
+| 参考实现 | 在一加 13 上接在哪里 | 验证到哪一步 |
+|---|---|---|
+| NativeMetal V2 | [AIR 读写规划](../userland/dodge_access.h)在纹理参数解析后合并同一资源的读写，跨提交复核上一张图是否又被读取 | #104、#116 只观察。尚未据此重排绘制、共用存储或改变等待 |
+| 小米 15 | [Freedreno 分配记账](../tools/patch_dodge_memory.py)把实际在用的容量交回 Metal；导入的图、同图视图和空闲副本不重复计入 | #102 已编译。真机还需核对系统读取次数和内存峰值 |
+| 一加平板 | [内核复用](../kernel/files/iokit/Kernel/DodgeRetiredTarget.inc)要求原提交已完成；[Mesa 回收](../userland/dodge_cold_images.inc)在缓存锁内移出旧副本，解锁后归还 | #103、#114 已编译。实际回收量和申请耗时待测 |
+| 红魔 10 Pro | [IR3 寄存器预算](../userland/dodge_ir3_budget.h)依据寄存器数和分支栈估算可同时执行的工作量，最多 32 组。另用 [Mesa 调度对照](../userland/dodge_ir3_schedule.h)检查片元指令顺序 | #97 的预算已上机；#107 的候选调度尚待实测 |
+
+已核对 #116 图形库和 #113 内核的 ARM64 调用：绘制进入访问记录、分块渲染进入提交、分配进入压力检查，内核预留地址和建立映射分别调用新路径。上述检查验证了编译产物，旧的 R121 日志只能说明当时的主链已在运行。
 
 把“怎么给像素上色”与“这一帧要按什么顺序画”分开。第一件事交给着色器编译器，第二件事由渲染规划器和 GPU 命令生成器负责。**PM4 是 A830 接受的控制命令；IR3 编译器生成的着色器机器码由这些命令调度。两者不是前后串行的两次翻译。**
 
@@ -558,6 +567,7 @@ R111、R112 分块裁剪未生效，已撤下。R113～R115 完成寄存器预�
 | 来源 | 采用或验证的部分 |
 |---|---|
 | [K90 路线](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/247d6a56d21e06104414dee6e62d18b23a9e4d58/docs/plan/2026-10-26-roadmap.md) · [手势口径](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/247d6a56d21e06104414dee6e62d18b23a9e4d58/docs/analysis/2026-12-09-ui-gestures-120hz-baseline.md) · [分箱回归](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/247d6a56d21e06104414dee6e62d18b23a9e4d58/docs/analysis/2026-12-14-rca-g39-impeller-binning.md) | 直连实现、可复现手势和大小画布差异。当前项目仍按构建流程固定上游版本 |
+| [小米 15 在用容量和备用块](https://github.com/superboyyy/hakios-arm64e-dada/blob/f1ae906fcc43ba8f763663257724ba938fb820ab/gpu2/patches/metal2vulkan-720ef1c-dada.patch#L941-L987) · [一加平板缓存回收](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/userland/turnip/patches/0051-turnip-darwin-bo-cache-async-reclaim.patch#L86-L126) | 采用扣除备用块的记账口径和锁外归还方法。复用条件由一加 13 的内核队列、完成编号和内存预算决定 |
 | [红魔 v76](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76) · [A830 编译器补丁](https://github.com/GIT-LINCC/nx789j-hakios-ios26/blob/2399474bf91ca7bde0b535b628e609440dfd3cf6/patches/gpu2/g26-v59-turnip-a830-waves32-ldga.patch) | 取可检查的 IR3 规则逐项验证。发布跑分属于对方整机，不能归功于某个单独补丁 |
 | [一加平板 GPU 等待归因](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Fence.cpp#L414-L521) · [区域裁剪](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/userland/turnip/patches/0053-turnip-tile-cull-render-area.patch) · [刷新校准](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/2e1206b2e101802e85bbc3bed022e8c710e6ea5b/drivers/soc/display/NativeGopDisplay/GopRefresh.h#L103-L171) | 参考测量方法和跳过条件。平板光标、固定刷新和 macOS 动画不作一加 13 低帧成绩 |
 | [NativeMetal 芯片检查](https://github.com/UniXNU/NativeMetal/blob/aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9/schema/rust/src/resource.rs#L4-L10) · [读写依赖](https://github.com/UniXNU/NativeMetal/blob/aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9/rust/metal-plan/src/sync.rs#L143-L203) | 借鉴规划器和资源代次。这个版本只接受 A740 / A750，A830 的命令生成需另行实现与验证 |
