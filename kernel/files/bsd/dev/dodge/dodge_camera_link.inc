@@ -114,37 +114,64 @@ dc_link_up(struct dc_link *l)
 	return cam_poll(l->phy, 0x1184u, 128, 128, 10000u);
 }
 
+/* R177: the writer's complete CSID reset and empty FIFO were already
+ * acknowledged. Restore the receiver before giving up the CPAS path;
+ * never issue a second reset with its AXI clock removed. Packet-only
+ * probes, or failures before the writer was configured, still need one. */
 static bool
-dc_link_down(struct dc_link *l)
+dc_link_restore(struct dc_link *l, bool drained)
 {
 	if (l->csid) {
-		if (cam_native_reset_failed || !cam_native_idle()) return false;
+		if (cam_native_reset_failed || !cam_native_idle()) {
+			printf("dodge: CSID restore busy v1 %u %u\n", (unsigned)drained, (unsigned)cam_native_reset_failed);
+			return false;
+		}
 		csid_wr(0x208, 0);
 		csid_wr(CAM980_RX_CFG0, 0);
 		csid_wr(CAM980_RX_CFG1, 0);
-		if (!cam_native_reset(true)) return false;
+		if (drained) {
+			if (cam_capture.reset_status == UINT32_MAX || !(cam_capture.reset_status & 1u) ||
+			    reg_rd(csid_lite_base, CAM980_WM_FIFO) || reg_rd(csid_lite_base, CAM980_BUF_MASK) ||
+			    reg_rd(csid_lite_base, CAM980_PATH_MASK)) return false;
+		} else if (!cam_native_reset(true)) return false;
 		csid_wr(CAM980_RX_CFG0, l->cold0);
 		csid_wr(CAM980_RX_CFG1, l->cold1);
 		csid_wr(CAM980_TOP_MASK, l->top_mask);
-		if (reg_rd(csid_lite_base, CAM980_RX_CFG0) != l->cold0 ||
-		    reg_rd(csid_lite_base, CAM980_RX_CFG1) != l->cold1 || reg_rd(csid_lite_base, 0x208) ||
-		    reg_rd(csid_lite_base, CAM980_RX_MASK) ||
-		    reg_rd(csid_lite_base, CAM980_TOP_MASK) != l->top_mask || !cam_native_idle()) return false;
+		uint32_t cfg0 = reg_rd(csid_lite_base, CAM980_RX_CFG0), cfg1 = reg_rd(csid_lite_base, CAM980_RX_CFG1);
+		uint32_t cap = reg_rd(csid_lite_base, 0x208), mask = reg_rd(csid_lite_base, CAM980_RX_MASK);
+		uint32_t top = reg_rd(csid_lite_base, CAM980_TOP_MASK);
+		bool ok = cfg0 == l->cold0 && cfg1 == l->cold1 && !cap && !mask &&
+		    top == l->top_mask && cam_native_idle();
+		printf("dodge: CSID restore v1 %u %#x %#x %#x %#x %#x %u\n", (unsigned)drained,
+		    cfg0, cfg1, cap, mask, top, (unsigned)ok);
+		if (!ok) return false;
 		l->csid = false;
 	}
 	if (l->phy_owned) {
 		reg_wr(l->phy, 0x1014, 0);
 		reg_wr(l->phy, 0x1000, 1);
 		delay_for_interval(1, NSEC_PER_USEC);
-		if (reg_rd(l->phy, 0x1014) != 0 || reg_rd(l->phy, 0x1000) != 1) return false;
+		uint32_t lanes = reg_rd(l->phy, 0x1014), reset = reg_rd(l->phy, 0x1000);
+		printf("dodge: PHY5 parked v1 %#x %#x\n", lanes, reset);
+		if (lanes != 0 || reset != 1) return false;
 		l->phy_owned = false;
 	}
+	return true;
+}
+
+static bool
+dc_link_down(struct dc_link *l)
+{
+	if (l->csid || l->phy_owned) return false;
 	while (l->gates) {
 		unsigned i = l->gates - 1;
 		uint32_t v = reg_rd(camcc_base, dc_link_cbcr[i]);
 		if (v == UINT32_MAX) return false;
 		reg_wr(camcc_base, dc_link_cbcr[i], v & ~1u);
-		if (!cam_poll(camcc_base, dc_link_cbcr[i], 0x80000001u, 0x80000000u, 5000u)) return false;
+		if (!cam_poll(camcc_base, dc_link_cbcr[i], 0x80000001u, 0x80000000u, 5000u)) {
+			printf("dodge: PHY5 gate held v1 %u %#x %#x\n", i, v, reg_rd(camcc_base, dc_link_cbcr[i]));
+			return false;
+		}
 		l->gates--;
 	}
 	if (l->crm) {

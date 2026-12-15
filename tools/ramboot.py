@@ -474,7 +474,8 @@ def encode_xnup_payload(
     if burst_mode >= 7 and not all(m in kernel for m in (
             b"dodge: IFE single v1 ", b"dodge: RAW10 pixels v1 ", b"dodge: IFE done v1 ",
             b"dodge: CPAS static v1 ", b"dodge: CPAS stop v1 ", b"dodge: RT1 QoS v1 ",
-            b"dodge: WM stall v1 ", b"dodge: WM drain v1 ")):
+            b"dodge: WM stall v1 ", b"dodge: WM drain v1 ", b"dodge: CSID restore v1 ",
+            b"dodge: CSI shutdown v2 ")):
         raise ValueError("single RAW10 frame requires CPAS, the one-address writer and pixel validation")
     if burst_mode >= 8 and not all(m in kernel for m in (
             b"dodge: video check v1 ", b"dodge: IFE video v1 ", b"dodge: IFE video end v1 ")):

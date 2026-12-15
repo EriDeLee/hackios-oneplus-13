@@ -458,6 +458,19 @@ dc_phy_observe(struct dodge_cam_board *b, unsigned i, struct dc_phy_state *s)
 }
 
 static void
+dc_shutdown_path(struct dc_rx *rx, struct dc_writer *w, struct dc_dma *m, struct dc_link *l, struct dc_fabric *f)
+{
+	if (rx->blocked) return;
+	/* DMA retains its backing on an uncertain fence. No register
+	 * accesses to the receiver or PHY after AXI shutdown. */
+	if (!dc_writer_drain(w) || !dc_dma_down(m) || !dc_link_restore(l, w->drained) ||
+	    !dc_rt_down(f) || !dc_link_down(l)) rx->blocked = true;
+	printf("dodge: CSI shutdown v2 %u %u %u %u %u %u %u\n", (unsigned)w->drained,
+	    (unsigned)m->translated, (unsigned)l->csid, (unsigned)l->phy_owned,
+	    f->channels, l->gates, (unsigned)rx->blocked);
+}
+
+static void
 dc_burst_probe(struct dodge_cam_board *b)
 {
 	enum dc_phy_condition initial[2];
@@ -498,8 +511,7 @@ dc_burst_probe(struct dodge_cam_board *b)
 			if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
 			dc_burst_wait(1000);
 		}
-		if (!b->rx.blocked && (!dc_writer_drain(&writer) || !dc_dma_down(&dma) ||
-		    !dc_rt_down(&fabric) || !dc_link_down(&link))) b->rx.blocked = true;
+		dc_shutdown_path(&b->rx, &writer, &dma, &link, &fabric);
 		if (b->burst >= 5) printf("dodge: CSI fabric v1 %u %u %u %u %u %u\n", fabric.stage,
 		    (unsigned)bus, fabric.gates, (unsigned)fabric.voted, fabric.gcc, (unsigned)b->rx.blocked);
 		if (b->burst == 7) {

@@ -123,8 +123,7 @@ dc_video_end(struct dc_video *v)
 		if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
 		dc_burst_wait(1000);
 	}
-	if (!b->rx.blocked && (!dc_writer_drain(&v->writer) || !dc_dma_down(&v->dma) ||
-	    !dc_rt_down(&v->fabric) || !dc_link_down(&v->link))) b->rx.blocked = true;
+	dc_shutdown_path(&b->rx, &v->writer, &v->dma, &v->link, &v->fabric);
 	const struct dodge_cam_ops ops = dc_video_ops(v);
 	bool released = dodge_camera_power_down(&ops, &v->resources);
 	v->powered = false;

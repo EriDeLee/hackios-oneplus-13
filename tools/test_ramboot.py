@@ -288,6 +288,10 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() +
                                 b"\0dodge: CPAS static v1 \0dodge: CPAS stop v1 \0dodge: RT1 QoS v1 "
                                 b"\0dodge: WM stall v1 \0dodge: WM drain v1 ")
+        with self.assertRaisesRegex(ValueError, "requires CPAS"):
+            self.build(*direct, "frame")
+        self.kernel.write_bytes(self.kernel.read_bytes() +
+                                b"\0dodge: CSID restore v1 \0dodge: CSI shutdown v2 ")
         cmd = self.build(*direct, "frame")[b"cmdline"][:-1].decode()
         self.assertIn("dodge_burst=7", cmd.split())
         with self.assertRaises(ValueError):
