@@ -4,7 +4,7 @@
 
 **通知中心要缩短绘制时间，控制中心要让绘制请求更早到。** R109 重复下拉通知中心，抬手后每次送屏对应 21.48 ms 的 GPU 执行区间，110 FPS 的预算只有 9.09 ms。控制中心重复下拉，从按下到面板准备完后的第一笔合成提交，中位数为 72.93 ms；这笔提交到 GPU 开始执行只隔了 0.64 ms。
 
-R109、R110 是带逐笔记录的诊断轮；R114、R115、R117 是正式计时轮。R121 手动试用用于核对启动、固件、调频与慢间隔的关系。
+R109、R110 是带逐笔记录的诊断轮；R114、R115、R117 是正式计时轮。R121 手动试用用于核对启动、固件、调频与慢间隔的关系。R122、R123 的设置启动分析见第 6 节，[构建 #118](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49524820880) 的单项对照见第 7 节。
 
 ## 1. 同样下拉，等待发生在哪里
 
@@ -131,7 +131,11 @@ R123 的 480.185 ms 中，462.995 ms 在后续 GPU 工作提交前，提交后�
 
 R123 重复拉下通知中心，三段松手后各 350 ms 内共送屏 52 次。GPU 执行占 1,040,189 µs，壁纸占其中 600,853 µs。两轮的 61 份壁纸分段报告全是 `incomplete`。Freedreno 在相邻标记指向同一命令位置时会写零，旧采样点在 Mesa 处理零值之前。现在仅在写入时已确认同位置、同一条追踪已有时间戳的情况下，使用 Mesa 原生的共用时间戳槽。读回失败仍算缺失。主机复现通过；原始日志没有逐标记数据，无法逐条还原这 61 份报告。
 
+**壁纸让位只值得先在通知中心试。** 在上述 3 段内，82 笔壁纸任务的 `Q` 记录前 50 ms 都有合成器提交，69 笔在 `Q` 时还有 3 笔旧任务未完成。对 R109 同方向、同阶段的 23 段复算，分别是 576/576 和 565/576。`Q` 晚于排队检查，这些是有机会影响的样本，不能当成实际让位次数。R123 控制中心对应的 3 段里没有壁纸任务，合成器占用 GPU 731.226 ms，下一笔提交之前的空档合计 247.605 ms。
+
 R122 私有缓存中与采样的 2,441、2,404、1,799 条指令片元程序吻合的三条记录，`loops` 都是 1。#107 只比较无循环程序。保留下来的 4 次换序比较均被拒绝，涉及 990 和 810 条指令。新诊断在单循环长程序首次编译时最多额外比较 8 次，`driver_profile.py` 单列循环体指令、空操作、估计等待及编译用时，保留原结果用于执行和缓存。正式图形候选另将 `fast_asin`、`fast_acos` 的末段改为融合乘加。主机与 #117 的 143,969,600 次二进制单精度结果逐位一致；还要核对真机像素、指令和耗时。
+
+**多任务测到一半退出的是手势助手。** R122 启动后 331.627 秒开始回收长期空闲进程。内核记录 `long-idle-exit 0 242s`，助手占 1,042 KiB。XNU 按[进程在该优先级停留的时间](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/kern/kern_memorystatus.c#L6847-L6903)判断。R122 可管理内存 5,836 MiB，落在[默认 240 秒的档位](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/kern/kern_memorystatus.c#L280-L339)。前一次动作在 326.766 秒已经正常结束，正在执行下一条手势也没能阻止回收。R123 的助手在 211.142 秒正常退出，尚未跨过这个门槛。长测须验证整个 600 秒动作期间的进程状态和完整输入。
 
 ## 7. 一次只改一个变量
 
@@ -195,7 +199,7 @@ python tools/dispatch_profile.py R117_LOG control-48 4
 [xnu-retire]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c#L138-L198
 [dodge-touch]: ../kernel/files/bsd/dev/dodge/dodge_synaptics.c#L291-L305
 [loader]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnuloader/loader_05_layout_run_kernel.inc#L902-L961
-[boot]: ../tools/ramboot.py#L89-L93
+[boot]: ../tools/ramboot.py#L94-L98
 [desktop]: https://github.com/EriDeLee/hackios-oneplus-13/commit/995ecf92103f738505eedd314c3faf0aedc27973
 [battery]: https://github.com/EriDeLee/hackios-oneplus-13/commit/fd7d36685d29fbc915a4a900c065d3551320c0e3
 [board]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu26/patches/71-pexpert%25pexpert%25arm64%25board_config.h.patch
@@ -204,5 +208,5 @@ python tools/dispatch_profile.py R117_LOG control-48 4
 [cpu-heat]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/annibale/annibale_cpufreq.c#L503-L546
 [k90-cpu]: https://github.com/iola1999/hackios-redmi-k90-annibale/blob/e5583d305f5ac723df5d60fedc8b79508cd31ac6/docs/analysis/2026-12-01-rca-eng16-cpus-ab.md
 [k90-preempt]: https://github.com/iola1999/hackios-redmi-k90-annibale/blob/e5583d305f5ac723df5d60fedc8b79508cd31ac6/docs/analysis/2026-12-01-rca-x4-preempt-gpu-crash.md
-[helper]: ../tools/build_images.py#L1907-L1918
+[helper]: ../tools/build_images.py#L1912-L1923
 [ucode]: https://github.com/iola1999/hackios-xnu-kernel/blob/6d823338cce25fc60fc82036db2eb1f57197d63b/xnu/files/bsd/dev/adreno8/adreno8_gpu.c#L165-L189
