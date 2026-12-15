@@ -539,6 +539,26 @@ fell to 48.08 FPS 1% Low, with 107 transfers in its worst rolling second.
 The six home-page swipes after the panels scored 25.63 FPS 1% Low (three
 tail samples). The ten-minute acceptance run was not attempted.
 
+#### Metal memory accounting
+
+The [allocation adapter](tools/patch_dodge_memory.py) replaces the device's
+constant zero with live storage at the allocator used by the AIR screen.
+The Metal device and Mesa have separate kernel connections. Asking just
+the device's connection would miss Mesa's allocations. An atomic counter
+tracks newly allocated and reactivated BOs until their last reference
+goes away. Heap blocks count once, not once per slice. Imports, views and
+unused cache entries do not add a second charge. Private textures report
+their backing size, including padding, and update it on purge and restore.
+The number is a driver working set, not the total physical footprint or
+the kernel's idle pool. The suggested limit stays at 512 MiB for comparison.
+
+This follows [dada's active-block accounting](https://github.com/superboyyy/hakios-arm64e-dada/blob/f1ae906fcc43ba8f763663257724ba938fb820ab/gpu2/patches/metal2vulkan-720ef1c-dada.patch#L941-L960)
+on the native Freedreno path. Use `dodge-offscreen --memory` on the matching
+driver to check two native-size textures and a view before the pixel tests.
+The diagnostic GPU pass profile logs `dodge: Metal memory queries` in the
+compositor. Compare the frequency of those queries, allocation peaks and
+frame times on the same UI workload before attributing a speedup.
+
 For a local JSON report of the actual slowest 1% and contact edges, use
 `python tools/frame_profile.py FIRST_LOG notices-48 SEQUENCE --next SECOND_LOG`.
 The [profiler](tools/frame_profile.py) works on timing-only captures too.
