@@ -17,6 +17,7 @@ CLOCK = re.compile(r"tl: R clock ao (\d+) mach (\d+)\s*$")
 SAMPLE = re.compile(r"dodge: ao (\d+) (\d+) (\d+)\s*$")
 REFS = re.compile(r"dodge: refs (\d+) (\d+) (\d+) (\d+)\s*$")
 SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
+SCRATCH = re.compile(r"dodge: scratch (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 POSTER = "MercuryPosterExtension"
 COMPOSITOR = "backboardd"
 
@@ -66,6 +67,7 @@ def clock_offset(anchors, samples):
 class Timeline:
     def __init__(self, lines, touches):
         queued, retired, self.refs, self.sources = {}, {}, {}, {}
+        self.scratch = {}
         anchors, samples = set(), set()
         for line in lines:
             if "tl: Q " in line and (m := QUEUE.search(line)):
@@ -87,12 +89,20 @@ class Timeline:
             elif "dodge: source " in line and (m := SOURCE.search(line)):
                 swap, end, sid, seed, fence = map(int, m.groups())
                 unique(self.sources, (swap, end), (sid, seed, fence))
+            elif "dodge: scratch " in line and (m := SCRATCH.search(line)):
+                fence, count, missed, size, start, end = map(int, m.groups())
+                if not fence or not (count or missed) or (
+                    (size < 8 << 20 or not start or end - start < 1000) if count
+                    else (size or start or end)
+                ):
+                    raise ValueError("invalid first-use allocation record")
+                unique(self.scratch, fence, (count, missed, size, start, end))
             elif "GPU recovery completed" in line or "dodge: GPU terminal" in line:
                 raise ValueError("GPU recovery or loss in capture")
 
         self.jobs = []
         self.clock = None
-        if not (queued or retired or anchors or samples or self.refs or self.sources):
+        if not (queued or retired or anchors or samples or self.refs or self.sources or self.scratch):
             return
         offset, self.clock = clock_offset(anchors, samples)
         down, up = touches[0].down, touches[-1].up
@@ -112,6 +122,8 @@ class Timeline:
             job = Job(fence, *queued[fence], start + offset, end + offset)
             if not 0 < start <= end or job.queued > job.end:
                 raise ValueError("inconsistent GPU timestamps")
+            if fence in self.scratch and (job.client != COMPOSITOR or self.scratch[fence][-1] > job.queued):
+                raise ValueError("inconsistent first-use allocation owner or time")
             if self.jobs and (self.jobs[-1].end > job.start or self.jobs[-1].queued > job.queued):
                 raise ValueError("overlapping or unordered GPU jobs")
             self.jobs.append(job)
@@ -146,6 +158,7 @@ class Timeline:
     def contact_stats(self, touches):
         work = Counter()
         ahead = Counter()
+        allocations = Counter()
         for touch in touches:
             for job, us in self.intersect(touch.down, touch.up):
                 work[job.client] += us
@@ -155,6 +168,12 @@ class Timeline:
             if job.client != COMPOSITOR or index < 0 or job.queued > touches[index].up:
                 continue
             ahead["submissions"] += 1
+            if job.fence in self.scratch:
+                count, missed, _, begin, end = self.scratch[job.fence]
+                allocations["records"] += 1
+                allocations["buffers"] += count
+                allocations["overwritten"] += missed
+                allocations["longest_us"] = max(allocations["longest_us"], end - begin)
             poster = [(j, us) for j, us in self.intersect(job.queued, job.start)
                       if j.client == POSTER and j.fence < job.fence]
             overlap = sum(us for _, us in poster)
@@ -182,6 +201,7 @@ class Timeline:
             "contact_busy_pct": round(sum(work.values()) * 100 / duration, 2),
             "gpu_us_per_transfer": round(sum(work.values()) / frames, 2) if frames else None,
             "compositor": dict(ahead),
+            "first_use": dict(allocations) if allocations else None,
         }
 
     def describe(self, row, clipped):
@@ -204,6 +224,18 @@ class Timeline:
                               "gpu_us": job.end - job.start, "eop_to_ready_us": ready - job.end,
                               "queue_to_start_us": job.start - job.queued,
                               "history": self.history(job)}
+            # Only a direct source match establishes first use in this
+            # submission. This is temporal overlap, not a causal latency sum.
+            if fence in self.scratch:
+                count, missed, size, begin, end = self.scratch[fence]
+                prev = row["end_us"] - row["interval_us"]
+                stop = prev + clipped["before_swap_us"]
+                info["source"]["first_use"] = {
+                    "buffers": count, "overwritten": missed,
+                    "longest_us": end - begin if count else None,
+                    "capacity_bytes": size if count else None,
+                    "pre_swap_overlap_us": max(0, min(stop, end) - max(prev, begin)) if count else None,
+                }
         return info
 
 

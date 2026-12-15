@@ -29,6 +29,28 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_first_use_only_matches_real_source_and_clips_overlap(self):
+        lines = [s.replace("1001000 997500 998000", "1001000 1006000 1007000")
+                  .replace("backboardd at 1000000", "backboardd at 1005000") for s in scene()]
+        record = "dodge: scratch 4 3 1 37748736 998000 1004000"
+        result = profile(lines + [record, record], 7, "glide")
+        self.assertEqual(result["gpu"]["first_use"],
+                         {"records": 1, "buffers": 3, "overwritten": 1, "longest_us": 6000})
+        source = result["tail"][0]["gpu"]["source"]["first_use"]
+        self.assertEqual(source["capacity_bytes"], 37748736)
+        self.assertEqual(source["pre_swap_overlap_us"], 3000)
+        missing = profile(lines + ["dodge: scratch 4 0 1 0 0 0"], 7, "glide")
+        self.assertIsNone(missing["tail"][0]["gpu"]["source"]["first_use"]["longest_us"])
+        unrelated = profile(lines + [record.replace("scratch 4", "scratch 15")], 7, "glide")
+        self.assertNotIn("first_use", unrelated["tail"][0]["gpu"]["source"])
+        self.assertIsNone(unrelated["gpu"]["first_use"])
+
+    def test_reject_invalid_first_use_records(self):
+        for record in ("4 0 1 9000000 1 2", "4 2 0 9000000 950000 1000001",
+                       "4 1 0 8192 900000 990000", "2 1 0 9000000 900000 995000"):
+            with self.assertRaisesRegex(ValueError, "first-use"):
+                profile(scene() + ["dodge: scratch " + record], 7, "glide")
+
     def test_turns_use_gap_start_and_independent_job_start(self):
         # Two cycles, one complete Today-side reversal. Both endpoints
         # resemble this reversal modulo one second, but neither is a turn.

@@ -316,7 +316,7 @@ dodgeTargetBand(uint64_t size)
 
 /* Display-only counters, protected by gGPULock. */
 static struct {
-\tuint32_t hits, made, rounded, exact_retry;
+\tuint32_t hits, made, rounded, exact_retry, retired_checks, retired_hits;
 \tuint32_t hit_band[8], new_band[8], redirected, low_budget, ordinary;
 \tuint64_t extra, slowest, making, allocated, peak_budget;
 } dodgeTargets;
@@ -384,6 +384,9 @@ dodgeTargetReport(void)
 \t    "redirected %u low budget %u ordinary age %u\\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
 \t    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], dodgeTargets.redirected, dodgeTargets.low_budget,
 \t    dodgeTargets.ordinary);
+\tif (dodgeTargets.retired_checks)
+\t\tIOLog("dodge: retired targets %u taken of %u matches\\n",
+\t\t    dodgeTargets.retired_hits, dodgeTargets.retired_checks);
 \tdodgeTargets = {};
 }""",
     )
@@ -420,6 +423,8 @@ dodgeTargetReport(void)
 \t}
 \t/* A reap can evict the matching idle target we are about to use.
 \t * Keep the normal expiry, best-fit selection and flag checks below. */
+\tgpu_kept retired = {};
+\tuint32_t retired_index = fLeftCount;
 \tif (size >= DODGE_LARGE_TARGET && fLeftCount && platform_is_dodge()) {
 \t\tbool cached = false;
 \t\tuint64_t lifetime;
@@ -432,16 +437,44 @@ dodgeTargetReport(void)
 \t\t\t\tbreak;
 \t\t\t}
 \t\t}
-\t\tif (!cached) reap(&garbage, GPU_REAP_SUBMIT_BUDGET);
+\t\t/* With no idle budget reap() would immediately unmap even an
+\t\t * exact ready match. Otherwise keep the existing cache policy. */
+\t\tif (!cached && fDodgeDisplayClient && gGPUKeep && fBufferCount < GPU_BUFFERS &&
+\t\t    !dodgeKeptBudget(false)) {
+\t\t\tretired_index = dodgeRetiredCandidate(fLeft, fLeftCount, size, request->flags);
+\t\t\tif (retired_index < fLeftCount) {
+\t\t\t\tconst gpu_left &entry = fLeft[retired_index];
+\t\t\t\tdodgeTargets.retired_checks++;
+\t\t\t\tif (OSDynamicCast(IOBufferMemoryDescriptor, entry.memory) &&
+\t\t\t\t    annibale_gpu_done(entry.fence))
+\t\t\t\t\tretired = {entry.memory, entry.address, entry.size, began, entry.flags};
+\t\t\t}
+\t\t}
+\t\tif (!cached && !retired.memory) reap(&garbage, GPU_REAP_SUBMIT_BUDGET);
 \t\tif (gGPUReported || !annibale_gpu_ready()) {
 \t\t\tioUnlock(io, acq);
 \t\t\tgpuGarbageFlush(&garbage);
 \t\t\treturn kIOReturnNotReady;
 \t\t}
 \t}
-\tstruct gpu_kept * found = NULL;
+\tstruct gpu_kept * found = retired.memory ? &retired : NULL;
 \tuint64_t old;""",
     )
+    selector = Path(__file__).resolve().parents[1] / 'kernel/files/iokit/Kernel/DodgeRetiredTarget.inc'
+    replace_once(memory, '/* With the lock held, the GPU done with the buffer:',
+                 selector.read_text('utf-8') + '\n/* With the lock held, the GPU done with the buffer:')
+    replace_once(memory, '\tfor (uint32_t i = 0; i < GPU_KEPT; i++) {\n\t\tstruct gpu_kept * k = &fKept[i];\n\n\t\tif (k->memory != NULL && began - k->since',
+                 '\tfor (uint32_t i = 0; !retired.memory && i < GPU_KEPT; i++) {\n\t\tstruct gpu_kept * k = &fKept[i];\n\n\t\tif (k->memory != NULL && began - k->since')
+    replace_once(memory, '\t\t\tfound->memory = NULL;\n\t\t\tfKeptBytes -= found->size;',
+                 """\t\t\tif (found == &retired) {
+\t\t\t\t/* Same critical section as selection; no wait or
+\t\t\t\t * unlock between validation and ownership transfer. */
+\t\t\t\tfLeft[retired_index] = fLeft[--fLeftCount];
+\t\t\t\tdodgeTargets.retired_hits++;
+\t\t\t} else {
+\t\t\t\tfound->memory = NULL;
+\t\t\t\tfKeptBytes -= found->size;
+\t\t\t}""")
     # A concurrent return, or the reap above, can be newer than this
     # request. Unsigned subtraction would expire the very entry we want.
     replace_once(memory, "k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET",
@@ -541,11 +574,58 @@ dodgeTargetReport(void)
 def patch_frame_trace(xfiles: Path) -> None:
     """Sample shared surface uses under the existing lock, before updating drawn."""
     submit = xfiles / "iokit/Kernel/AnnibaleGPUSubmit.inc"
+    # Keep only the first use of slow, private compositor allocations.
+    # One small index in the padding before fence; no per-client shadow copy
+    # of the 8192-entry buffer table. Allocation, submit and close all hold
+    # gGPULock. No addresses or buffer handles leave the kernel.
+    cpp = submit.with_name("AnnibaleGPU.cpp")
+    memory = submit.with_name("AnnibaleGPUMemory.inc")
+    replace_once(cpp, "\tuint32_t                        fence;          /* the last submission",
+                 "\tuint16_t                        dodgeSample;\n\tuint32_t                        fence;          /* the last submission")
+    replace_once(memory, "/* The descriptor and IOVA remain owned until unmap",
+                 """/* Accessed only while holding gGPULock. An overwritten slot
+ * loses a sample, never attributes it to another BO. */
+static struct {
+\tconst gpu_buffer *owner;
+\tuint64_t began, made;
+} dodgeAllocations[256];
+static uint32_t dodgeNextAllocation;
+
+/* The descriptor and IOVA remain owned until unmap""")
+    # The kept path already zeroes the entire destination handle.
+    replace_once(memory, "\t\t\tb = &fBuffers[i];\n\t\t\t*handle = i + 1;",
+                 "\t\t\tb = &fBuffers[i];\n\t\t\tb->dodgeSample = 0;\n\t\t\t*handle = i + 1;")
+    replace_once(memory, "\t\t\tif (cost > dodgeTargets.slowest) dodgeTargets.slowest = cost;",
+                 """\t\t\tif (cost > dodgeTargets.slowest) dodgeTargets.slowest = cost;
+\t\t\tif (gpu_log) {
+\t\t\t\tuint64_t ns;
+\t\t\t\tabsolutetime_to_nanoseconds(cost, &ns);
+\t\t\t\tif (ns >= 1000000) {
+\t\t\t\t\tuint32_t slot = dodgeNextAllocation++ & 255u;
+\t\t\t\t\tdodgeAllocations[slot] = {b, began, began + cost};
+\t\t\t\t\tb->dodgeSample = (uint16_t)(slot + 1);
+\t\t\t\t}
+\t\t\t}""")
     replace_once(submit, "\t\tuint32_t big = 0, all_words = 0;", """\t\tuint32_t big = 0, all_words = 0;
-\t\tuint32_t surfaces = 0, recent = 0, outside = 0;""")
+\t\tuint32_t surfaces = 0, recent = 0, outside = 0;
+\t\tuint32_t sampled = 0, missed = 0;
+\t\tuint64_t longest = 0, first = 0, capacity = 0;""")
     # Inside gpu_log's existing BO walk. A bit means two submits named the
     # same surface object, not necessarily a write followed by a read.
     replace_once(submit, "\t\t\tbig += b != NULL && b->size >= (4u << 20);", """\t\t\tbig += b != NULL && b->size >= (4u << 20);
+\t\t\tif (b && b->dodgeSample) {
+\t\t\t\tauto &a = dodgeAllocations[b->dodgeSample - 1];
+\t\t\t\tb->dodgeSample = 0;
+\t\t\t\tif (a.owner == b) {
+\t\t\t\t\tsampled++;
+\t\t\t\t\tif (a.made - a.began > longest) {
+\t\t\t\t\t\tfirst = a.began;
+\t\t\t\t\t\tlongest = a.made - first;
+\t\t\t\t\t\tcapacity = b->size;
+\t\t\t\t\t}
+\t\t\t\t\ta.owner = NULL;
+\t\t\t\t} else missed++;
+\t\t\t}
 \t\t\tif (b && b->surface) {
 \t\t\t\tsurfaces++;
 \t\t\t\tuint32_t prior = b->surface->drawn;
@@ -557,7 +637,15 @@ def patch_frame_trace(xfiles: Path) -> None:
 \t\t\t\t\toutside++;
 \t\t\t}""")
     replace_once(submit, "\t\t    request->nr_bos, big, all_words);", """\t\t    request->nr_bos, big, all_words);
-\t\tannibale_tl("dodge: refs %u %u %u %u\\n", request->fence, surfaces, recent, outside);""")
+\t\tannibale_tl("dodge: refs %u %u %u %u\\n", request->fence, surfaces, recent, outside);
+\t\tif (sampled || missed) {
+\t\t\tuint64_t begin_ns, end_ns;
+\t\t\tabsolutetime_to_nanoseconds(first, &begin_ns);
+\t\t\tabsolutetime_to_nanoseconds(first + longest, &end_ns);
+\t\t\tannibale_tl("dodge: scratch %u %u %u %llu %llu %llu\\n", request->fence,
+\t\t\t    sampled, missed, (unsigned long long)capacity, (unsigned long long)(begin_ns / 1000),
+\t\t\t    (unsigned long long)(end_ns / 1000));
+\t\t}""")
     # Bound clock conversion error without changing the legacy boot anchor.
     hfi = xfiles / "bsd/dev/adreno8/adreno8_hfi.c"
     replace_once(hfi, '\t\tannibale_tl("tl: R %u ctx ', '''\t\tif (!(msg[2] & 255u)) {
