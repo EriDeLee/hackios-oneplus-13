@@ -95,7 +95,10 @@ scan_schedule(void)
 	CHECK(!dodge_scan_whole_band(&five));
 	history.seen[52] = second;
 	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 20 * second) == DODGE_REUSE);
-	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 21 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 21 * second) == DODGE_SKIP);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, true, 41 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, true, second, true, 21 * second) == DODGE_VISIT);
+	CHECK(dodge_scan_action(&history, 5260, true, true, true, false, 0, false, 21 * second) == DODGE_VISIT);
 	CHECK(dodge_scan_action(&history, 5260, true, true, false, false, 0, true, 4 * second) == DODGE_VISIT);
 	CHECK(dodge_scan_action(&history, 5260, true, false, true, false, 0, true, 2 * second) == DODGE_VISIT);
 	CHECK(!dodge_scan_fresh(second, 0, 60) && !dodge_scan_fresh(second, second + 1, 60));

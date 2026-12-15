@@ -95,6 +95,8 @@ def patch_apple(apple, change):
 
 def patch_worker(sta, header, change):
     change(header, '\tbool passive;', '\tbool passive, specific;')
+    change(header, '\tint (*scan)(const struct annibale_sta_scan *what);',
+           '\tint (*scan)(const struct annibale_sta_scan *what);\n\tvoid (*complete_list)(const struct annibale_sta_scan *what);')
     change(header, 'ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK };',
            'ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_WPA2_EAP };')
     change(header, 'struct annibale_sta_state {', 'struct annibale_sta_state {\n\tint security;')
@@ -107,7 +109,7 @@ def patch_worker(sta, header, change):
 int      annibale_sta_eap_key(uint64_t generation, const uint8_t *msk);
 int      annibale_sta_ask_leave(void);''')
     change(header, '#ifdef KERNEL\n/* ---- the station side ---- */',
-           'bool lx_os_scan_pending_control(void);\n\n#ifdef KERNEL\n/* ---- the station side ---- */')
+           'bool lx_os_scan_pending_control(void);\nbool lx_os_scan_pending_work(void);\n\n#ifdef KERNEL\n/* ---- the station side ---- */')
     change(sta, 'static void\nheard_one(', '''#include "dodge_eap.inc"
 
 bool
@@ -119,8 +121,23 @@ lx_os_scan_pending_control(void)
 \treturn pending;
 }
 
+bool
+lx_os_scan_pending_work(void)
+{
+\tlck_mtx_lock(&sta_lock);
+\tbool pending = !sta_ops || !sta_on || asked_power || asked_leave || asked_join || asked_scans_count;
+\tlck_mtx_unlock(&sta_lock);
+\treturn pending;
+}
+
 static void
 heard_one(''')
+    # Keep sta_calls set through this optional tail so detach cannot
+    # free the driver. The next request publishes the merged AP cache.
+    change(sta, '\t\t\tannibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, error);',
+           '''\t\t\tannibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, error);
+\t\t\tif (!error && ops->complete_list && !lx_os_scan_pending_work())
+\t\t\t\tops->complete_list(&scan);''')
     # Leave pending acknowledgements in order: join takes priority over
     # scans, which can then use the results while en0 starts DHCP.
     change(sta, 'while (sta_ops == ops && !asked_leave && !asked_power) {',
@@ -282,9 +299,11 @@ def patch_scans(src, change):
 \tradio->heard_count = 0;''')
     change(rx, '\tint channels = 0, ret;', '''\tint channels = 0, ret;
 \tbool ordinary = what && !what->specific && !name_length && !quiet && !what->dwell_ms;
-\tbool fallback = false, retried = false;
+\tbool filling = radio->scans.filling;
+\tbool fallback = false, retried = false, longer = false;
 \tbool reused = false, cancelled = false;
-\tuint64_t now = lx_os_nanoseconds();''')
+\tuint64_t now = lx_os_nanoseconds();
+\tradio->scans.remainder = false;''')
     change(rx, '\trequest->req.wiphy = hw->wiphy;', '''\trequest->req.wiphy = hw->wiphy;
 select_channels:
 \trequest->req.n_channels = 0;
@@ -301,13 +320,18 @@ select_channels:
 	bool joined = radio->joined, results = radio->heard_count != 0;
 	uint64_t joined_at = radio->joined_at;
 	lx_os_unlock();
+	if (filling && (!broad || joined || lx_os_scan_pending_work())) {
+		kfree(request);
+		return ECANCELED;
+	}
 	for (unsigned i = 0; i < eligible; i++) {
 		unsigned mhz = request->req.channels[i]->center_freq;
 		bool slow = mhz >= 5000 &&
 		    (request->req.channels[i]->flags & (IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR)) != 0;
-		if (fallback && !slow) continue;
+		if ((fallback || filling) && !slow) continue;
+		if (filling && dodge_scan_fresh(now, radio->scans.seen[dodge_scan_channel(mhz)], 20)) continue;
 		enum dodge_scan_action action = dodge_scan_action(&radio->scans, mhz, slow,
-		    ordinary && !fallback, broad, joined, joined_at, results, now);
+		    ordinary && !fallback && !filling, broad, joined, joined_at, results, now);
 		if (action == DODGE_REUSE) reused = true;
 		if (action == DODGE_SKIP) deferred++;
 		if (action == DODGE_VISIT) request->req.channels[selected++] = request->req.channels[i];
@@ -315,7 +339,7 @@ select_channels:
 	request->req.n_channels = selected;
 	bool cold_24 = !fallback && !retried && dodge_scan_cold_24(&five, selected,
 	    ordinary, joined, radio->scans.started);
-	if (broad) {
+	if (broad && !filling) {
 		static unsigned reports;
 		if (reports++ < 32)
 			lx_tell("dodge: Peach list eligible %u visit %u deferred %u fallback %u\n",
@@ -330,6 +354,12 @@ select_channels:
 			lx_tell("dodge: Peach recent results, %u access points\n", radio->heard_count);
 			return 0;
 		}''')
+    change(rx, '\tif (what != NULL && what->dwell_ms != 0) {',
+           '''\t/* On an empty cold 2.4 abort use the stock active dwell (50 ms)
+\t * for just its one retry. The ordinary 25 ms override excludes
+\t * nonzero duration. Leave caller-specified dwell untouched. */
+\tif (longer) request->req.duration = 50;
+\tif (what != NULL && what->dwell_ms != 0) {''')
     change(rx, '\tradio->scan = 1;', '\tradio->scans.started = began;\n\tradio->scan = 1;')
     # A foreground join should not wait for the rest of a 10-second
     # firmware scan. Cancel through ath12k, with neither lock held on entry.
@@ -337,7 +367,7 @@ select_channels:
            '''\t\t\tlx_os_sleep(&radio->scan, 40 * 1000000ull);
 \t\t\tif (radio->scan == 1 && radio->ops->cancel_hw_scan && (what || radio->selecting)) {
 \t\t\t\tlx_os_unlock();
-\t\t\t\tbool pending = lx_os_scan_pending_control();
+\t\t\t\tbool pending = filling ? lx_os_scan_pending_work() : lx_os_scan_pending_control();
 \t\t\t\tlx_os_lock();
 \t\t\t\tif (pending && radio->scan == 1) { cancelled = true; break; }
 \t\t\t}''')
@@ -349,11 +379,14 @@ select_channels:
 		    lx_os_nanoseconds() - began < 1000000000ull && !lx_os_scan_pending_control()) {
 			lx_os_lock();
 			bool stable = radio->registered && !radio->applying && !radio->joined;
+			longer = true;
+			for (unsigned i = 0; i < radio->heard_count; i++)
+				if (radio->heard[i].frequency < 5000 && radio->heard[i].last >= began) longer = false;
 			lx_os_unlock();
 			if (stable) {
 				now = lx_os_nanoseconds();
-				lx_tell("dodge: Peach cold 2.4 retry after %llu ms\n",
-				    (unsigned long long)((now - began) / 1000000));
+				lx_tell("dodge: Peach cold 2.4 retry after %llu ms dwell %u\n",
+				    (unsigned long long)((now - began) / 1000000), longer ? 50u : 25u);
 				retried = true;
 				reused = false;
 				goto select_channels;
@@ -368,7 +401,7 @@ select_channels:
 \t\t\tunsigned index = dodge_scan_channel(request->req.channels[i]->center_freq);
 \t\t\tif (index) radio->scans.seen[index] = now;
 \t\t}
-\t\tif (broad) radio->scans.last_list = now;
+\t\tif (broad && !filling) radio->scans.last_list = now;
 \t\t/* An empty fast 5 GHz sweep must not hide a passive-only site.
 \t\t * Finish the slow part on this worker, with just one SCAN_DONE.
 \t\t * Never use a 2.4 GHz beacon as evidence of a populated 5 GHz band. */
@@ -379,7 +412,9 @@ select_channels:
 \t\t\t\tpopulated = radio->heard[i].frequency >= 5000 &&
 \t\t\t\t    dodge_scan_fresh(now, radio->heard[i].last, 2);
 \t\t\tlx_os_unlock();
-\t\t\tif (!populated && !lx_os_scan_pending_control()) {
+\t\t\tif (populated) {
+\t\t\t\tradio->scans.remainder = true;
+\t\t\t} else if (!lx_os_scan_pending_control()) {
 \t\t\t\tfallback = true;
 \t\t\t\treused = false;
 \t\t\t\tgoto select_channels;
@@ -392,6 +427,30 @@ select_channels:
 \t\treturn ECANCELED;
 \t}
 \treturn (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);''')
+    change(join, 'static void\nboundary_heard(', r'''/* The station thread has already published the fast list. Finish
+ * only its deferred frequencies, using the same original request.
+ * No extra completion, client-visible list mutation or recurring work. */
+static void
+dodge_complete_list(const struct annibale_sta_scan *what)
+{
+	struct lx_radio *radio = the_radio;
+	if (!radio || !radio->scans.remainder) return;
+	radio->scans.remainder = false;
+	if (!radio->registered || !radio->vif || radio->joined || radio->sta ||
+	    radio->joining || radio->selecting || radio->eap_control || radio->applying ||
+	    !radio->ops->cancel_hw_scan || !what || what->specific || what->passive ||
+	    what->ssid_length || what->dwell_ms || lx_os_scan_pending_work()) return;
+	unsigned long long began = lx_os_nanoseconds();
+	radio->scans.filling = true;
+	int error = lx_scan(radio, what->ssid, 0, false, what);
+	radio->scans.filling = false;
+	lx_tell("dodge: Peach list remainder result %d in %llu ms\n",
+	    error, (lx_os_nanoseconds() - began) / 1000000ull);
+}
+
+static void
+boundary_heard(''')
+    change(join, '\t.scan = boundary_scan,', '\t.scan = boundary_scan,\n\t.complete_list = dodge_complete_list,')
 
 
 def patch_dwell(kdir, change):

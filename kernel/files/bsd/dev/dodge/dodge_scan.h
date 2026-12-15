@@ -1,11 +1,12 @@
-/* Peach scan policy. Only the station worker owns this history. An
- * explicit passive, timed or directed request must still reach firmware. */
+/* The station worker owns list scheduling. `started` is shared with
+ * reception under the radio lock. Explicit requests still reach firmware. */
 #ifndef DODGE_SCAN_H
 #define DODGE_SCAN_H
 
 struct dodge_scan_history {
 	uint64_t seen[200];
 	uint64_t last_list, started;
+	bool remainder, filling;
 };
 
 static inline unsigned
@@ -79,9 +80,14 @@ dodge_scan_action(const struct dodge_scan_history *history, unsigned mhz, bool s
 	/* Only full-band lists may defer slow 5 GHz channels. Narrow requests
 	 * and the empty-band fallback keep the original listening times. */
 	if (broad && slow && mhz >= 5000) {
+		if (have_results && dodge_scan_fresh(now, history->seen[index], 20)) return DODGE_REUSE;
 		if (!history->last_list || (have_results && dodge_scan_fresh(now, history->last_list, 2)))
 			return DODGE_SKIP;
-		if (have_results && dodge_scan_fresh(now, history->seen[index], 20)) return DODGE_REUSE;
+		/* Refresh previously covered channels after publishing the fast
+		 * list. If that work was interrupted, force a foreground visit on
+		 * the next refresh instead of indefinitely postponing discovery. */
+		if (!joined && have_results && history->seen[index] &&
+		    dodge_scan_fresh(now, history->seen[index], 40)) return DODGE_SKIP;
 	}
 	return DODGE_VISIT;
 }
