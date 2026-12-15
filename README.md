@@ -621,6 +621,17 @@ rows. CI runs the [host test](tools/test_dodge_offscreen.c) and signs the
 iOS executable. The normal image does not include it. A host pass does
 not verify the GPU result or measure FPS.
 
+The same executable accepts `--render` for [E1](userland/dodge_sample.inc).
+It uses two shader functions from the device's 23G90 system library.
+An indexed 60×60 grid exercises both index widths, nonzero constant-buffer
+offsets, nearest and linear filtering, a moving scissor and four simultaneous
+outputs: premultiplied source-over, a masked FP16 target, red-only writes
+and an unblended copy. The [CPU reference](userland/dodge_sample_oracle.h)
+checks the full image and row guards. Only linear-filtered RGB channels
+inside the scissor allow one level of error; masks, clear areas and alpha
+must match exactly. `--memory` also checks purge, restoration and initial
+zeroes. All modes require the native A830 backend.
+
 Build `macos-only` for the Metal front end, AIR and kernel together. On
 R39 both compositor processes use an interactive completion worker.
 The driver drains completions in FIFO batches, reuses binding lookups
