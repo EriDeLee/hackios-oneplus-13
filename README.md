@@ -597,6 +597,21 @@ brackets the GPU clock with two XNU clock reads. Older logs have only a
 boot anchor. The profiler rejects ambiguous, incomplete or non-serial GPU
 timelines. It does not change the scoring tool.
 
+`python tools/motion_profile.py FIRST_LOG action-settings SEQUENCE --next SECOND_LOG`
+separates the actual contact, switcher hold, interval across release and
+900 ms after release. A later transfer is required to cover that window.
+Older timed gestures use 350 ms. Check the page reached separately: a
+request name or a Settings GPU submission does not identify the pixels.
+The diagnostic profile samples main-loop work around the Core Animation
+observer order, including status-bar layout. These durations overlap.
+
+With the full GPU profile, `dodge: roles` records up to four imported
+surfaces per merged submission. The [motion report](tools/motion_profile.py)
+matches the kernel's prior-use bit to the exact surface identity and a
+recorded render target or sampler binding. Overflow, a different identity,
+or a gap in the 32-job history stays unclassified. A binding may be
+conditional in the shader; these counters never authorize discarding work.
+
 Kernel builds also publish a separate `dodge-offscreen` diagnostic. Its
 [Metal reference](userland/dodge_offscreen.m) clears and copies overlapping
 regions into a reused BGRA8 texture, waits for completion, then compares
