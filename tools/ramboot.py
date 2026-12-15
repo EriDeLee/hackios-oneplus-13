@@ -83,7 +83,7 @@ BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
 BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
-               "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13}
+               "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13, "native-fit": 14}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
 CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7,
                 "video": 8, "preview": 9}
@@ -391,6 +391,7 @@ def encode_xnup_payload(
                 (trial == "return-window" and (b"dodge: return window v1 " not in kernel or
                                                b"dodge: wire v1 " not in kernel)) or
                 (trial == "idle-big" and b"dodge: frequency inversion v1 " not in kernel) or
+                (trial == "native-fit" and b"dodge: native fit v1 " not in kernel) or
                 any(a.partition("=")[0] in incompatible for a in args) or
                 not all(m in kernel for m in PERF_MARKERS)):
             raise ValueError("performance trial needs its matching kernel and isolated timed native RAM profile")
@@ -478,7 +479,8 @@ def encode_xnup_payload(
             b"dodge: CSI shutdown v2 ")):
         raise ValueError("single RAW10 frame requires CPAS, the one-address writer and pixel validation")
     if burst_mode >= 8 and not all(m in kernel for m in (
-            b"dodge: video check v1 ", b"dodge: IFE video v1 ", b"dodge: IFE video end v1 ")):
+            b"dodge: video check v1 ", b"dodge: IFE video v1 ", b"dodge: IFE video end v1 ",
+            b"dodge: PHY5 inputs v1 ", b"dodge: sensor reset v1 ")):
         raise ValueError("camera video requires the two-slot mode-7 kernel")
     if burst_mode == 9 and ("cam=5" not in args or b"dodge: camera preview ready v1 " not in kernel or
                             b"dodge-camera-media-v1" not in helper or

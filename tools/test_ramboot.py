@@ -300,6 +300,9 @@ class ResidentKernelTests(unittest.TestCase):
             self.build(*direct, "video")
         self.kernel.write_bytes(self.kernel.read_bytes() +
                                 b"\0dodge: video check v1 \0dodge: IFE video v1 \0dodge: IFE video end v1 ")
+        with self.assertRaisesRegex(ValueError, "two-slot"):
+            self.build(*direct, "video")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: PHY5 inputs v1 \0dodge: sensor reset v1 ")
         video = self.build(*direct, "video")[b"cmdline"][:-1].decode()
         self.assertNotIn("cam=5", video)
         with self.assertRaisesRegex(ValueError, "camera preview"):
@@ -491,6 +494,11 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: frequency inversion v1 ")
         hint = self.build(*args, "--perf-trial", "idle-big")[b"cmdline"]
         self.assertEqual(hint.replace(b" dodge_perf=13 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "native-fit")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: native fit v1 ")
+        fit = self.build(*args, "--perf-trial", "native-fit")[b"cmdline"]
+        self.assertEqual(fit.replace(b" dodge_perf=14 ", b" "), base)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

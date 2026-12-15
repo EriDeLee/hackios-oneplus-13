@@ -35,16 +35,13 @@ dc_video_begin(struct dc_video *v, const uint8_t *sensor, const uint8_t *phy)
 	v->powered = true;
 	if (!b->mode_ok || !b->titan_owned) return false;
 	dc_rx_identify(&b->rx);
-	if (!b->rx.identified || !dc_extra_idle()) return false;
-	for (unsigned i = 0; i < 2; ++i) {
-		const struct dc_phy_rail *r = &dc_phy_rails[i];
-		struct dc_phy_state state;
-		if (annibale_cmd_db_lookup(r->name, NULL, NULL) != r->vrm ||
-		    !dc_channel(b, DCAM_COUNT + i, r->ppid, -1) ||
-		    dc_phy_observe(b, i, &state) != DC_PHY_POWERED) return false;
-	}
+	if (!b->rx.identified) return false;
+	enum dc_phy_condition initial[2];
+	if (!dc_supply_check(b, initial) || initial[0] != DC_PHY_POWERED || initial[1] != DC_PHY_POWERED)
+		return false;
 	v->dma.pair = true;
-	if (!dc_link_up(&v->link) || !dc_csi_cold(&v->link, true) || !dc_rt_up(&v->fabric) ||
+	if (!dc_link_up(&v->link) || !dc_link_inputs(b) ||
+	    !dc_csi_cold(&v->link, true) || !dc_rt_up(&v->fabric) ||
 	    !dc_csi_cold(&v->link, false) || !dc_dma_up(&v->dma) || !dc_link_program(&v->link, phy))
 		return false;
 	struct dc_phy_state rail;
@@ -120,7 +117,7 @@ dc_video_end(struct dc_video *v)
 	v->running = v->readable = false;
 	bool stopped = !b->observed.attempted || dc_burst_stop(&b->observed);
 	if (b->observed.attempted && !b->observed.stopped) {
-		if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
+		if (!dc_assert_reset(b)) b->rx.blocked = true;
 		dc_burst_wait(1000);
 	}
 	dc_shutdown_path(&b->rx, &v->writer, &v->dma, &v->link, &v->fabric);

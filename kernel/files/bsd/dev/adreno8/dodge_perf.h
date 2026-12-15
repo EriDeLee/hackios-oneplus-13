@@ -21,6 +21,7 @@ enum {
 	DODGE_TARGET_BANDS = 11,
 	DODGE_RETURN_WINDOW = 12,
 	DODGE_IDLE_BIG = 13,
+	DODGE_NATIVE_FIT = 14,
 };
 
 #ifdef __cplusplus
@@ -59,6 +60,19 @@ dodge_sweep_capacity(uint64_t request, uint64_t ordinary, uint64_t live, uint64_
 	if (budget < (320ull << 20) || !end || end <= ordinary || ordinary < request ||
 	    end - request > request / 4 || live > (512ull << 20) - end) return ordinary;
 	return end;
+}
+
+/* A 32–34 MiB miss can back the next full-size attachment. R171–173
+ * repeatedly wired 37,470,208 or 37,650,432 bytes. Only promote within
+ * this one class, with at most 1/8 padding and no speculative allocation
+ * above the working-set guide. This never changes an existing match. */
+static inline uint64_t
+dodge_native_capacity(uint64_t request, uint64_t ordinary, uint64_t live, uint64_t budget)
+{
+	const uint64_t full = 36ull << 20;
+	if (request < (32ull << 20) || ordinary < request || ordinary >= full ||
+	    budget < (320ull << 20) || live > (512ull << 20) - full) return ordinary;
+	return full;
 }
 
 /* R164/165: a dip below 1 GiB made the compositor throw away whole

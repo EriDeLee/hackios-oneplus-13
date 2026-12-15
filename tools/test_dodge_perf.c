@@ -17,6 +17,11 @@ governors(void)
 		else CHECK(wide == dodge_band_end(dodge_target_band(size)));
 		CHECK(dodge_sweep_capacity(size, size, 0, (320ull << 20) - 1) == size);
 		CHECK(dodge_sweep_capacity(size, size, 512ull << 20, 416ull << 20) == size);
+		uint64_t native = dodge_native_capacity(size, size, 476ull << 20, 320ull << 20);
+		CHECK(native >= size && native - size <= size / 8);
+		CHECK(native == ((size >= (32ull << 20) && size < (36ull << 20)) ? (36ull << 20) : size));
+		CHECK(dodge_native_capacity(size, size, (476ull << 20) + 1, 416ull << 20) == size);
+		CHECK(dodge_native_capacity(size, size, 0, (320ull << 20) - 1) == size);
 	}
 	CHECK(dodge_sweep_capacity(25ull << 20, 25ull << 20, 483ull << 20, 320ull << 20) == 29ull << 20);
 	CHECK(dodge_sweep_capacity(25ull << 20, 25ull << 20, (483ull << 20) + 1, 320ull << 20) == 25ull << 20);

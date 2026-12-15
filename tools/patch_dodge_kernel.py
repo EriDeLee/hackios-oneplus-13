@@ -411,6 +411,9 @@ dodgeTargetReport(void)
 \tif (dodge_target_trial)
 \t\tIOLog("dodge: target capacity v1 %u %llu\\n", dodgeTargets.widened,
 \t\t    (unsigned long long)dodgeTargets.widened_bytes);
+\tif (dodge_native_trial)
+\t\tIOLog("dodge: native fit v1 %u %llu %u %u\\n", dodgeTargets.widened,
+\t\t    (unsigned long long)dodgeTargets.widened_bytes, h[6], m[6]);
 \tif (dodge_return_trial)
 \t\tIOLog("dodge: return window v1 %u %u %llu\\n", dodgeTargets.tapered, dodgeTargets.clipped,
 \t\t    (unsigned long long)dodgeTargets.extra_retained);
@@ -569,9 +572,13 @@ dodgeTargetReport(void)
 \t}""",
         """\tconst uint64_t requested = size;
 \tconst uint64_t ordinary = dodgeTargetCapacity(requested, fDodgeDisplayClient);
-\tconst uint64_t capacity = dodge_target_trial && fDodgeDisplayClient && gGPUKeep &&
-\t    requested >= DODGE_LARGE_TARGET && requested <= (36ull << 20) ?
-\t    dodge_sweep_capacity(requested, ordinary, liveAtMiss, dodgeKeptBudget(true)) : ordinary;
+\tuint64_t capacity = ordinary;
+\tif (fDodgeDisplayClient && gGPUKeep && requested >= DODGE_LARGE_TARGET && requested <= (36ull << 20)) {
+\t\tif (dodge_target_trial)
+\t\t\tcapacity = dodge_sweep_capacity(requested, ordinary, liveAtMiss, dodgeKeptBudget(true));
+\t\telse if (dodge_native_trial && requested >= (32ull << 20) && ordinary < (36ull << 20))
+\t\t\tcapacity = dodge_native_capacity(requested, ordinary, liveAtMiss, dodgeKeptBudget(true));
+\t}
 \tsize = capacity;
 \tIOReturn wired, owned;
 \tfor (;;) {

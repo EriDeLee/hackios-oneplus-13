@@ -82,6 +82,25 @@ dc_gpio(struct dodge_cam_board *b, unsigned pin, uint8_t off, uint8_t data)
 	    dc_read(b, pin ? DCAM_VANA : DCAM_PINS, off, &check) && check == data;
 }
 
+/* R180 left DCAM_RESET_HIGH pending even though the sensor never
+ * streamed. Keep the write and its observer separate: only an ACKed
+ * assertion may wait for the PMIC readback. Never repeat a write here. */
+static bool
+dc_assert_reset(struct dodge_cam_board *b)
+{
+	uint8_t low = 0, check = 0xff;
+	bool ack = dc_spmi(b->out[0], 0x44, &low, true);
+	for (unsigned i = 0; ack && i < 4; ++i) {
+		if (i) delay_for_interval(40, NSEC_PER_USEC);
+		if (dc_read(b, DCAM_PINS, 0x44, &check) && check == 0) {
+			printf("dodge: sensor reset v1 1 %u 0\n", i + 1);
+			return true;
+		}
+	}
+	printf("dodge: sensor reset v1 %u 0 %#x\n", (unsigned)ack, (unsigned)check);
+	return false;
+}
+
 static bool
 dc_prepare(struct dodge_cam_board *b)
 {
@@ -368,7 +387,8 @@ dc_release(void *ctx, enum dodge_cam_resource key)
 		printf("dodge: camera release %u ack %u enable %#x status %#x\n", key, (unsigned)ok, en, status);
 		return false;
 	}
-	if (key == DCAM_RESET_HIGH || key == DCAM_VANA) return dc_gpio(b, key == DCAM_VANA, 0x44, 0);
+	if (key == DCAM_RESET_HIGH) return dc_assert_reset(b);
+	if (key == DCAM_VANA) return dc_gpio(b, 1, 0x44, 0);
 	if (key == DCAM_PINS && b->pins) {
 		bool ok = true;
 		for (unsigned i = 0; i < 2; i++) {
@@ -470,10 +490,9 @@ dc_shutdown_path(struct dc_rx *rx, struct dc_writer *w, struct dc_dma *m, struct
 	    f->channels, l->gates, (unsigned)rx->blocked);
 }
 
-static void
-dc_burst_probe(struct dodge_cam_board *b)
+static bool
+dc_supply_check(struct dodge_cam_board *b, enum dc_phy_condition initial[2])
 {
-	enum dc_phy_condition initial[2];
 	for (unsigned i = 0; i < 2; ++i) {
 		const struct dc_phy_rail *r = &dc_phy_rails[i];
 		uint32_t vrm = annibale_cmd_db_lookup(r->name, NULL, NULL);
@@ -484,7 +503,28 @@ dc_burst_probe(struct dodge_cam_board *b)
 		    i, r->ppid, vrm, (unsigned)mapped, (unsigned)s.type, (unsigned)s.status, (unsigned)s.enable,
 		    (unsigned)s.low | (unsigned)s.high << 8, (unsigned)s.mode, (unsigned)initial[i]);
 	}
-	if (!initial[0] || !initial[1] || b->burst < 2 || !cam_native_idle()) return;
+	return initial[0] && initial[1] && cam_native_idle();
+}
+
+/* Use the same cold-start sequence for one or two buffers. The two
+ * extra WM status registers are checked only with the functional clocks
+ * running, and before any receiver reset, mapping or address submission. */
+static bool
+dc_link_inputs(struct dodge_cam_board *b)
+{
+	struct dc_phy_state state;
+	bool idle = dc_extra_idle();
+	bool first = idle && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED;
+	bool second = first && dc_phy_observe(b, 1, &state) == DC_PHY_POWERED;
+	printf("dodge: PHY5 inputs v1 %u %u %u\n", (unsigned)idle, (unsigned)first, (unsigned)second);
+	return second;
+}
+
+static void
+dc_burst_probe(struct dodge_cam_board *b)
+{
+	enum dc_phy_condition initial[2];
+	if (!dc_supply_check(b, initial) || b->burst < 2) return;
 	if (b->burst >= 3) {
 		/* The two powered high-performance supplies were independently
 		 * confirmed twice in R143/R145. No vote or down-transition here. */
@@ -496,8 +536,7 @@ dc_burst_probe(struct dodge_cam_board *b)
 		struct dc_phy_state state;
 		bool ready = dc_link_up(&link);
 		bool packets = false, bus = false, mapped = false, image = false;
-		if (ready && b->burst >= 4 && dc_extra_idle() && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
-		    dc_phy_observe(b, 1, &state) == DC_PHY_POWERED) {
+		if (ready && b->burst >= 4 && dc_link_inputs(b)) {
 			if (b->burst == 4) packets = dc_link_packets(&link, b->phy_program, &b->observed);
 			if (b->burst >= 5 && dc_csi_cold(&link, true))
 				bus = dc_rt_up(&fabric) && dc_csi_cold(&link, false);
@@ -508,7 +547,7 @@ dc_burst_probe(struct dodge_cam_board *b)
 				image = dc_writer_capture(&writer, &b->observed);
 		}
 		if (b->observed.attempted && !b->observed.stopped) {
-			if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
+			if (!dc_assert_reset(b)) b->rx.blocked = true;
 			dc_burst_wait(1000);
 		}
 		dc_shutdown_path(&b->rx, &writer, &dma, &link, &fabric);

@@ -133,13 +133,14 @@ def admission(iokit: Path, change):
 extern "C" bool adreno8_gpu8_preempt;
 static uint64_t dodge_compositor_at, dodge_admission_window;
 static unsigned dodge_poster_checks, dodge_poster_waits;
-static bool dodge_target_trial, dodge_return_trial;
+static bool dodge_target_trial, dodge_return_trial, dodge_native_trial;
 
 static void
 gpuNoteSubmit(pid_t pid)""")
     change(gpu, "\tgGPUCached = gGPUCached || gGPUCoherent;", """	gGPUCached = gGPUCached || gGPUCoherent;
 	dodge_target_trial = dodge_perf_trial() == DODGE_TARGET_BANDS;
 	dodge_return_trial = dodge_perf_trial() == DODGE_RETURN_WINDOW;
+	dodge_native_trial = dodge_perf_trial() == DODGE_NATIVE_FIT;
 	if (dodge_perf_trial() == DODGE_ADMISSION && !adreno8_gpu8_preempt)
 		nanoseconds_to_absolutetime(50ULL * NSEC_PER_MSEC, &dodge_admission_window);""")
     change(gpu, "bool                    fDodgeDisplayClient;",

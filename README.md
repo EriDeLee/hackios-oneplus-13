@@ -5,9 +5,10 @@ iOS 26.6.2 (`23G90`) from RAM at 1440×3168 with a 4× interface.
 
 On PJZ110 we have tested the display, Adreno 830, Synaptics S3910 touch,
 buttons and live battery readings. Settings lists nearby Wi-Fi networks
-and Bluetooth devices. The main camera passed sensor ID, standby timing
-and receiver identity checks. Internet access, Bluetooth headphone
-playback and camera preview still need device verification.
+and Bluetooth devices. The main camera completed two independent 1984×1488
+RAW10 captures with verified buffers and shutdown. Entering the app switcher
+triggered the haptic controller. Continuous capture, camera preview, Internet
+access and Bluetooth headphone playback still need device verification.
 
 ## Build names and outputs
 
@@ -1824,8 +1825,7 @@ the exact `.402` program on `md1` and two matching sensor ID reads. It
 programs mode 7 in standby, reads back 1984×1488 RAW10 timing and releases
 the sensor. R30 confirmed frame length 2,380, line length 14,976, three
 lanes, `stream 0` and `dodge: camera standby verified 1 pending 0`. The
-program omits stream-on; receiving a frame over CSI PHY 5 and showing
-Camera preview are later steps.
+standby test omits stream-on. The separate frame test below uses CSI PHY 5.
 
 `--camera-receiver-check` adds a check of the two lite hardware versions
 and the idle paths and writers. It requires the same mode 7 helper.
@@ -1867,6 +1867,12 @@ the clock and mapping tests separately, `--camera-burst frame` requests a
 single WM0 address. It checks completion, the consumed address, FIFO,
 translation faults, all 1,488 rows and the end guard before reporting
 aggregate pixel statistics. This test does not publish an image.
+
+R179 and R181 both received 1,492 packets without ECC, CRC or bus errors,
+completed WM0 at the requested address, filled all 1,488 rows and left
+the 256-byte tail intact. The frames were very dark. R180 stopped before
+streaming in the two-slot test, with sensor reset still pending at shutdown.
+See the [measurements and follow-up](docs/overnight-2026-12-16.zh-CN.md).
 
 After validating single-frame capture, `--camera-burst video` requests
 eight consecutive frames on alternating, separately guarded buffers.
