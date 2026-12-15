@@ -282,7 +282,7 @@ def patch_scans(src, change):
 \tradio->heard_count = 0;''')
     change(rx, '\tint channels = 0, ret;', '''\tint channels = 0, ret;
 \tbool ordinary = what && !what->specific && !name_length && !quiet && !what->dwell_ms;
-\tbool fallback = false;
+\tbool fallback = false, retried = false;
 \tbool reused = false, cancelled = false;
 \tuint64_t now = lx_os_nanoseconds();''')
     change(rx, '\trequest->req.wiphy = hw->wiphy;', '''\trequest->req.wiphy = hw->wiphy;
@@ -313,6 +313,8 @@ select_channels:
 		if (action == DODGE_VISIT) request->req.channels[selected++] = request->req.channels[i];
 	}
 	request->req.n_channels = selected;
+	bool cold_24 = !fallback && !retried && dodge_scan_cold_24(&five, selected,
+	    ordinary, joined, radio->scans.started);
 	if (broad) {
 		static unsigned reports;
 		if (reports++ < 32)
@@ -339,8 +341,26 @@ select_channels:
 \t\t\t\tlx_os_lock();
 \t\t\t\tif (pending && radio->scan == 1) { cancelled = true; break; }
 \t\t\t}''')
+    # Only a completed driver abort, before the host's timeout/cancel path.
+    # The firmware's country update can change the allowed set. Rebuild
+    # from wiphy and the original request, then report one result to iOS.
     change(rx, '\t\tsay_heard(radio);\n\t\tif (radio->scan == 1',
-           '\t\tif (radio->scan != 1) say_heard(radio);\n\t\tif (radio->scan == 1')
+           r'''		if (cold_24 && !cancelled && radio->scan == 3 &&
+		    lx_os_nanoseconds() - began < 1000000000ull && !lx_os_scan_pending_control()) {
+			lx_os_lock();
+			bool stable = radio->registered && !radio->applying && !radio->joined;
+			lx_os_unlock();
+			if (stable) {
+				now = lx_os_nanoseconds();
+				lx_tell("dodge: Peach cold 2.4 retry after %llu ms\n",
+				    (unsigned long long)((now - began) / 1000000));
+				retried = true;
+				reused = false;
+				goto select_channels;
+			}
+		}
+		if (radio->scan != 1) say_heard(radio);
+		if (radio->scan == 1''')
     change(rx, '\tkfree(request);\n\treturn (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);',
            '''\tif (!ret && !cancelled && radio->scan == 2 && ordinary) {
 \t\tnow = lx_os_nanoseconds();

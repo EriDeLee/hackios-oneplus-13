@@ -80,8 +80,14 @@ scan_schedule(void)
 	struct dodge_scan_band five = { 0 };
 	for (unsigned ch = 1; ch <= 11; ch++) dodge_scan_note(&five, 2407 + ch * 5, false, false);
 	dodge_scan_note(&five, 5975, false, false);
+	CHECK(dodge_scan_cold_24(&five, 11, true, false, 0));
+	CHECK(!dodge_scan_cold_24(&five, 10, true, false, 0));
+	CHECK(!dodge_scan_cold_24(&five, 11, false, false, 0));
+	CHECK(!dodge_scan_cold_24(&five, 11, true, true, 0));
+	CHECK(!dodge_scan_cold_24(&five, 11, true, false, second));
 	for (unsigned i = 0; i < 24; i++) dodge_scan_note(&five, 5180 + i * 20, true, i >= 9);
 	CHECK(five.enabled == 24 && five.fast == 9 && dodge_scan_whole_band(&five));
+	CHECK(!dodge_scan_cold_24(&five, 11, true, false, 0));
 	dodge_scan_note(&five, 5785, false, false);
 	CHECK(!dodge_scan_whole_band(&five));
 	five = (struct dodge_scan_band){ 0 };

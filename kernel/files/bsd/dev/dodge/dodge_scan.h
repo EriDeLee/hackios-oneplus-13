@@ -29,13 +29,17 @@ dodge_scan_fresh(uint64_t now, uint64_t then, unsigned seconds)
  * bands. Count enabled *radio* channels, not the length of the caller's
  * list: duplicates, disabled entries and country changes are possible. */
 struct dodge_scan_band {
-	unsigned enabled, included, fast;
+	unsigned enabled, included, fast, enabled_24;
 };
 
 static inline void
 dodge_scan_note(struct dodge_scan_band *band, unsigned mhz, bool wanted, bool slow)
 {
-	if (mhz < 5000 || !dodge_scan_channel(mhz)) return;
+	if (!dodge_scan_channel(mhz)) return;
+	if (mhz < 5000) {
+		band->enabled_24++;
+		return;
+	}
 	band->enabled++;
 	band->included += wanted;
 	band->fast += !slow;
@@ -45,6 +49,17 @@ static inline bool
 dodge_scan_whole_band(const struct dodge_scan_band *band)
 {
 	return band->fast && band->included == band->enabled;
+}
+
+/* The first ordinary 2.4 GHz list sometimes receives an aborted completion
+ * after 142–160 ms while the firmware processes 11d. Never repeat an
+ * explicit subset, a directed scan, a connected scan or a later sweep. */
+static inline bool
+dodge_scan_cold_24(const struct dodge_scan_band *band, unsigned selected,
+    bool ordinary, bool joined, uint64_t previous_start)
+{
+	return ordinary && !joined && !previous_start && !band->included &&
+	    selected && selected == band->enabled_24;
 }
 
 enum dodge_scan_action { DODGE_SKIP, DODGE_REUSE, DODGE_VISIT };
