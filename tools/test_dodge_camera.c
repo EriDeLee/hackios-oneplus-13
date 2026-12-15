@@ -1,10 +1,12 @@
 /* Host-only test of the OnePlus 13 probe. Exit code is the first failed line. */
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_probe.inc"
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_burst.inc"
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_rail.h"
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_link.h"
+#include "../kernel/files/bsd/dev/dodge/dodge_camera_frame.h"
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 #define BIT(x) (1u << (x))
@@ -133,6 +135,39 @@ run(struct fake *f, struct dodge_cam_result *r)
 int
 main(void)
 {
+	static uint64_t pt[4][512];
+	static uint8_t pixels[DC_RAW_EXTENT];
+	uint64_t page[] = {0x110000000ull, 0x110001000ull, 0x110002000ull, 0x110003000ull};
+	uint64_t base = 0x240000000ull;
+	CHECK(dc_raw_pages(pt, page, base));
+	CHECK(pt[0][1] == (page[1] | 3) && pt[1][0] == (page[2] | 3) && pt[1][1] == (page[3] | 3));
+	for (unsigned i = 0; i < 512; i++) {
+		if (i != 1) CHECK(!pt[0][i]);
+		if (i >= 2) CHECK(!pt[1][i]);
+	}
+	for (unsigned i = 0; i < 1024; i++) {
+		uint64_t p = pt[2 + i / 512][i % 512];
+		if (i >= DC_RAW_PAGES) CHECK(!p);
+		else CHECK((p & 0xffffff000ull) == base + 4096u * i && (p & 0xfffu) == 0xe43u);
+	}
+	CHECK(!dc_raw_pages(pt, page, base + 1));
+	CHECK(!dc_raw_pages(pt, page, page[3]));
+	CHECK(!dc_raw_pages(pt, page, (1ull << 36) - DC_RAW_EXTENT + 4096));
+	page[1] = page[0];
+	CHECK(!dc_raw_pages(pt, page, base));
+	struct dc_raw_stats stats;
+	memset(pixels, 0xa5, sizeof(pixels));
+	CHECK(!dc_raw_check(pixels, &stats) && !stats.rows);
+	memset(pixels, 0, DC_RAW_BYTES);
+	CHECK(!dc_raw_check(pixels, &stats));
+	pixels[0] = 255;
+	pixels[4] = 3;
+	CHECK(dc_raw_check(pixels, &stats) && stats.maximum == 1023 && stats.rows == 1488);
+	pixels[DC_RAW_BYTES] = 0;
+	CHECK(!dc_raw_check(pixels, &stats) && stats.tail_errors == 1);
+	pixels[DC_RAW_BYTES] = 0xa5;
+	memset(pixels + DC_RAW_BYTES - 16, 0xa5, 16);
+	CHECK(!dc_raw_check(pixels, &stats) && stats.rows == 1487 && stats.unchanged == 1);
 	struct dc_packet empty = {0}, packet = { .count = 1488, .header = 0x2b09b0 };
 	CHECK(dc_csi_unrouted(0, 0, 0, 0, 0, &empty));
 	CHECK(dc_csi_unrouted(0x32103, 1, 0, 1, 0, &empty));

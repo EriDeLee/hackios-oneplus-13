@@ -1859,6 +1859,15 @@ separate `--camera-burst fabric` trial checks the idle IFE-lite
 interconnect and its 200 MHz clock request without starting the sensor.
 These experiments leave the image writer disabled.
 
+R156 received 6,182 packets with the expected 2,480-byte RAW10 line
+header and matching CRC. The next two experiments require the translated
+IFE kernel and direct-display USB profile. `--camera-burst map` checks
+the image-only memory mapping and detaches it in standby. After verifying
+the clock and mapping tests separately, `--camera-burst frame` requests a
+single WM0 address. It checks completion, the consumed address, FIFO,
+translation faults, all 1,488 rows and the end guard before reporting
+aggregate pixel statistics. This test does not publish an image.
+
 `--haptic identify` checks the PMIH010X channels, `--haptic pulse`
 requests a bounded two-period drive and `--haptic ios` accepts the iOS
 actuator's 48 kHz waveform. These experiments require `--battery-dsp`.

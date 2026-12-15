@@ -13,14 +13,37 @@ static bool dc_burst_set(uint16_t reg, uint8_t value);
 static void dc_burst_wait(unsigned us);
 
 static bool
-dc_burst_run(struct dc_burst_result *r)
+dc_burst_start(struct dc_burst_result *r)
 {
 	uint8_t mode = 0xff;
 	if (!dc_burst_get(0x0100, &mode) || mode || !dc_burst_get(0x0005, &r->before)) return false;
 	/* A missing ACK for START does not establish that the sensor is off. */
 	r->attempted = true;
 	r->active = dc_burst_set(0x0100, 1) && dc_burst_get(0x0100, &mode) && mode == 1;
-	if (r->active) {
+	return r->active;
+}
+
+static bool
+dc_burst_stop(struct dc_burst_result *r)
+{
+	if (!r->attempted) return false;
+	uint8_t mode = 0xff;
+	/* Always try the final MODE_SELECT write, even if a preparatory write
+	 * failed. The board owner subsequently asserts reset before power down. */
+	for (unsigned retry = 0; retry < 2 && !r->stopped; retry++) {
+		bool ok = dc_burst_set(0x3160, 0);
+		ok = dc_burst_set(0x3161, 0) && ok;
+		ok = dc_burst_set(0x0100, 0) && ok;
+		dc_burst_wait(50000);
+		r->stopped = dc_burst_get(0x0100, &mode) && !mode && ok;
+	}
+	return r->stopped && dc_burst_get(0x0005, &r->after);
+}
+
+static bool
+dc_burst_run(struct dc_burst_result *r)
+{
+	if (dc_burst_start(r)) {
 		for (unsigned i = 0; i < 12; i++) {
 			uint8_t value;
 			dc_burst_wait(12000);
@@ -31,14 +54,5 @@ dc_burst_run(struct dc_burst_result *r)
 			r->samples++;
 		}
 	}
-	/* Always try the final MODE_SELECT write, even if a preparatory write
-	 * failed. The board owner subsequently asserts reset before power down. */
-	for (unsigned retry = 0; retry < 2 && !r->stopped; retry++) {
-		bool ok = dc_burst_set(0x3160, 0);
-		ok = dc_burst_set(0x3161, 0) && ok;
-		ok = dc_burst_set(0x0100, 0) && ok;
-		dc_burst_wait(50000);
-		r->stopped = dc_burst_get(0x0100, &mode) && !mode && ok;
-	}
-	return r->stopped && dc_burst_get(0x0005, &r->after) && r->active && r->samples == 12;
+	return dc_burst_stop(r) && r->active && r->samples == 12;
 }

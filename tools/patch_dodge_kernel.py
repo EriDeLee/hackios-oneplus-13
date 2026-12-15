@@ -2543,7 +2543,8 @@ annibale_buttons_init(void)
     for name in ("dodge_haptic.h", "dodge_haptic.inc", "dodge_camera_probe.inc",
                  "dodge_camera_board.inc", "dodge_camera_mode.inc", "dodge_camera_receiver.inc",
                  "dodge_camera_burst.inc", "dodge_camera_rail.h", "dodge_camera_link.inc",
-                 "dodge_camera_link.h", "dodge_camera_fabric.inc"):
+                 "dodge_camera_link.h", "dodge_camera_fabric.inc", "dodge_camera_frame.h",
+                 "dodge_camera_dma.inc", "dodge_camera_writer.inc"):
         shutil.copy2(repo_root / "kernel/files/bsd/dev/dodge" / name, upstream_drivers / name)
     haptic = upstream_drivers / "annibale_haptic.c"
     replace_once(haptic, "void\nannibale_haptic_init(void)\n{", """#include "dodge_haptic.inc"
@@ -2562,6 +2563,15 @@ annibale_haptic_quiesce(void)
 \t\tdh_quiesce();
 \t\treturn;
 \t}""")
+    # PJZ110 owns a translated frame slot and its own pins. Do not run
+    # the reference board's lens, MCLK4 or GPIO teardown on loader return.
+    replace_once(upstream_drivers / "annibale_camera.c",
+                 "bool\nannibale_camera_return_quiesce(void)\n{",
+                 """static volatile bool dc_board_held;
+bool
+annibale_camera_return_quiesce(void)
+{
+\tif (platform_is_dodge()) return !dc_board_held;""")
     replace_once(upstream_drivers / "annibale_camera.c",
                  "void\nannibale_camera_init(void)\n{\n\tstatic bool initialized = false;",
                  """#include "dodge_camera_board.inc"

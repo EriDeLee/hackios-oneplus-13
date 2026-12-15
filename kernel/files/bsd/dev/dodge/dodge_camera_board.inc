@@ -8,6 +8,8 @@
 #include "dodge_camera_rail.h"
 #include "dodge_camera_link.inc"
 #include "dodge_camera_fabric.inc"
+#include "dodge_camera_dma.inc"
+#include "dodge_camera_writer.inc"
 
 /* The four AO clock enables at the end of cam_cc_sun_probe in the
  * original .402 vendor_boot. No resets or PLL programming are needed. */
@@ -476,24 +478,38 @@ dc_burst_probe(struct dodge_cam_board *b)
 		if (initial[0] != DC_PHY_POWERED || initial[1] != DC_PHY_POWERED || !b->phy_program) return;
 		struct dc_link link = {0};
 		struct dc_fabric fabric = {0};
+		struct dc_dma dma = {0};
+		struct dc_writer writer = {0};
 		struct dc_phy_state state;
 		bool ready = dc_link_up(&link);
-		bool packets = false;
-		bool bus = false;
+		bool packets = false, bus = false, mapped = false, image = false;
 		if (ready && b->burst >= 4 && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
 		    dc_phy_observe(b, 1, &state) == DC_PHY_POWERED) {
 			if (b->burst == 4) packets = dc_link_packets(&link, b->phy_program, &b->observed);
-			if (b->burst == 5 && dc_csi_cold(&link, true))
+			if (b->burst >= 5 && dc_csi_cold(&link, true))
 				bus = dc_rt_up(&fabric) && dc_csi_cold(&link, false);
+			if (bus && b->burst >= 6) mapped = dc_dma_up(&dma);
+			if (mapped && b->burst == 7 && dc_link_program(&link, b->phy_program) &&
+			    dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
+			    dc_phy_observe(b, 1, &state) == DC_PHY_POWERED && dc_writer_prepare(&writer, &dma))
+				image = dc_writer_capture(&writer, &b->observed);
 		}
 		if (b->observed.attempted && !b->observed.stopped) {
 			if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
 			dc_burst_wait(1000);
 		}
-		if (!b->rx.blocked && (!dc_rt_down(&fabric) || !dc_link_down(&link))) b->rx.blocked = true;
-		if (b->burst == 5) printf("dodge: CSI fabric v1 %u %u %u %u %u %u\n", fabric.stage,
+		if (!b->rx.blocked && (!dc_writer_drain(&writer) || !dc_dma_down(&dma) ||
+		    !dc_rt_down(&fabric) || !dc_link_down(&link))) b->rx.blocked = true;
+		if (b->burst >= 5) printf("dodge: CSI fabric v1 %u %u %u %u %u %u\n", fabric.stage,
 		    (unsigned)bus, fabric.gates, (unsigned)fabric.voted, fabric.gcc, (unsigned)b->rx.blocked);
-		b->burst_ok = ready && !b->rx.blocked && (b->burst == 3 || packets || bus);
+		if (b->burst == 7) {
+			image = image && !b->rx.blocked && dc_writer_pixels(&writer, &dma);
+			printf("dodge: IFE single v1 %u %u %u %u %u %u\n", writer.step, (unsigned)writer.submitted,
+			    (unsigned)writer.completed, (unsigned)writer.drained, (unsigned)b->rx.blocked, (unsigned)image);
+		}
+		b->burst_ok = ready && !b->rx.blocked && (b->burst == 3 || (b->burst == 4 && packets) ||
+		    (b->burst == 5 && bus) || (b->burst == 6 && mapped && !(dma.fsr & CAM_SMMU_FSR_FAULT)) ||
+		    (b->burst == 7 && image));
 		printf("dodge: PHY5 link v1 %u %u %u %u %u %u %u %u %u %u\n",
 		    b->burst, link.step, link.level, (unsigned)ready, (unsigned)packets, link.gates, link.roots,
 		    (unsigned)link.crm, (unsigned)b->rx.blocked, (unsigned)b->burst_ok);
@@ -573,17 +589,20 @@ dodge_camera_identify(void)
 		uint32_t rx = 0;
 		board.rx.requested = PE_parse_boot_argn("dodge_camera_rx", &rx, sizeof(rx)) && rx == 1;
 		if (PE_parse_boot_argn("dodge_burst", &board.burst, sizeof(board.burst)) &&
-		    (!board.rx.requested || board.burst < 1 || board.burst > 5)) return;
+		    (!board.rx.requested || board.burst < 1 || board.burst > 7)) return;
 		if (board.burst >= 3 && !(board.phy_program = dc_phy_program())) {
 			printf("dodge: invalid PHY5 program before power\n");
 			return;
 		}
 	}
 	const struct dodge_cam_ops ops = {&board, dc_claim, dc_release, dc_delay, NULL, NULL, dc_id};
+	dc_board_held = true;
 	bool ok = dodge_camera_probe_main(&ops, &r);
 	if (board.phy_votes && (board.observed.stopped || !(r.pending & (1u << DCAM_RESET_HIGH)) ||
 	    !(r.pending & (1u << DCAM_VDIG)))) dc_burst_release(&board);
 	ok = ok && !board.phy_votes;
+	dc_board_held = r.pending || board.phy_votes || board.rx.blocked || cam_smmu_sync_failed ||
+	    cam_smmu_slot != 0xffu || cam_native_reset_failed;
 	printf("dodge: main camera GPIO115/116 id %#x status %u step %u pending %#x verified %u\n",
 	    r.chip, (unsigned)r.status, (unsigned)r.failed_at, r.pending, ok ? 1u : 0u);
 	if (mode) printf("dodge: camera standby verified %u pending %#x\n",

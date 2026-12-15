@@ -85,7 +85,7 @@ PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
                "ab-floor": 10}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
-CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5}
+CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7}
 HAPTIC_MARKERS = (b"dodge: haptic PMIH010X v1 ", b"dodge: haptic PCM ready ",
                   b"dodge: haptic burst v1 ", b"dodge: haptic exit v1 ")
 PERF_MARKERS = (b"dodge: performance trial ", b"dodge: placement v1 ", b"dodge: foreground v1 ",
@@ -451,13 +451,21 @@ def encode_xnup_payload(
                   trials or haptics not in ([], ["dodge_haptic=1"]) or "batt_dsp=4" not in args or
                   "dodge_camera_rx=1" not in args or b"dodge: sensor burst v1 " not in kernel):
         raise ValueError("camera burst requires the .402 receiver, telemetry and compatible kernel")
-    if burst and burst[0] in ("dodge_burst=3", "dodge_burst=4", "dodge_burst=5") and (
+    burst_mode = int(burst[0].partition("=")[2]) if burst else 0
+    if burst_mode >= 3 and (
             b"dodge: PHY5 link v1 " not in kernel or b"dodge: CSI packets v1 " not in kernel or
             b"dodgemain-402-phy5.bin" not in helper):
         raise ValueError("PHY5 needs the link kernel and --camera-phy-module")
-    if burst == ["dodge_burst=5"] and (
-            b"dodge: CSI cold v3 " not in kernel or b"dodge: CSI fabric v1 " not in kernel):
+    if burst_mode >= 5 and (
+            b"dodge: CSI cold v3 " not in kernel or b"dodge: CSI fabric v1 " not in kernel or
+            b"dodge: CSI RT state v2 " not in kernel):
         raise ValueError("camera fabric requires the PJZ110 RT clock and reset-mask checks")
+    if burst_mode >= 6 and (not usb or haptics or not direct or
+                            not all(m in kernel for m in (b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 "))):
+        raise ValueError("IFE mapping requires isolated USB RAM boot, direct display and translated camera memory")
+    if burst_mode == 7 and not all(m in kernel for m in (
+            b"dodge: IFE single v1 ", b"dodge: RAW10 pixels v1 ", b"dodge: IFE done v1 ")):
+        raise ValueError("single RAW10 frame requires the one-address writer and pixel validation")
     if any(a.startswith("dodge_camera_rx=") for a in args) and (
             "dodge_camera_rx=1" not in args or "dodge_camera_mode=7" not in args or
             b"dodge: camera receiver verified " not in kernel):
@@ -794,7 +802,7 @@ def main() -> int:
         parser.add_argument("--camera-receiver-check", action="store_true",
                             help="Also check idle CSID/IFE-lite0 versions with the main sensor in standby")
         parser.add_argument("--camera-burst", choices=CAMERA_BURST,
-                            help="Probe supplies, sensor operation, PHY5 clocks, CSI packets or idle IFE bus clocks")
+                            help="Probe the camera chain; map tests memory in standby, frame requests one RAW10 capture")
         parser.add_argument("--battery-dsp", action="store_true",
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")

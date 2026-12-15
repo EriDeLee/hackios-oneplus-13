@@ -245,7 +245,7 @@ class ResidentKernelTests(unittest.TestCase):
         for n, mode in enumerate(("supplies", "sensor"), 1):
             cmd = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"][:-1].decode()
             self.assertIn("dodge_camera_id=1 dodge_camera_mode=7 dodge_camera_rx=1 dodge_burst=" + str(n), cmd)
-        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=6"), cmd.replace("dodge_camera_rx=1", "")):
+        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=8"), cmd.replace("dodge_camera_rx=1", "")):
             with self.assertRaisesRegex(ValueError, "camera burst"):
                 ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
         with self.assertRaisesRegex(ValueError, "camera burst"):
@@ -260,9 +260,27 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "camera fabric"):
             self.build(*args, "--battery-dsp", "--camera-burst", "fabric")
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: CSI cold v3 \0dodge: CSI fabric v1 ")
+        with self.assertRaisesRegex(ValueError, "camera fabric"):
+            self.build(*args, "--battery-dsp", "--camera-burst", "fabric")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: CSI RT state v2 ")
         for mode, value in (("link", 3), ("packets", 4), ("fabric", 5)):
             full = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"]
             self.assertIn(f"dodge_camera_rx=1 dodge_burst={value}".encode(), full)
+        with self.assertRaisesRegex(ValueError, "IFE mapping"):
+            self.build(*args, "--battery-dsp", "--camera-burst", "map")
+        self.kernel.write_bytes(b"\0".join((self.kernel.read_bytes(), *ramboot.DIRECT_MARKERS,
+                                           *ramboot.ADAPTIVE_REFRESH_MARKERS, ramboot.FRAME_SOURCE_MARKER,
+                                           b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 ")))
+        direct = (*args, "--adaptive-refresh", "--direct-display", "--battery-dsp", "--camera-burst")
+        self.assertIn(b"dodge_burst=6", self.build(*direct, "map")[b"cmdline"])
+        with self.assertRaisesRegex(ValueError, "single RAW10"):
+            self.build(*direct, "frame")
+        self.kernel.write_bytes(self.kernel.read_bytes() +
+                                b"\0dodge: IFE single v1 \0dodge: RAW10 pixels v1 \0dodge: IFE done v1 ")
+        cmd = self.build(*direct, "frame")[b"cmdline"][:-1].decode()
+        self.assertIn("dodge_burst=7", cmd.split())
+        with self.assertRaises(ValueError):
+            ramboot.encode_xnup_payload(self.kernel, self.root, cmd, usb=False, memsize_hex="400000000")
 
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

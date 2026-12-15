@@ -211,7 +211,7 @@ dc_csi_cold(struct dc_link *l, bool initial)
 }
 
 static bool
-dc_link_packets(struct dc_link *l, const uint8_t *p, struct dc_burst_result *s)
+dc_link_program(struct dc_link *l, const uint8_t *p)
 {
 	l->step = 14;
 	if (!dc_csi_cold(l, true)) return false;
@@ -256,7 +256,15 @@ dc_link_packets(struct dc_link *l, const uint8_t *p, struct dc_burst_result *s)
 	struct dc_packet before = dc_packet_state();
 	printf("dodge: CSI baseline %u %#x %#x %#x %#x\n", before.count, before.header,
 	    before.ecc, before.crc, before.rx);
-	if (before.count || before.header || before.crc || before.ecc || before.rx == UINT32_MAX) return false;
+	return !before.count && !before.header && !before.crc && !before.ecc && !before.rx;
+}
+
+static bool
+dc_link_packets(struct dc_link *l, const uint8_t *p, struct dc_burst_result *s)
+{
+	if (!dc_link_program(l, p)) return false;
+	struct dc_packet before = dc_packet_state();
+	if (before.count || before.header || before.crc || before.ecc || before.rx) return false;
 	bool sensor = dc_burst_run(s);
 	struct dc_packet after = dc_packet_state();
 	printf("dodge: CSI detail v1 cphy %#x unmapped %#x footer %#x trio %#x %#x %#x\n",
