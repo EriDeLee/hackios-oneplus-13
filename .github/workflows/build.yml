@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'display-audio-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_sample_oracle.h']
   workflow_dispatch:
     inputs:
       image:
@@ -243,13 +246,16 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'graphics: verify native E1 sampling and independent attachment masks')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON((github.event_name == 'push' || inputs.targets == 'display-audio-only') && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -289,7 +295,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -863,7 +869,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -874,12 +880,15 @@ jobs:
         working-directory: repo/tools
         run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile
 
-      - name: Check A830 pixel oracle and cross-build the standalone Metal reference
-        if: matrix.part == 'kernel'
+      - name: Check A830 pixel oracles and cross-build the standalone Metal reference
+        if: matrix.part == 'kernel' || github.event_name == 'push'
         run: |
           xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \
             repo/tools/test_dodge_offscreen.c -o "$RUNNER_TEMP/test-dodge-offscreen"
           "$RUNNER_TEMP/test-dodge-offscreen"
+          xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \
+            repo/tools/test_dodge_sample.c -o "$RUNNER_TEMP/test-dodge-sample"
+          "$RUNNER_TEMP/test-dodge-sample"
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fobjc-arc \
             -Wall -Wextra -Werror repo/userland/dodge_offscreen.m -framework Foundation -framework Metal \
             -o dodge-offscreen
@@ -887,11 +896,15 @@ jobs:
           codesign --verify --strict dodge-offscreen
           grep -aq 'a830: E0 readback passed' dodge-offscreen
           grep -aq 'a830: E0 memory before ' dodge-offscreen
+          grep -aq 'a830: E0 restored ' dodge-offscreen
+          grep -aq 'a830: E1 sampling, blend, masks and mesh passed' dodge-offscreen
+          grep -aq 'texturedFragment2DFloat' dodge-offscreen
+          grep -aq 'Adreno (TM) 830' dodge-offscreen
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: matrix.part == 'kernel'
+        if: matrix.part == 'kernel' || github.event_name == 'push'
         with:
-          name: dodge-offscreen-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-offscreen-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dodge-offscreen
           if-no-files-found: error
           retention-days: 7
@@ -900,7 +913,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

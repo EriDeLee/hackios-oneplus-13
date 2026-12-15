@@ -1,10 +1,32 @@
-/* Standalone diagnostic. No layer, drawable, display registration or file IO. */
+/* Standalone diagnostic. No layer, drawable or display registration. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dodge_offscreen.h"
+#include "dodge_sample.inc"
+
+@protocol DodgeBackend <NSObject>
+- (void *)mesaDevice;
+@end
+
+static BOOL
+native_device(id<MTLDevice> device)
+{
+	if (!device || ![device isKindOfClass:NSClassFromString(@"AnnibaleMetalDevice")] ||
+	    ![device respondsToSelector:@selector(mesaDevice)]) return NO;
+	void *air = dlopen("/annibale/lib/libannibaleair.dylib", RTLD_NOW | RTLD_NOLOAD);
+	if (!air) return NO;
+	const char *(*backend)(void *) = dlsym(air, "rwa_device_name");
+	void *mesa = [(id<DodgeBackend>)device mesaDevice];
+	const char *name = mesa && backend ? backend(mesa) : NULL;
+	BOOL ok = name && !strcmp(name, "Adreno (TM) 830");
+	dlclose(air);
+	return ok;
+}
 
 static BOOL
 render(id<MTLCommandQueue> queue, id<MTLTexture> patch, id<MTLTexture> output,
@@ -79,9 +101,16 @@ allocations(id<MTLDevice> device)
 		printf("a830: E0 memory before %llu roots %llu live %llu view %llu\n",
 		    (unsigned long long)before, (unsigned long long)total,
 		    (unsigned long long)live, (unsigned long long)withView);
-		return view && a.allocatedSize >= payload && b.allocatedSize >= payload &&
-		    live >= before && live - before >= 2 * payload &&
-		    withView >= total && (withView <= live || withView - live < payload);
+		if (!view || view.allocatedSize || a.allocatedSize < payload || b.allocatedSize < payload ||
+		    live < before || live - before < 2 * payload || withView < total ||
+		    (withView > live && withView - live >= payload)) return NO;
+		if ([b setPurgeableState:MTLPurgeableStateEmpty] != MTLPurgeableStateNonVolatile ||
+		    b.allocatedSize || [b setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty ||
+		    b.allocatedSize < payload) return NO;
+		uint32_t pixel = DODGE_POISON;
+		[b getBytes:&pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(1439, 3167, 1, 1) mipmapLevel:0];
+		printf("a830: E0 restored %llu last pixel %08x\n", (unsigned long long)b.allocatedSize, (unsigned)pixel);
+		return pixel == 0;
 	}
 }
 
@@ -89,12 +118,15 @@ int
 main(int argc, const char *argv[])
 {
 	@autoreleasepool {
-		if (argc > 2 || (argc == 2 && strcmp(argv[1], "--memory"))) return 1;
+		BOOL sampling = argc == 2 && !strcmp(argv[1], "--render");
+		if (argc > 2 || (argc == 2 && !sampling && strcmp(argv[1], "--memory"))) return 1;
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-		if (!device || ![device isKindOfClass:NSClassFromString(@"AnnibaleMetalDevice")]) return 2;
+		if (!native_device(device)) return 2;
 		id<MTLCommandQueue> queue = [device newCommandQueue];
+		if (!queue) return 3;
+		if (sampling) return sample_reference(device, queue);
 		id<MTLTexture> patch = texture(device, DODGE_PATCH, DODGE_PATCH);
-		if (!queue || !patch) return 3;
+		if (!patch) return 3;
 		if (argc == 2 && !allocations(device)) return 7;
 		for (unsigned i = 0; i < sizeof(dodge_images) / sizeof(dodge_images[0]); i++) {
 			@autoreleasepool {
