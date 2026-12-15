@@ -1715,6 +1715,7 @@ def build_helper_vtree(
     collect_ir3: bool = False,
     ir3_seed: Path | None = None,
     offscreen_reference: Path | None = None,
+    icon_expiry: str | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1743,6 +1744,13 @@ def build_helper_vtree(
         raise ValueError("display/audio requires on-demand jobs")
     if profile_gpu_passes and not gesture_test:
         raise ValueError("GPU pass timestamps require a finite --gesture-test helper")
+    if icon_expiry is not None:
+        if not gesture_test or icon_expiry not in ("observe", "idle") or (icon_expiry == "observe" and not profile_gpu_passes):
+            raise ValueError("icon expiry requires a gesture helper; observe also requires GPU pass diagnostics")
+        for entry in (userland_dist / METAL_BUNDLE / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib",
+                      userland_dist / "libannibaleair.dylib"):
+            if b"rwa_dodge_icon_expire" not in entry.read_bytes():
+                raise ValueError("icon expiry requires matching AIR and Metal libraries")
     if offscreen_reference is not None:
         if not gesture_test or not include_on_demand_jobs or collect_ir3 or collect_ui_pipelines or record_air_variants:
             raise ValueError("use the offscreen reference in a dedicated gesture test, outside cache collection")
@@ -1989,6 +1997,9 @@ def build_helper_vtree(
         # Poster and widget renderers are extensions; the library handles them internally.
         if label in METAL_DISPLAY_JOBS:
             job["EnvironmentVariables"]["ANNIBALE_SB_METAL"] = "1"
+        if label == "com.apple.iconservices.iconservicesagent" and icon_expiry:
+            trace = profile_gpu_passes and icon_expiry == "idle"
+            job["EnvironmentVariables"]["DODGE_ICON_EXPIRY"] = "trace" if trace else icon_expiry
         if label == "com.apple.SpringBoard" and record_air_variants:
             job["EnvironmentVariables"]["DODGE_AIR_INDEX"] = "1"
         if collect_ir3 and label in ("com.apple.SpringBoard", "com.apple.backboardd"):
@@ -2206,6 +2217,8 @@ def main() -> int:
                     help="Stage the standalone dodge-offscreen E0/E1 executable in a diagnostic gesture helper")
     ap.add_argument("--profile-gpu-passes", action="store_true",
                     help="Measure compositor GPU pass durations in a diagnostic gesture test")
+    ap.add_argument("--icon-expiry", choices=("observe", "idle"),
+                    help="Time normal icon cache expiry or also retire expired private images between commits")
     ap.add_argument("--display-audio-dir", type=Path,
                     help="Use a display-audio-only artifact with an existing userland-graphics directory")
     renamed_option(ap, "--keep-update-firmware", "--keep-update-fw", action="store_true",
@@ -2218,6 +2231,9 @@ def main() -> int:
         ap.error("--main-camera-module belongs to the helper")
     if args.profile_gpu_passes and not args.gesture_test:
         ap.error("--profile-gpu-passes requires --gesture-test")
+    if args.icon_expiry and (not args.gesture_test or args.target == "system" or
+                             (args.icon_expiry == "observe" and not args.profile_gpu_passes)):
+        ap.error("--icon-expiry requires a gesture helper; observe requires --profile-gpu-passes")
     if args.offscreen_reference and (not args.gesture_test or args.collect_ir3 or
                                      args.collect_ui_pipelines or args.record_air_variants):
         ap.error("--offscreen-reference requires --gesture-test outside cache collection")
@@ -2268,7 +2284,7 @@ def main() -> int:
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed,
-                offscreen_reference=args.offscreen_reference,
+                offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry,
             )
             write_apfs_from_vtree(
                 mkapfs,

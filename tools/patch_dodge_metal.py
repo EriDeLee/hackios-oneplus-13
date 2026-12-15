@@ -3,11 +3,12 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_import, patch_dodge_memory,
+    from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_icons, patch_dodge_import, patch_dodge_memory,
                    patch_dodge_roles, patch_dodge_schedule, patch_dodge_variants, patch_dodge_views)
 else:
     import patch_dodge_access
     import patch_dodge_bindings
+    import patch_dodge_icons
     import patch_dodge_import
     import patch_dodge_memory
     import patch_dodge_roles
@@ -762,7 +763,20 @@ def lower_fragment_angles(air: Path):
     intrinsics = air / "air_intrinsics.c"
     code = Path(__file__).resolve().parents[1] / "userland/dodge_air_angles.inc"
     anchor = '#include "air_math_private.h"'
-    change(intrinsics, anchor, anchor + '\n#include <stdio.h>\n\n' + code.read_text(encoding="utf-8"))
+    atan2 = code.with_name("dodge_air_atan2.inc")
+    change(intrinsics, anchor, anchor + '\n#include <stdio.h>\n#include <stdlib.h>\n\n' +
+           atan2.read_text("utf-8") + "\n" + code.read_text("utf-8"))
+    ordinary = '   } else if (!strcmp(op, "fast_atan2") || !strcmp(op, "atan2")) {'
+    change(intrinsics, ordinary, r'''   } else if (argc == 2 && is_float && !strcmp(op, "fast_atan2") &&
+              a[0]->bit_size == 32 && a[1]->bit_size == 32 &&
+              a[0]->num_components == 1 && a[1]->num_components == 1 &&
+              c->b.shader->info.stage == MESA_SHADER_FRAGMENT &&
+              getprogname() && !strcmp(getprogname(), "MercuryPosterExtension")) {
+      static unsigned reported;
+      if (!__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
+         printf("dodge: AIR poster atan2 single reciprocal\n");
+      r = dodge_fast_atan2(&c->b, a[0], a[1]);
+''' + ordinary)
     fallback = '   } else if (!strcmp(op, "fast_asin") || !strcmp(op, "asin") ||'
     change(intrinsics, fallback, r'''   } else if (argc == 1 && is_float && a[0]->bit_size == 32 && a[0]->num_components == 1 &&
               c->b.shader->info.stage == MESA_SHADER_FRAGMENT &&
@@ -921,6 +935,7 @@ def patch_air(air: Path):
     lower_fragment_angles(air)
     fold_initial_clear(air)
     patch_dodge_memory.patch_air(air, change)
+    patch_dodge_icons.patch_air(air, change)
     bind = air / "air_metal_bind.inc"
     draw = air / "air_metal_render_draw.inc"
     compute = air / "air_metal_dispatch.inc"
@@ -1163,6 +1178,7 @@ def patch_freedreno(fd: Path):
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
     track_tile_inputs(fd)
     patch_dodge_memory.patch_freedreno(fd, change)
+    patch_dodge_icons.patch_freedreno(fd, change)
     patch_dodge_import.patch(fd, change)
     patch_dodge_views.patch(fd, change)
     patch_dodge_roles.patch(fd, change)
@@ -1365,6 +1381,7 @@ def patch(driver: Path) -> None:
     scene_prewarm(driver)
     compact_work(driver)
     draw_scratch(driver)
+    patch_dodge_icons.patch_driver(driver, change)
 
 
 if __name__ == "__main__":

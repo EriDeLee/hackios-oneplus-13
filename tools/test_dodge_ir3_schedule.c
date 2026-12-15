@@ -29,9 +29,9 @@ struct ir3_shader_variant {
    unsigned type, branchstack, constlen, inputs_count, outputs_count, total_in;
    unsigned inputs[4], outputs[4];
    unsigned dodge_single_stalls, num_sampler_prefetch, num_uavs, pvtmem_size;
-   unsigned dodge_loop_ops, dodge_loop_nops, dodge_loop_ss, dodge_loop_sy;
+   unsigned dodge_loop_ops, dodge_loop_nops, dodge_loop_ss, dodge_loop_sy, dodge_loop_mem;
    bool binning_pass, no_preamble, early_preamble, has_no_side_effects, has_no_ds_effects;
-   bool fb_read, has_barrier, sample_shading, need_pixlod, need_full_quad, dodge_reschedule;
+   bool fb_read, has_barrier, sample_shading, need_pixlod, need_full_quad, dodge_reschedule, dodge_ready_loop;
    struct { unsigned real_wavesize; } shader_options;
    struct { bool write_disasm; } disasm_info;
    struct { bool uses_fbfetch_output; } fs;
@@ -64,6 +64,47 @@ int main(void)
    x.info.instrs_per_cat[4] = 74;
    x.info.instrs_per_cat[5] = 6;
    if (!dodge_loop_probe(&x) || dodge_schedule_candidate(&x)) return __LINE__;
+   struct ir3_shader_variant loop = x;
+   loop.dodge_loop_ops = 1714;
+   loop.dodge_loop_nops = 798;
+   loop.dodge_loop_ss = 45;
+   loop.dodge_loop_sy = 67;
+   loop.dodge_loop_mem = 35;
+   struct ir3_shader_variant reordered = loop;
+   reordered.dodge_ready_loop = true;
+   reordered.info.instrs_count -= 8;
+   reordered.info.nops_count -= 8;
+   reordered.dodge_loop_ops -= 8;
+   reordered.dodge_loop_nops -= 8;
+   if (!dodge_schedule_better(&loop, &reordered)) return __LINE__;
+#define BAD_LOOP(field, value) do { x = reordered; x.field = value; if (dodge_schedule_better(&loop, &x)) return __LINE__; } while (0)
+   BAD_LOOP(dodge_ready_loop, false);
+   BAD_LOOP(dodge_reschedule, true);
+   BAD_LOOP(has_no_side_effects, false);
+   BAD_LOOP(has_no_ds_effects, false);
+   BAD_LOOP(dodge_loop_ss, 46);
+   BAD_LOOP(dodge_loop_sy, 68);
+   BAD_LOOP(dodge_loop_mem, 36);
+   BAD_LOOP(dodge_loop_ss, 44); /* one more stall outside the loop */
+   BAD_LOOP(dodge_loop_nops, 791);
+   BAD_LOOP(dodge_loop_ops, 1705);
+   BAD_LOOP(info.max_reg, 6);
+   BAD_LOOP(info.loops, 0);
+   BAD_LOOP(info.stp_count, 1);
+   BAD_LOOP(info.instrs_per_cat[4], 73);
+#undef BAD_LOOP
+   for (int in = -16; in < 16; in++) {
+      for (int out = -16; out < 16; out++) {
+         x = loop;
+         x.dodge_ready_loop = true;
+         x.info.instrs_count += in + out;
+         x.info.nops_count += in + out;
+         x.dodge_loop_ops += in;
+         x.dodge_loop_nops += in;
+         if (dodge_schedule_better(&loop, &x) != (in <= -8 && out <= 0)) return __LINE__;
+      }
+   }
+   x = loop;
    x.info.loops = 2;
    if (dodge_loop_probe(&x)) return __LINE__;
    x.info.loops = 1;
@@ -131,6 +172,6 @@ int main(void)
       if (take && (n > 0 || s > 0 || y > 0 || u > 0 || n + s + y > -4)) return 5;
       if (!take && n < -3 && s <= 0 && y <= 0 && u <= 0) return 6;
    }
-   puts("A830 scheduler: hardware, resource and 65536 paired cost checks passed");
+   puts("A830 scheduler: 1024 split loop and 65536 paired cost checks passed");
    return 0;
 }

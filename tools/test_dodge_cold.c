@@ -11,20 +11,21 @@ struct list_head { struct list_head *next, *prev; };
 struct fd_bo_bucket { struct list_head list; unsigned size; };
 struct fd_bo_cache {
    int lock, num_buckets;
+   unsigned dodge_icon_bucket;
    struct fd_bo_bucket cache_bucket[8];
 };
 struct fd_device { struct fd_bo_cache bo_cache; };
 struct fd_bo {
    struct list_head node;
    struct fd_device *dev;
-   unsigned size, handle, bo_reuse, refcnt, alloc_flags, dodge_surface, state;
+   unsigned size, handle, name, bo_reuse, refcnt, alloc_flags, dodge_surface, state;
    bool dodge_charged, removed;
    time_t free_time;
 };
 
 static struct fd_device display, other;
-static struct fd_bo images[96];
-static unsigned errors, freed, kb;
+static struct fd_bo images[2048];
+static unsigned errors, freed, kb, expired;
 static void list_inithead(struct list_head *l) { l->prev = l->next = l; }
 static void list_addtail(struct list_head *n, struct list_head *l)
 {
@@ -35,9 +36,13 @@ static void list_addtail(struct list_head *n, struct list_head *l)
 }
 #define foreach_bo(bo, l) \
    for (struct fd_bo *bo = (struct fd_bo *)(l)->next; &bo->node != (l); bo = (struct fd_bo *)bo->node.next)
+#define foreach_bo_safe(bo, l) \
+   for (struct fd_bo *bo = (struct fd_bo *)(l)->next, *next; \
+        &bo->node != (l) && (next = (struct fd_bo *)bo->node.next, true); bo = next)
 #define VG_BO_OBTAIN(b) ((void)0)
 #define BO_CACHE_INC(b, c) ((void)0)
 #define fd_alloc_log(b, f, t) ((void)0)
+#define fd_bo_stats_note(kind, n) (expired += (n))
 static void simple_mtx_lock(int *v) { if ((*v)++) errors++; }
 static void simple_mtx_unlock(int *v) { if (--(*v)) errors++; }
 static unsigned fd_bo_state(struct fd_bo *b)
@@ -63,6 +68,62 @@ static void fd_bo_del_list_nocache(struct list_head *list)
 }
 
 #include "../userland/dodge_cold_images.inc"
+#include "../userland/dodge_icon_expiry.inc"
+
+static int
+icons(unsigned n, unsigned size)
+{
+   struct fd_bo_cache *cache = &display.bo_cache;
+   cache->num_buckets = 1;
+   struct fd_bo_bucket *bucket = cache->cache_bucket;
+   bucket->size = size;
+   list_inithead(&bucket->list);
+   freed = expired = kb = 0;
+   for (unsigned i = 0; i < n; i++) {
+      images[i] = (struct fd_bo){.dev = &display, .handle = i + 1, .size = size,
+         .state = 1, .free_time = 100, .bo_reuse = BO_CACHE, .alloc_flags = FD_BO_NOMAP | FD_BO_HINT_IMAGE};
+      list_addtail(&images[i].node, &bucket->list);
+   }
+   if (dodge_icon_expire(&display, 0) || dodge_icon_expire(&display, 99) ||
+       dodge_icon_expire(&display, 103)) return 6;
+   images[0].name = 4;
+   images[1].dodge_surface = 1;
+   images[2].dodge_charged = true;
+   images[3].state = 2;
+   images[4].state = 0;
+   images[5].refcnt++;
+   images[6].dev = &other;
+   images[7].alloc_flags = 0x110;
+   images[8].bo_reuse = 2;
+   images[9].handle = 0;
+   images[n - 1].free_time = 101;
+   unsigned count;
+   do {
+      unsigned prior = kb;
+      count = dodge_icon_expire(&display, 104);
+      if (errors || cache->lock || expired != freed || count > 16 ||
+          kb - prior != count * (size >> 10) || kb - prior > 8192) return 7;
+   } while (count && freed < n);
+   for (unsigned i = 0; i < n; i++)
+      if (images[i].removed != (i >= 10 && i + 1 < n)) return 8;
+   if (dodge_icon_expire(&display, 105) != 1 || freed != n - 10) return 9;
+   images[3].state = FD_BO_STATE_IDLE;
+   if (dodge_icon_expire(&display, 106) != 1 || !images[3].removed) return 10;
+   list_inithead(&bucket->list);
+   for (unsigned i = 0; i < 160; i++) {
+      images[i].name = 1;
+      list_addtail(&images[i].node, &bucket->list);
+   }
+   cache->num_buckets = 2;
+   list_inithead(&bucket[1].list);
+   bucket[1].size = 2 * size;
+   images[160].size = 2 * size;
+   images[160].removed = false;
+   list_addtail(&images[160].node, &bucket[1].list);
+   if (dodge_icon_expire(&display, 107) || dodge_icon_expire(&display, 107) != 1 ||
+       !images[160].removed || errors) return 11;
+   return 0;
+}
 
 static unsigned
 next(void)
@@ -133,10 +194,17 @@ run(unsigned mode)
 
 int main(void)
 {
+   /* Expiry totals in the four diagnostic reports following a slow
+    * icon draw. Their size distribution and retirement times are unknown. */
+   const unsigned cases[] = {1990, 1649, 1561, 1672};
+   for (unsigned i = 0; i < 4; i++) {
+      int rc = icons(cases[i], 16384u << (2 * i));
+      if (rc) return rc;
+   }
    for (unsigned i = 0; i < 32768; i++) {
       int status = run(i);
       if (status) return status;
    }
-   puts("A830 cold cache: 32768 histories, idle duplicates, limits and ownership passed");
+   puts("A830 cold cache: 32768 histories, icon slices, limits and ownership passed");
    return 0;
 }

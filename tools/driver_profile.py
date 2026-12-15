@@ -9,11 +9,14 @@ from frame_profile import COMPOSITOR, POSTER, owner, unique
 from gesture_timing import join_snapshots
 
 
-PREFIX = re.compile(r"\[([\w.]+) (\d+)\] (dodge: |annibaledrm\[\2\]: )")
+PREFIX = re.compile(r"\[([\w.]+) (\d+)\]:? (dodge: |annibaledrm\[\2\]: )")
 SCHEDULE = re.compile(
     r"IR3 schedule ([01]) instructions (\d+)/(\d+) nops (\d+)/(\d+) ss (\d+)/(\d+) "
     r"sy (\d+)/(\d+) single (\d+)/(\d+) cost (\d+) us")
-LOOP = re.compile(r"IR3 loop v1 ((?:\d+ ){12}\d+)")
+LOOP = re.compile(r"IR3 loop (?:v1|v2 ([01]) ([01])) ((?:\d+ ){12}\d+)")
+PM4 = re.compile(r"PM4 shadow v1 (\d+) ([0124]) (\d+) ([0-3])")
+ICON_DRAW = re.compile(r"icon draw v1 (\d+) (\d+) (\d+) (\d+)")
+EXPIRY = re.compile(r"icon expiry v1 ([01]) (\d+) (\d+) (\d+) (\d+)")
 MESH = re.compile(r"AIR mesh 512 u16 (\d+) indices (\d+) total (\d+) peak (\d+) us")
 STAGE = re.compile(
     r"poster stage (\d+) (\d+)x(\d+) count (\d+) instructions (\d+) nops (\d+) preamble (\d+) "
@@ -93,11 +96,78 @@ def cold_stats(samples):
     return dict(out)
 
 
+def loop_row(client, m):
+    enabled, taken = int(m[1] or 0), int(m[2] or 0)
+    values = list(map(int, m[3].split()))
+    row = {"client": client, "extra_compile_us": values[-1]}
+    if m[1] is not None:
+        row.update(eligible=bool(enabled), adopted=bool(taken))
+    for i, name in enumerate(("original", "candidate" if enabled else "diagnostic_only")):
+        total, nops = values[2 * i:2 * i + 2]
+        body_ops, padding, ss, sy = values[4 + 4 * i:8 + 4 * i]
+        if not padding <= body_ops <= total or not padding <= nops <= total:
+            raise ValueError("invalid single-loop program counts")
+        row[name] = {"instructions": total, "nops": nops, "loop_instructions": body_ops,
+                     "loop_nops": padding, "loop_ss_estimate": ss, "loop_single_sy_estimate": sy}
+    old, na, new, nb, body_a, pa, sa, ya, body_b, pb, sb, yb, _ = values
+    if ((enabled and client != POSTER) or (taken and (
+            not enabled or pa - pb < 8 or na - nb < pa - pb or old - na != new - nb or
+            body_a - pa != body_b - pb or sb > sa or yb > ya))):
+        raise ValueError("inconsistent loop selection")
+    return row
+
+
+def packet_stats(packets, samples):
+    groups = defaultdict(Counter)
+    for key, (width, count, outcome) in packets.items():
+        if key in samples and samples[key][2] != count:
+            raise ValueError("packet and fragment disagree on draw length")
+        group = groups[width, count]
+        group[("skipped", "matched", "different", "unreadable")[outcome]] += 1
+        if key not in samples:
+            group["missing_stage"] += 1
+    return [dict(index_bytes=width, elements=count, **counts)
+            for (width, count), counts in sorted(groups.items())]
+
+
+def icon_stats(draws, expiry):
+    if not draws and not expiry:
+        return None
+    # Both reports use the same 24 MHz Mach timebase. Only a completed
+    # synchronous retire on this thread, wholly inside this draw, counts.
+    batches = defaultdict(Counter)
+    by_caller = defaultdict(list)
+    for (pid, tid, start), (end, idle, count) in expiry.items():
+        totals = batches["idle_slice" if idle else "synchronous_close"]
+        totals.update(batches=1, buffers=count, ticks=end-start)
+        totals["max_ticks"] = max(totals["max_ticks"], end-start)
+        if not idle:
+            by_caller[pid, tid].append((start, end, count))
+    for group in batches.values():
+        group["us"] = round(group.pop("ticks") / 24, 3)
+        group["max_us"] = round(group.pop("max_ticks") / 24, 3)
+    rows = []
+    for (pid, tid, start), (end, commit) in sorted(draws.items(), key=lambda r: r[0][2]):
+        span = objects = 0
+        previous = start
+        for a, b, count in sorted(by_caller[pid, tid]):
+            if start <= a and b <= end:
+                if a < previous:
+                    raise ValueError("overlapping synchronous close records")
+                previous = b
+                span += b - a
+                objects += count
+        rows.append({"commit": commit, "draw_us": round((end - start) / 24, 3),
+                     "observed_close_us": round(span / 24, 3), "observed_buffers": objects})
+    return {"expiry": dict(batches), "draws_at_least_1ms": rows}
+
+
 def report(lines):
     schedule, drm = defaultdict(Counter), defaultdict(dict)
     loop_trials = []
     mesh, bind, layout = Counter(), Counter(), Counter()
     samples, queries, trims, retries = {}, {}, {}, Counter()
+    packets, draws, expiry = {}, {}, {}
     partial = Counter()
     for line in lines:
         if not (p := PREFIX.search(line)):
@@ -113,16 +183,24 @@ def report(lines):
         elif m := SCHEDULE.fullmatch(body):
             schedule_row(schedule[client], m)
         elif m := LOOP.fullmatch(body):
-            values = list(map(int, m[1].split()))
-            row = {"client": client, "extra_compile_us": values[-1]}
-            for i, name in enumerate(("original", "diagnostic_only")):
-                total, nops = values[2 * i:2 * i + 2]
-                body_ops, padding, ss, sy = values[4 + 4 * i:8 + 4 * i]
-                if not padding <= body_ops <= total or not padding <= nops <= total:
-                    raise ValueError("invalid single-loop program counts")
-                row[name] = {"instructions": total, "nops": nops, "loop_instructions": body_ops,
-                             "loop_nops": padding, "loop_ss_estimate": ss, "loop_single_sy_estimate": sy}
-            loop_trials.append(row)
+            loop_trials.append(loop_row(client, m))
+        elif m := PM4.fullmatch(body):
+            seq, width, count, outcome = map(int, m.groups())
+            if (client != POSTER or not 1 <= seq <= 262144 or (seq > 32 and seq % 509) or
+                    count > 0xffffffff or (outcome and (width == 1 or not count or count % 3))):
+                raise ValueError("invalid packet sample")
+            unique(packets, (pid, seq), (width, count, outcome))
+        elif m := ICON_DRAW.fullmatch(body):
+            commit, tid, start, end = map(int, m.groups())
+            if client != "iconservicesagent" or not tid or not start or end - start < 24000:
+                raise ValueError("invalid icon draw interval")
+            unique(draws, (pid, tid, start), (end, commit))
+        elif m := EXPIRY.fullmatch(body):
+            idle, count, tid, start, end = map(int, m.groups())
+            if (client != "iconservicesagent" or not tid or not start or end < start or
+                    not count or (idle and count > 16)):
+                raise ValueError("invalid icon expiry interval")
+            unique(expiry, (pid, tid, start), (end, idle, count))
         elif m := MESH.fullmatch(body):
             u16, indices, total, peak = map(int, m.groups())
             if (client != POSTER or u16 > 512 or indices < 4096 * 512 or
@@ -164,7 +242,8 @@ def report(lines):
                     cold > idle or idle > seen * 7168 or (count and (seen <= count or idle <= kib))):
                 raise ValueError("inconsistent cold image report")
             unique(trims, (pid, seq), (pages, seen, idle, cold, count, kib, us))
-        elif body.startswith(("IR3 schedule ", "IR3 loop v1 ", "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
+        elif body.startswith(("IR3 schedule ", "IR3 loop ", "PM4 shadow ", "icon expiry ", "icon draw ",
+                              "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
                               "Metal memory queries ", "surface close retries ", "cold images v1 ")):
             partial["driver"] += 1
     if mesh:
@@ -179,6 +258,8 @@ def report(lines):
         "driver_calls": dict(drm),
         "ir3_comparisons": dict(schedule),
         "ir3_loop_trials": loop_trials,
+        "pm4_shadow": packet_stats(packets, samples),
+        "icon_service": icon_stats(draws, expiry),
         "poster_mesh": dict(mesh) or None,
         "poster_stage_shapes": [dict(zip(STAGE_KEYS, shape, strict=True), **counts)
                                 for shape, counts in sorted(groups.items())],

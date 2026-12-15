@@ -13,6 +13,47 @@ TALLY = "[backboardd 33] annibaledrm[33]: calls in 4002 ms, selector:calls/us 0x
 
 
 class DriverTests(unittest.TestCase):
+    def test_packet_uses_the_exact_poster_sample(self):
+        match = WP + "PM4 shadow v1 1 2 21600 1"
+        different = WP + "PM4 shadow v1 509 2 21600 2"
+        data = report([DRAW, match, match, different, different[:-2]])
+        self.assertEqual(data["pm4_shadow"], [
+            {"index_bytes": 2, "elements": 21600, "matched": 1, "different": 1, "missing_stage": 1}])
+        self.assertEqual(data["incomplete_lines"], {"driver": 1})
+        for bad in (match.replace(WP, BB), match.replace("21600", "8640"), match.replace(" 2 21600", " 1 21600"),
+                    different.replace("509", "510"), match[:-1] + "2"):
+            with self.assertRaises(ValueError):
+                report([DRAW, match, bad])
+
+    def test_expiry_uses_containment_and_caller_not_adjacent_lines(self):
+        icon = "[iconservicesagent 88] dodge: icon expiry v1 "
+        draw = "annibalemetal[iconservicesagent 88]: dodge: icon draw v1 2209 31 100000 2500000"
+        inside = icon + "0 1561 31 124000 2284000"
+        other = icon + "0 20 32 200000 300000"
+        idle = icon + "1 16 31 120000 122400"
+        partial = icon + "0 3 31 2400000 2500001"
+        stats = report([inside, other, draw, draw, idle, partial, inside, inside.replace("88]", "87]")])["icon_service"]
+        self.assertEqual(stats["draws_at_least_1ms"], [
+            {"commit": 2209, "draw_us": 100000, "observed_close_us": 90000, "observed_buffers": 1561}])
+        self.assertEqual(stats["expiry"]["idle_slice"]["max_us"], 100)
+        self.assertEqual(stats["expiry"]["synchronous_close"]["batches"], 4)
+        for bad in (draw.replace("2500000", "110000"), idle.replace("16", "17"),
+                    inside.replace("1561", "7"), inside.replace("124000", "124024"),
+                    inside.replace("iconservicesagent", "SpringBoard")):
+            with self.assertRaises(ValueError):
+                report([draw, inside, bad])
+
+    def test_loop_requires_a_separate_gain_inside(self):
+        picked = WP + "IR3 loop v2 1 1 2441 1130 2430 1119 1714 798 33 80 1706 790 33 79 500"
+        row, = report([picked])["ir3_loop_trials"]
+        self.assertTrue(row["adopted"])
+        self.assertEqual(row["candidate"]["loop_nops"], 790)
+        for bad in (picked.replace("1 1 2441", "0 1 2441"), picked.replace(WP, BB),
+                    picked.replace("1706 790", "1707 791"), picked.replace("33 79", "34 79"),
+                    picked.replace("1706 790", "1702 786")):
+            with self.assertRaises(ValueError):
+                report([bad])
+
     def test_loop_observation_is_not_a_selected_schedule(self):
         line = WP + "IR3 loop v1 2441 1130 2430 1119 800 460 33 80 820 480 33 85 500"
         result = report([line])

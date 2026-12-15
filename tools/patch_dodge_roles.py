@@ -116,25 +116,63 @@ fd_submit_ref(""")
     change(fd / "a6xx/fd6_draw.cc", '#include "pipe/p_state.h"', '#include <stdio.h>\n#include "pipe/p_state.h"')
     change(fd / "a6xx/fd6_draw.cc", "enum draw_type {",
            "static uint64_t dodge_poster_serial;\n\nenum draw_type {")
-    after_draw = '      fd_draw_seg_say("streamout", &began, &ended);\n   }'
+    # Compare the words actually emitted by the finished fd_pkt7. Read
+    # the current segment only, after any grow, before streamout writes.
+    pm4 = Path(__file__).resolve().parents[1] / "userland/dodge_pm4.h"
+    anchor = "static void\nfixup_draw_state("
+    change(fd / "a6xx/fd6_draw.cc", anchor, pm4.read_text("utf-8") + r"""
+static unsigned
+dodge_pm4_check(const struct fd_ringbuffer *ring, const struct pipe_draw_info *info,
+                const struct pipe_draw_start_count_bias *draw, unsigned offset, bool indexed)
+{
+   if (info->mode != MESA_PRIM_TRIANGLES || info->instance_count != 1 ||
+       info->start_instance || info->primitive_restart || indexed != !!info->index_size)
+      return 0;
+   struct dodge_index_span span = {};
+   if (indexed) {
+      if (info->has_user_indices || !info->index.resource) return 0;
+      struct fd_bo *bo = fd_resource(info->index.resource)->bo;
+      if (!bo) return 0;
+      span = {bo->iova, bo->size, info->index.resource->width0, offset};
+   } else if (offset) {
+      return 0;
+   }
+   uint32_t scratch[8];
+   unsigned words = dodge_pm4_triangles(scratch, 8, draw->start, draw->count, info->index_size, span);
+   if (!words) return 0;
+   if (!ring || !ring->start || !ring->cur || !ring->end || ring->cur < ring->start ||
+       ring->cur > ring->end || (size_t)(ring->cur - ring->start) < words) return 3;
+   return memcmp(scratch, ring->cur - words, words * sizeof(uint32_t)) ? 2 : 1;
+}
+
+""" + anchor)
+    after_draw = '''         draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
+         ended = fd_draw_stamp_take();
+         fd_draw_seg_say("emit", &began, &ended);
+      }'''
     change(fd / "a6xx/fd6_draw.cc", after_draw, after_draw + r"""
-   if (CHIP == A8XX && ctx->dodge_surface_profile == 1 && ctx->batch &&
-       emit.fs && draws && num_draws == 1 && !indirect) {
-      uint64_t serial = __atomic_add_fetch(&dodge_poster_serial, 1u, __ATOMIC_RELAXED);
-      /* A power-of-two period can always hit the same draw in the two
-       * repeating wallpaper passes. Sample a prime stride instead. */
-      if (serial <= 262144 && (serial <= 32 || !(serial % 509))) {
-         unsigned n = (unsigned)serial;
-         if (!ctx->batch->trace.dodge_tag) ctx->batch->trace.dodge_tag = n;
-         const auto &i = emit.fs->info;
-         const auto &fb = ctx->batch->framebuffer;
-         printf("dodge: poster stage %u %ux%u count %u instructions %u nops %u preamble %u "
-                "regs %d width %u tex %u sfu %u ss %u sy %u\n", n, fb.width, fb.height,
-                draws[0].count, i.instrs_count, i.nops_count, i.preamble_instrs_count,
-                (int)i.max_reg + 1, i.subgroup_size, i.instrs_per_cat[5], i.instrs_per_cat[4],
-                i.sstall, i.systall);
-      }
-   }""")
+      if (CHIP == A8XX && ctx->dodge_surface_profile == 1 && ctx->batch &&
+          emit.fs && draws && num_draws == 1 && !indirect) {
+         uint64_t serial = __atomic_add_fetch(&dodge_poster_serial, 1u, __ATOMIC_RELAXED);
+         /* A power-of-two period can always hit the same draw in the two
+          * repeating wallpaper passes. Sample a prime stride instead. */
+         if (serial <= 262144 && (serial <= 32 || !(serial % 509))) {
+            unsigned n = (unsigned)serial;
+            if (!ctx->batch->trace.dodge_tag) ctx->batch->trace.dodge_tag = n;
+            const auto &i = emit.fs->info;
+            const auto &fb = ctx->batch->framebuffer;
+            unsigned result = 0;
+            if (PIPELINE == NO_TESS_GS && !ctx->prog.gs && !emit.prog->stream_output &&
+                ctx->screen->dev_id && ctx->screen->dev_id->chip_id == 0x44050001ull)
+               result = dodge_pm4_check(cs, info, draws, index_offset, DRAW == DRAW_DIRECT_OP_INDEXED);
+            printf("dodge: PM4 shadow v1 %u %u %u %u\n", n, (unsigned)info->index_size, draws[0].count, result);
+            printf("dodge: poster stage %u %ux%u count %u instructions %u nops %u preamble %u "
+                   "regs %d width %u tex %u sfu %u ss %u sy %u\n", n, fb.width, fb.height,
+                   draws[0].count, i.instrs_count, i.nops_count, i.preamble_instrs_count,
+                   (int)i.max_reg + 1, i.subgroup_size, i.instrs_per_cat[5], i.instrs_per_cat[4],
+                   i.sstall, i.systall);
+         }
+      }""")
     # One kernel request may contain several Mesa batches. Fold all of
     # them before the merge consumes earlier submits, then corroborate
     # against the exact final list. Leave flags and presumed words intact.
