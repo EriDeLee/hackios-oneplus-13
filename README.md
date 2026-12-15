@@ -533,6 +533,12 @@ The [A830 Metal performance plan (中文)](docs/a830-performance-plan.zh-CN.md)
 sets out the 110 FPS 1% Low target, the measured bottlenecks and the
 validation steps for a dedicated Adreno 830 command path.
 
+**The low-frame-rate experiment ended at R117.** None of the four scenes
+reached 110 FPS 1% Low. The final 40-second drag averaged 116.35 FPS but
+fell to 48.08 FPS 1% Low, with 107 transfers in its worst rolling second.
+The six home-page swipes after the panels scored 25.63 FPS 1% Low (three
+tail samples). The ten-minute acceptance run was not attempted.
+
 For a local JSON report of the actual slowest 1% and contact edges, use
 `python tools/frame_profile.py FIRST_LOG notices-48 SEQUENCE --next SECOND_LOG`.
 The [profiler](tools/frame_profile.py) works on timing-only captures too.
@@ -658,6 +664,9 @@ match a whole batch in the next snapshot, including absolute timestamps.
 | R102 (graphics 92, normal layout) | 42.83 | 14.33 | 86 | 165.55 ms |
 | R106 (graphics 93) | 17.58 | 10.04 | 102 | 100.48 ms |
 | R108 (graphics 94) | 48.56 | 24.04 | 102 | 91.04 ms |
+| R114 (graphics 97) | 51.04 | 26.25 | 107 | 82.81 ms |
+| R115 (graphics 97, repeat) | 43.63 | 18.23 | 106 | 91.09 ms |
+| R117 (graphics 97, display 98) | 48.08 | 20.73 | 107 | 91.08 ms |
 
 On R49, `desk-six` had 263 frame intervals. Only three entered the
 1% Low calculation. The first `notices-eight` and `control-eight`
@@ -701,6 +710,9 @@ drag, with a return to the first home page between scenes.
 | R102 Notification Center | 24.91 (11) | 9.61 (2) | 182.16 ms | 66.17 ms | 68.23 |
 | R106 Notification Center | 36.80 (11) | 30.20 (2) | 33.12 ms | 232.21 ms | 67.45 |
 | R108 Notification Center | 22.64 (11) | 8.95 (2) | 182.09 ms | 68.21 ms | 65.37 |
+| R114 Notification Center | 20.59 (11) | 7.55 (2) | 231.95 ms | 71.13 ms | 65.59 |
+| R115 Notification Center | 35.80 (11) | 30.19 (2) | 33.13 ms | 219.14 ms | 65.37 |
+| R117 Notification Center | 23.51 (11) | 9.34 (2) | 180.96 ms | 70.99 ms | 66.51 |
 | R52 Control Center | 14.95 (12) | 11.51 (2) | 91.03 ms | 217.06 ms | 69.77 |
 | R55 Control Center | 12.08 (12) | 6.90 (2) | 198.61 ms | 93.46 ms | 70.23 |
 | R57 Control Center | 13.64 (12) | 10.92 (2) | 92.15 ms | 217.30 ms | 71.25 |
@@ -720,6 +732,9 @@ drag, with a return to the first home page between scenes.
 | R102 Control Center | 11.82 (13) | 7.32 (2) | 173.81 ms | 98.89 ms | 75.53 |
 | R106 Control Center | 15.40 (13) | 12.00 (2) | 83.89 ms | 219.47 ms | 76.67 |
 | R108 Control Center | 13.79 (13) | 10.51 (2) | 99.31 ms | 213.17 ms | 74.76 |
+| R114 Control Center | 14.17 (13) | 10.57 (2) | 98.21 ms | 215.81 ms | 75.53 |
+| R115 Control Center | 11.41 (12) | 9.66 (2) | 107.60 ms | 219.44 ms | 73.99 |
+| R117 Control Center | 13.51 (13) | 6.04 (2) | 231.75 ms | 94.78 ms | 75.83 |
 
 In Notification Center, 186 of 192 sampled intervals of at least 22 ms
 included a GPU wait over 15 ms. Eleven allocation reports during that test
