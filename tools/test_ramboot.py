@@ -472,6 +472,11 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: target capacity v1 ")
         bands = self.build(*args, "--perf-trial", "target-bands")[b"cmdline"]
         self.assertEqual(bands.replace(b" dodge_perf=11 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "return-window")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: return window v1 \0dodge: wire v1 ")
+        pressure = self.build(*args, "--perf-trial", "return-window")[b"cmdline"]
+        self.assertEqual(pressure.replace(b" dodge_perf=12 ", b" "), base)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

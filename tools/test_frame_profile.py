@@ -255,6 +255,22 @@ class FrameTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mapping"):
                 profile(lines + [bad], 7, "glide")
 
+    def test_wire_costs_only_partition_the_matching_allocation(self):
+        lines = scene() + ["dodge: scratch 4 2 0 37748736 994000 1000000",
+                           "dodge: map v2 4 994000 997000 997000 998300 999900 1000000 132"]
+        wire = "dodge: wire v1 4 994000 994113 994200 994217 996997"
+        stats = profile(lines + [wire, wire], 7, "glide")
+        use = stats["tail"][0]["gpu"]["source"]["first_use"]
+        parts = use["inside_before_relock"]
+        self.assertEqual(parts["prepare_us"], 2780)
+        self.assertEqual(sum(parts.values()), use["phases"]["before_relock_us"])
+        self.assertEqual(stats["gpu"]["first_use"]["inside_before_relock"], dict(parts, samples=1))
+        self.assertNotIn("inside_before_relock", profile(lines, 7, "glide")["gpu"]["first_use"])
+        for bad in (wire.replace("994000", "994001"), wire.replace("996997", "997001"),
+                    wire.replace("994200", "994222"), wire.replace("v1 4", "v1 3")):
+            with self.assertRaisesRegex(ValueError, "wiring"):
+                profile(lines + [bad], 7, "glide")
+
     def test_turns_use_gap_start_and_independent_job_start(self):
         # Two cycles, one complete Today-side reversal. Both endpoints
         # resemble this reversal modulo one second, but neither is a turn.

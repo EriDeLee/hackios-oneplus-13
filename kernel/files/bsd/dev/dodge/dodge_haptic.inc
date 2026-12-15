@@ -9,6 +9,8 @@ _Static_assert(HAP_DRIVER == 0x7f0 && HAP_PATTERN == 0x7f1 && HAP_BOOST == 0x7f2
 
 static struct dh_device dh_hw;
 static struct dh_pcm dh_input;
+static struct dh_voice dh_voice_log[32];
+static unsigned dh_voices;
 static uint32_t dh_mode, dh_events;
 static uint64_t dh_supply_us, dh_last_pcm, dh_rest_until, dh_frames;
 static bool dh_online;
@@ -87,11 +89,18 @@ dh_audio_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 		int err = uiomove((caddr_t)pcm, bytes, uio);
 		if (err) return err;
 		left -= bytes;
+		bool voiced = false;
+		for (int i = 0; i < bytes / 2; ++i) {
+			if (pcm[i] > DH_SILENCE || pcm[i] < -DH_SILENCE) { voiced = true; break; }
+		}
 		lck_spin_lock(&stream_lock);
 		uint64_t now = now_us();
 		bool online = dh_online;
 		bool wake = false;
-		if (online && dh_supply_ok(now) && now >= dh_rest_until) {
+		bool supplied = dh_supply_ok(now);
+		if (online && voiced)
+			dh_note_voice(dh_voice_log, &dh_voices, 32, now, supplied, now < dh_rest_until);
+		if (online && supplied && now >= dh_rest_until) {
 			if (dh_last_pcm && now - dh_last_pcm > 32000) {
 				dh_input.used = 0;
 				dh_input.peak = dh_input.fraction = 0;
@@ -212,6 +221,9 @@ dh_play(uint8_t first)
 	struct dh_identity tail = {0};
 	bool verified = restored && dh_restored(&tail);
 	if (dh_events < 32 || !verified) {
+		if (dh_mode == 3)
+			say("dodge: haptic timing v1 %u %llu %llu\n", dh_events + 1,
+			    (unsigned long long)began, (unsigned long long)end);
 		say("dodge: haptic stop v2 %u %u %u %#x %#x %u %u %#x %#x %u\n",
 		    dh_events + 1, (unsigned)dh_hw.stop_ack, dh_hw.stop_polls,
 		    (unsigned)dh_hw.stop_power, (unsigned)dh_hw.stop_fault, (unsigned)dh_hw.emergency,
@@ -287,6 +299,13 @@ dh_quiesce(void)
 	if (!dh_mode) return;
 	leaving = true;
 	bool ok = dh_release(&dh_hw);
+	/* Other CPUs have stopped. Keep formatting off the audio thread. */
+	for (unsigned i = 0; i < dh_voices && i < 32; ++i) {
+		const struct dh_voice *v = &dh_voice_log[i];
+		say("dodge: haptic input v1 %u %llu %llu %u %u %u %u\n", i + 1,
+		    (unsigned long long)v->first, (unsigned long long)v->last,
+		    v->active, v->accepted, v->unpowered, v->resting);
+	}
 	say("dodge: haptic exit v1 %u %u %llu %u %u\n", dh_mode, dh_events,
 	    (unsigned long long)dh_frames, (unsigned)ok, dh_hw.count);
 }

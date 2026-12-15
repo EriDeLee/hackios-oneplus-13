@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_record.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -255,8 +258,12 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && github.event.before == 'fb023242169e78582c14e4b5b447d6f2daee57a3' &&
+      startsWith(github.event.head_commit.message, 'graphics: taper retired memory credit and attribute long recordings')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -301,7 +308,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -389,7 +396,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -408,7 +415,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -515,6 +522,8 @@ jobs:
             grep -aq "dodge: PHY5 supply " "$kernel"
             grep -aq "dodge: PHY5 supply v2 " "$kernel"
             grep -aq "dodge: haptic stop v2 " "$kernel"
+            grep -aq "dodge: haptic input v1 " "$kernel"
+            grep -aq "dodge: haptic timing v1 " "$kernel"
             grep -aq "dodge: PHY5 link v1 " "$kernel"
             grep -aq "dodge: CSI packets v1 " "$kernel"
             grep -aq "dodge: partial v1 " "$kernel"
@@ -522,6 +531,8 @@ jobs:
             grep -aq "dodge: CSI fabric v1 " "$kernel"
             grep -aq "dodge: CSI RT state v3 " "$kernel"
             grep -aq "dodge: target capacity v1 " "$kernel"
+            grep -aq "dodge: return window v1 " "$kernel"
+            grep -aq "dodge: wire v1 " "$kernel"
             grep -aq "dodge: IFE translation v1 " "$kernel"
             grep -aq "dodge: IFE slots v2 " "$kernel"
             grep -aq "dodge: IFE vacant v2 " "$kernel"
@@ -850,6 +861,7 @@ jobs:
               grep -aq "rwa_dodge_allocated" "$metal"
               grep -aq "rwa_dodge_icon_expire" "$metal"
               grep -aq "dodge: compositor gap v1 " "$metal"
+              grep -aq "dodge: record v1 " "$metal"
               grep -aq "dodge: poster GPU ranges enabled" "$metal"
               grep -aq "dodge: per-commit draw slots enabled" "$metal"
               grep -aq "dodge: AIR variant v2 " "$metal"
@@ -971,7 +983,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -1009,7 +1021,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: matrix.part == 'kernel'
         with:
-          name: dodge-offscreen-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-offscreen-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dodge-offscreen
           if-no-files-found: error
           retention-days: 7
@@ -1018,7 +1030,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

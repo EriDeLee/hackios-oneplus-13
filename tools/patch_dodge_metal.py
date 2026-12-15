@@ -421,6 +421,41 @@ def compositor_gaps(driver: Path):
 	}''')
 
 
+def recording_costs(driver: Path):
+    """Partition only the actual recording thread's matching interval."""
+    code = (Path(__file__).resolve().parents[1] / "userland/dodge_record.inc").read_text("utf-8")
+    anchor = '#include "annibalemetal_device.inc"'
+    change(driver / "annibalemetal.m", anchor, code + "\n" + anchor)
+    command = driver / "annibalemetal_commandbuffer.inc"
+    submit = driver / "annibalemetal_commandbuffer_submit.inc"
+    change(command, "uint64_t _dodgeAsked, _dodgeObtained;", "uint64_t _dodgeAsked, _dodgeObtained, _dodgeRecord;")
+    change(command, "\t\t_dodgeObtained = mach_absolute_time();",
+           "\t\t_dodgeObtained = mach_absolute_time();\n\t\t_dodgeRecord = dodge_record_begin();")
+    change(submit, "\tstatic _Thread_local BOOL on_defer_q;", """\tstatic _Thread_local BOOL on_defer_q;
+\tstruct dodge_record recorded;
+\tbool matched_record = dodge_commit_clock && !on_defer_q && dodge_record_end(_dodgeRecord, &recorded);""")
+    change(submit, "\tif (dodge_finished) {", """\tif (dodge_finished) {
+\t\tif (matched_record) dodge_record_log(&recorded, this_commit, dodge_obtained, started);""")
+    for file, marker, op in (
+            ("device", "- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor", "PRIVATE"),
+            ("texture", "- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:", "SURFACE"),
+            ("device_caps", "- (id)newBufferWithLength:(NSUInteger)length", "BUFFER"),
+            ("device", "- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor", "PIPE"),
+            ("commandbuffer", "- (id)renderCommandEncoderWithDescriptor:(id)descriptor", "ENCODER"),
+            ("renderencoder", "- (void)recordDraw:(NSUInteger)primitive", "DRAW"),
+            ("texture", "- (void)dealloc\n{", "RELEASE"),
+            ("texture", "- (NSUInteger)setPurgeableState:(NSUInteger)state", "PURGE"),
+            ("texture", "\tbytesPerImage:(NSUInteger)image\n{", "UPLOAD")):
+        path = driver / f"annibalemetal_{file}.inc"
+        source = path.read_text("utf-8")
+        i = source.index(marker)
+        end = source.index("\n{", i) + 2
+        method = source[i:end]
+        if end - i > 400 or ";" in method:
+            raise RuntimeError(f"unexpected encoder declaration: {op}")
+        change(path, method, method + f"\n\tDODGE_RECORD_CALL(DG_{op});")
+
+
 def draw_scratch(driver: Path):
     """Reduce repeated table initialization under the serial Metal commit lock."""
     command = driver / "annibalemetal_commandbuffer.inc"
@@ -1461,6 +1496,7 @@ def patch(driver: Path) -> None:
     draw_scratch(driver)
     patch_dodge_icons.patch_driver(driver, change)
     compositor_gaps(driver)
+    recording_costs(driver)
 
 
 if __name__ == "__main__":

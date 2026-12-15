@@ -300,6 +300,8 @@ dodgeKeptBudget(bool displayClient, uint64_t retired = 0)
 \t\tuint64_t steps = (available - (1024ull << 20) + retired) >> 25;
 \t\treturn steps >= 16 ? (416ull << 20) : (160ull << 20) + (steps << 24);
 \t}
+\tif (dodge_return_trial && displayClient && available > (768ull << 20) && retired)
+\t\treturn dodge_return_window(available, retired);
 \tif (available < (384ull << 20)) return 0;
 \treturn available < (512ull << 20) ? (48ull << 20) : (96ull << 20);
 }
@@ -335,6 +337,8 @@ static struct {
 \tuint32_t hit_band[8], new_band[8], redirected, low_budget, ordinary;
 \tuint32_t widened;
 \tuint64_t widened_bytes;
+\tuint32_t tapered, clipped;
+\tuint64_t extra_retained;
 \tuint64_t extra, slowest, making, allocated, peak_budget;
 } dodgeTargets;
 
@@ -407,12 +411,22 @@ dodgeTargetReport(void)
 \tif (dodge_target_trial)
 \t\tIOLog("dodge: target capacity v1 %u %llu\\n", dodgeTargets.widened,
 \t\t    (unsigned long long)dodgeTargets.widened_bytes);
+\tif (dodge_return_trial)
+\t\tIOLog("dodge: return window v1 %u %u %llu\\n", dodgeTargets.tapered, dodgeTargets.clipped,
+\t\t    (unsigned long long)dodgeTargets.extra_retained);
 \tdodgeTargets = {};
 }""",
     )
     replace_once(memory, "\tif (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 ||",
                  """\tuint64_t budget = dodgeKeptBudget(fDodgeDisplayClient, fKeptBytes + size);
 \tif (fDodgeDisplayClient && budget > dodgeTargets.peak_budget) dodgeTargets.peak_budget = budget;
+\tif (dodge_return_trial && fDodgeDisplayClient && budget > (96ull << 20) &&
+\t    budget < (160ull << 20) + (((fKeptBytes + size) >> 25) << 24)) {
+\t\tdodgeTargets.tapered++;
+\t\tdodgeTargets.clipped += fKeptBytes + size > budget;
+\t\tuint64_t credit = budget - (96ull << 20);
+\t\tif (credit > dodgeTargets.extra_retained) dodgeTargets.extra_retained = credit;
+\t}
 \tif (gGPUKeep == 0 || size > budget || size > GPU_KEPT_BYTES / 4 ||""")
     replace_once(memory, "\t\tif (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {",
                  "\t\tif (place != NULL && fKeptBytes + size <= budget) {")
@@ -536,6 +550,8 @@ dodgeTargetReport(void)
 \tconst uint64_t liveAtMiss = fBufferBytes;
 \tioUnlock(io, acq);
 \tgpuGarbageFlush(&garbage);
+\tbool timeWire = gpu_log && fDodgeDisplayClient && size >= DODGE_LARGE_TARGET;
+\tuint64_t cleared = timeWire ? mach_absolute_time() : 0, created = 0, charged = 0, pinned = 0;
 \t/*
 \t * Memory of the buffer's own""",
     )
@@ -564,8 +580,11 @@ dodgeTargetReport(void)
 \t\towned = kIOReturnSuccess;
 \t\twired = kIOReturnNoMemory;
 \t\tif (memory != NULL) {
+\t\t\tif (timeWire) created = mach_absolute_time();
 \t\t\towned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+\t\t\tif (timeWire) charged = mach_absolute_time();
 \t\t\twired = memory->prepare();
+\t\t\tif (timeWire) pinned = mach_absolute_time();
 \t\t}
 \t\tif (size == requested || wired == kIOReturnSuccess) break;
 \t\tOSSafeReleaseNULL(memory);
@@ -615,6 +634,7 @@ def patch_frame_trace(xfiles: Path) -> None:
 struct dodge_map_clock {
 \tuint64_t allocated, locked, reserved, filled;
 \tuint32_t segments;
+\tuint64_t cleared, created, charged, pinned;
 };""")
     signature = "uint32_t * handle, IOReturn * error,\n"
     replace_once(cpp, signature + "\t    struct gpu_garbage * garbage = NULL);",
@@ -658,7 +678,7 @@ struct dodge_map_clock {
     replace_once(memory, "\tgGPUStat.locking += mach_absolute_time() - allocated;",
                  """\tuint64_t locked = mach_absolute_time();
 \tgGPUStat.locking += locked - allocated;
-\tdodge_map_clock marks = {allocated, locked, 0, 0, 0};
+\tdodge_map_clock marks = {allocated, locked, 0, 0, 0, cleared, created, charged, pinned};
 \tbool bySegment = fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET;""")
     replace_once(memory, "\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);",
                  """\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage,
@@ -741,6 +761,16 @@ static uint32_t dodgeNextAllocation;
 \t\t\t\t    (unsigned long long)(begin_ns / 1000), (unsigned long long)(ns[0] / 1000),
 \t\t\t\t    (unsigned long long)(ns[1] / 1000), (unsigned long long)(ns[2] / 1000),
 \t\t\t\t    (unsigned long long)(ns[3] / 1000), (unsigned long long)(end_ns / 1000), marks.segments);
+\t\t\t\tif (marks.cleared) {
+\t\t\t\t\tabsolutetime_to_nanoseconds(marks.cleared, &ns[0]);
+\t\t\t\t\tabsolutetime_to_nanoseconds(marks.created, &ns[1]);
+\t\t\t\t\tabsolutetime_to_nanoseconds(marks.charged, &ns[2]);
+\t\t\t\t\tabsolutetime_to_nanoseconds(marks.pinned, &ns[3]);
+\t\t\t\t\tannibale_tl("dodge: wire v1 %u %llu %llu %llu %llu %llu\\n", request->fence,
+\t\t\t\t\t    (unsigned long long)(begin_ns / 1000), (unsigned long long)(ns[0] / 1000),
+\t\t\t\t\t    (unsigned long long)(ns[1] / 1000), (unsigned long long)(ns[2] / 1000),
+\t\t\t\t\t    (unsigned long long)(ns[3] / 1000));
+\t\t\t\t}
 \t\t\t}
 \t\t}""")
     # Bound clock conversion error without changing the legacy boot anchor.

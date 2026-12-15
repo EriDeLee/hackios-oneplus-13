@@ -3,6 +3,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass
+from itertools import pairwise
 import json
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 SCRATCH = re.compile(r"dodge: scratch (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 MAP = re.compile(r"dodge: map v([12]) ((?:\d+ ){6}\d+)(?: (\d+))?\s*$")
 MAP_PHASES = ("before_relock_us", "relock_us", "reserve_handle_us", "map_pages_us", "publish_finish_us")
+WIRE = re.compile(r"dodge: wire v1 ((?:\d+ ){5}\d+)\s*$")
+WIRE_PHASES = ("lookup_and_reap_us", "descriptor_and_retry_us", "ownership_us", "prepare_us", "after_prepare_us")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
@@ -155,7 +158,7 @@ def clock_offset(anchors, samples):
 class Timeline:
     def __init__(self, lines, touches):
         queued, retired, self.refs, self.sources = {}, {}, {}, {}
-        self.scratch, self.roles, self.mapping = {}, {}, {}
+        self.scratch, self.roles, self.mapping, self.wiring = {}, {}, {}, {}
         anchors, samples = set(), set()
         for line in lines:
             if "tl: Q " in line and (m := QUEUE.search(line)):
@@ -198,13 +201,18 @@ class Timeline:
                         marks != sorted(marks) or marks[-1] - marks[0] < 1000):
                     raise ValueError("invalid mapping timestamps")
                 unique(self.mapping, fence, (marks, segments))
+            elif "dodge: wire v1 " in line and (m := WIRE.search(line)):
+                fence, *marks = map(int, m[1].split())
+                if not 0 < fence < 1 << 27 or not marks[0] or marks != sorted(marks):
+                    raise ValueError("invalid wiring timestamps")
+                unique(self.wiring, fence, marks)
             elif "GPU recovery completed" in line or "dodge: GPU terminal" in line:
                 raise ValueError("GPU recovery or loss in capture")
 
         self.jobs = []
         self.clock = None
         if not (queued or retired or anchors or samples or self.refs or self.sources or
-                self.scratch or self.roles or self.mapping):
+                self.scratch or self.roles or self.mapping or self.wiring):
             return
         offset, self.clock = clock_offset(anchors, samples)
         down, up = touches[0].down, touches[-1].up
@@ -237,6 +245,11 @@ class Timeline:
                     raise ValueError("mapping timestamps do not match first-use allocation")
                 if segments and segments * 4096 > self.scratch[fence][2]:
                     raise ValueError("too many physical segments in mapping")
+            if fence in self.wiring:
+                wire = self.wiring[fence]
+                if (fence not in self.mapping or self.mapping[fence][1] is None or
+                        wire[0] != self.mapping[fence][0][0] or wire[-1] > self.mapping[fence][0][1]):
+                    raise ValueError("wiring timestamps outside the matching allocation")
             if self.jobs and (self.jobs[-1].end > job.start or self.jobs[-1].queued > job.queued):
                 raise ValueError("overlapping or unordered GPU jobs")
             self.jobs.append(job)
@@ -255,6 +268,11 @@ class Timeline:
     def map_phases(self, fence):
         marks, _ = self.mapping[fence]
         return {key: b - a for key, a, b in zip(MAP_PHASES, marks[:-1], marks[1:], strict=True)}
+
+    def wire_phases(self, fence):
+        """Partition before_relock_us only; never add these times to their parent."""
+        marks = [*self.wiring[fence], self.mapping[fence][0][1]]
+        return {key: b - a for key, (a, b) in zip(WIRE_PHASES, pairwise(marks), strict=True)}
 
     def history(self, job):
         """Last uses of the same surface objects, not a read/write dependency graph."""
@@ -343,6 +361,7 @@ class Timeline:
         ahead = Counter()
         allocations = Counter()
         mapped = Counter()
+        wired = Counter()
         for touch in touches:
             for job, us in self.intersect(touch.down, touch.up):
                 work[job.client] += us
@@ -361,6 +380,9 @@ class Timeline:
                 if job.fence in self.mapping:
                     mapped.update(self.map_phases(job.fence))
                     mapped["samples"] += 1
+                    if job.fence in self.wiring:
+                        wired.update(self.wire_phases(job.fence))
+                        wired["samples"] += 1
                     segments = self.mapping[job.fence][1]
                     if segments:
                         mapped["segmented_samples"] += 1
@@ -390,6 +412,8 @@ class Timeline:
             # One longest first-use sample per submission. Concurrent
             # allocators can overlap, so these are not wall-clock stalls.
             allocations["longest_per_submit_phases"] = dict(mapped)
+        if wired:
+            allocations["inside_before_relock"] = dict(wired)
         return {
             "clock": self.clock,
             "paired": sum(touches[0].down <= j.queued <= touches[-1].up for j in self.jobs),
@@ -434,6 +458,8 @@ class Timeline:
                 }
                 if fence in self.mapping:
                     info["source"]["first_use"]["phases"] = self.map_phases(fence)
+                    if fence in self.wiring:
+                        info["source"]["first_use"]["inside_before_relock"] = self.wire_phases(fence)
                     segments = self.mapping[fence][1]
                     if segments:
                         info["source"]["first_use"]["physical_segments"] = segments

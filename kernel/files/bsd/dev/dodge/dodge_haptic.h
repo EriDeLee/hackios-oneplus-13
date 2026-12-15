@@ -213,6 +213,30 @@ struct dh_pcm {
 	uint8_t ring[DH_RING], head, used;
 };
 
+/* A PCM callback, including a silent one, is not an actuator request.
+ * Keep only aggregate timing and counts, never the samples themselves. */
+struct dh_voice {
+	uint64_t first, last;
+	unsigned active, accepted, unpowered, resting;
+};
+
+static void
+dh_note_voice(struct dh_voice *log, unsigned *used, unsigned capacity, uint64_t now,
+    bool power, bool rest)
+{
+	if (!capacity || *used > capacity) return;
+	if (!*used || now < log[*used - 1].last || now - log[*used - 1].last > 32000) {
+		if (*used == capacity) return;
+		log[(*used)++] = (struct dh_voice){ .first = now };
+	}
+	struct dh_voice *v = &log[*used - 1];
+	v->last = now;
+	v->active++;
+	if (!power) v->unpowered++;
+	else if (rest) v->resting++;
+	else v->accepted++;
+}
+
 static void
 dh_emit(struct dh_pcm *s)
 {

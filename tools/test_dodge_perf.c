@@ -20,6 +20,16 @@ governors(void)
 	}
 	CHECK(dodge_sweep_capacity(25ull << 20, 25ull << 20, 483ull << 20, 320ull << 20) == 29ull << 20);
 	CHECK(dodge_sweep_capacity(25ull << 20, 25ull << 20, (483ull << 20) + 1, 320ull << 20) == 25ull << 20);
+	for (unsigned idle = 0; idle <= 480; ++idle) {
+		uint64_t prev = 96ull << 20, retired = (uint64_t)idle << 20;
+		for (unsigned avail = 752; avail <= 1024; ++avail) {
+			uint64_t n = dodge_return_window((uint64_t)avail << 20, retired);
+			CHECK(n >= prev && n <= (416ull << 20));
+			CHECK(n == (96ull << 20) || (n <= retired && avail > 768));
+			prev = n;
+		}
+	}
+	CHECK(dodge_return_window(896ull << 20, 384ull << 20) == (224ull << 20));
 	for (unsigned mask = 0; mask < 256; mask++) {
 		bool pair = mask == 3 || mask == 5 || mask == 6 || mask == 9 || mask == 10 || mask == 12;
 		CHECK(dodge_prime_available(mask, 4, 2400000, 2438400, 1, 550, 550, true) == pair);

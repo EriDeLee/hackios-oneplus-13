@@ -19,6 +19,8 @@ TURN_CPU = re.compile(r"dodge: turn (\d+) at (\d+) cpu1 ((?:\d+ ){5}\d+)(?:\s|$)
 ICON_COMMIT = re.compile(r"annibalemetal\[iconservicesagent (\d+)\]: tl: cb (\d+) encode (\d+) "
                          r"refresh (\d+) flush (\d+) at (\d+)\s*$")
 COMPOSITOR_GAP = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: compositor gap v1 ((?:\d+ ){8}\d+)\s*$")
+RECORDING = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: record v1 ((?:\d+ ){21}\d+)\s*$")
+RECORD_CALLS = ("texture", "surface", "buffer", "pipeline", "encoder", "draw", "release", "purge", "upload")
 COMMIT_PHASES = ("before_request", "acquire_slot", "record", "enter_commit", "replay", "flush")
 RUN_STATES = ("unavailable", "runnable", "stopped", "waiting", "uninterruptible", "halted")
 
@@ -96,10 +98,17 @@ def sampled_turns(samples, span):
     return result
 
 
-def compositor_gaps(lines):
+def compositor_gaps(lines, recordings=None):
     """Partition serial completions, allowing the next recording to start early."""
-    rows = {}
+    rows, calls = {}, {}
     for line in lines:
+        if "dodge: record v1 " in line and (m := RECORDING.search(line)):
+            serial, start, end, cpu, *pairs = map(int, m[2].split())
+            if (not serial or not 0 < start < end or sum(pairs[1::2]) > end - start or
+                    any(not n and t for n, t in zip(pairs[::2], pairs[1::2]))):
+                raise ValueError("invalid compositor recording counters")
+            frames.unique(calls, (int(m[1]), serial), (start, end, cpu, pairs))
+            continue
         if "compositor gap v1 " not in line or not (m := COMPOSITOR_GAP.search(line)):
             continue
         serial, deferred, prev, *marks = map(int, m[2].split())
@@ -110,6 +119,22 @@ def compositor_gaps(lines):
     ordered = sorted(rows.values())
     if len({pid for pid, _ in rows}) > 1 or any(a[2][-1] > b[0] for a, b in pairwise(ordered)):
         raise ValueError("overlapping or restarted compositor")
+    for key, (start, end, cpu, pairs) in calls.items():
+        if key not in rows:
+            continue  # A rolling log may have only one half of the pair.
+        _, deferred, marks = rows[key]
+        if deferred or marks[1:3] != [start, end]:
+            raise ValueError("compositor recording does not match commit")
+        if recordings is not None:
+            # An accounting catch-up at a scheduling boundary can exceed
+            # the wall interval. Omit that CPU delta, never clamp it.
+            recordings.append({"commit": key[1], "begin_ticks": start, "end_ticks": end,
+                               "wall_us": round((end - start) / 24, 3),
+                               "thread_us": cpu if 0 < cpu * 24 <= end - start + 24 else None,
+                               "unclassified_us": round((end - start - sum(pairs[1::2])) / 24, 3),
+                               "calls": {name: {"count": n, "wall_us": round(t / 24, 3)}
+                                         for name, n, t in zip(RECORD_CALLS, pairs[::2], pairs[1::2], strict=True)
+                                         if n}})
     return ordered
 
 
@@ -230,7 +255,8 @@ def motion(lines, sequence, scene, post_us=None):
     first = {r["contact"]: r for r in timing.first_stages(lines, spans)}
     samples = producer_samples(lines)
     cpu = cpu_samples(lines)
-    gaps = compositor_gaps(lines)
+    recordings = []
+    gaps = compositor_gaps(lines, recordings)
     commits = icon_commits(lines)
     icons = list(icon_intervals(*icon_records(lines)))
     actions = []
@@ -248,6 +274,11 @@ def motion(lines, sequence, scene, post_us=None):
             "icon_service": icon_window(commits, icons, touch, post, span, trace),
             "long_gap_commits": commit_overlap(gaps, touch),
         }
+        # Whole calls only; never prorate counts or wall time at contact
+        # boundaries or when a recording overlaps the preceding commit.
+        if recordings:
+            entry["recordings"] = [r for r in recordings if 24 * span.down <= r["begin_ticks"] and
+                                   r["end_ticks"] <= 24 * span.up]
         if stop is not None:
             entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],
                                     moving[-1] if moving else None, rows, trace)

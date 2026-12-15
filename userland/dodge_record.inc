@@ -1,0 +1,99 @@
+/* Backboardd only, diagnostic boots. No buffer pointers or references
+ * in TLS. Another buffer on this thread invalidates the older sample;
+ * a commit on a different thread cannot claim it. Count only outer
+ * calls so a texture allocating a buffer never charges the same time twice. */
+#include <mach/mach.h>
+#include <pthread.h>
+enum dodge_api {
+	DG_PRIVATE, DG_SURFACE, DG_BUFFER, DG_PIPE, DG_ENCODER, DG_DRAW,
+	DG_RELEASE, DG_PURGE, DG_UPLOAD, DG_COUNT
+};
+struct dodge_record {
+	uint64_t serial, cpu, ticks[DG_COUNT];
+	uint32_t count[DG_COUNT];
+	bool inside;
+};
+struct dodge_scope {
+	uint64_t serial, start;
+	enum dodge_api api;
+};
+static _Thread_local struct dodge_record dodge_current;
+
+static uint64_t
+dodge_thread_us(void)
+{
+	thread_basic_info_data_t t;
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+	if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO,
+	    (thread_info_t)&t, &count) != KERN_SUCCESS || count != THREAD_BASIC_INFO_COUNT ||
+	    t.user_time.seconds < 0 || t.system_time.seconds < 0 ||
+	    t.user_time.microseconds < 0 || t.system_time.microseconds < 0) return 0;
+	return (t.user_time.seconds + (uint64_t)t.system_time.seconds) * 1000000ull +
+	    t.user_time.microseconds + t.system_time.microseconds;
+}
+
+static inline uint64_t
+dodge_record_begin(void)
+{
+	static uint64_t next;
+	dodge_current = (struct dodge_record){
+		.serial = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED), .cpu = dodge_thread_us()
+	};
+	return dodge_current.serial;
+}
+
+static inline struct dodge_scope
+dodge_call_begin(enum dodge_api api)
+{
+	if (!dodge_commit_clock || !dodge_current.serial || dodge_current.inside) return (struct dodge_scope){0};
+	dodge_current.inside = true;
+	return (struct dodge_scope){ dodge_current.serial, mach_absolute_time(), api };
+}
+
+static inline void
+dodge_call_end(struct dodge_scope *s)
+{
+	if (!s->serial || s->serial != dodge_current.serial) return;
+	uint64_t end = mach_absolute_time();
+	dodge_current.inside = false;
+	if (end < s->start) {
+		dodge_current.serial = 0;
+		return;
+	}
+	dodge_current.ticks[s->api] += end - s->start;
+	dodge_current.count[s->api]++;
+}
+
+#define DODGE_RECORD_CALL(op) \
+	struct dodge_scope dodge_scope __attribute__((unused, cleanup(dodge_call_end))) = dodge_call_begin(op)
+
+static inline bool
+dodge_record_end(uint64_t serial, struct dodge_record *out)
+{
+	if (!serial || serial != dodge_current.serial) return false;
+	dodge_current.serial = 0;
+	if (dodge_current.inside) return false;
+	*out = dodge_current;
+	uint64_t cpu = dodge_thread_us();
+	out->cpu = out->cpu && cpu >= out->cpu ? cpu - out->cpu : 0;
+	return true;
+}
+
+static void
+dodge_record_log(const struct dodge_record *r, unsigned commit, uint64_t begin, uint64_t end)
+{
+	if (!begin || begin >= end) return;
+	char line[224];
+	int n = snprintf(line, sizeof(line), "dodge: record v1 %u %llu %llu %llu", commit,
+	    (unsigned long long)begin, (unsigned long long)end, (unsigned long long)r->cpu);
+	uint64_t left = end - begin;
+	for (unsigned i = 0; i < DG_COUNT; ++i) {
+		if (n <= 0 || (size_t)n >= sizeof(line) || r->ticks[i] > left) return;
+		left -= r->ticks[i];
+		int wrote = snprintf(line + n, sizeof(line) - (size_t)n, " %u %llu", r->count[i],
+		    (unsigned long long)r->ticks[i]);
+		if (wrote <= 0) return;
+		n += wrote;
+	}
+	if (n > 0 && (size_t)n < sizeof(line)) rw_print("%s\n", line);
+}

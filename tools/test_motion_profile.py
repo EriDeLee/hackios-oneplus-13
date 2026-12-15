@@ -33,6 +33,24 @@ class MotionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 motion(tap() + [a, bad], 10, "action-settings")
 
+    def test_recording_needs_matching_process_buffer_and_both_edges(self):
+        gap = "annibalemetal[backboardd 33]: dodge: compositor gap v1 7 0 " + " ".join(
+            str(t * 24) for t in (999000, 1000000, 1001000, 1041000, 1043000, 1046000, 1048000))
+        record = ("annibalemetal[backboardd 33]: dodge: record v1 7 24024000 24984000 6200 "
+                  "2 720000 1 24000 0 0 0 0 0 0 9 72000 0 0 0 0 0 0")
+        def parse(*rows):
+            return motion(tap() + [gap, *rows], 10, "action-settings")["actions"][0].get("recordings", [])
+        r, = parse(record, record)
+        self.assertEqual((r["wall_us"], r["thread_us"], r["unclassified_us"]), (40000, 6200, 6000))
+        self.assertEqual(r["calls"]["texture"], {"count": 2, "wall_us": 30000})
+        self.assertFalse(parse(record.replace("33]", "34]")))
+        self.assertFalse(parse(record.replace("v1 7", "v1 8")))
+        self.assertIsNone(parse(record.replace("6200", "45000"))[0]["thread_us"])
+        for bad in (record.replace("24024000", "24024001"), record.replace("24984000", "24984001"),
+                    record.replace("2 720000", "0 720000"), record.replace("720000", "960001")):
+            with self.assertRaisesRegex(ValueError, "recording"):
+                parse(bad)
+
     def test_icon_close_overlaps_only_the_idle_part_before_queue(self):
         icon = "annibalemetal[iconservicesagent 88]: "
         commit = icon + "tl: cb 2209 encode 93424 refresh 500 flush 223 at 1120000"

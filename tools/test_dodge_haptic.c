@@ -135,5 +135,15 @@ int main(void)
 	CHECK(pcm.periods == 256000000000ull / (DH_RATE * DH_DRIVE_US) && !pcm.dropped);
 	for (unsigned i = 0; i < 60; ++i) dh_pcm_push(&pcm, block, 256);
 	CHECK(pcm.used == DH_RING && pcm.dropped && dh_take(&pcm) == DH_LIMIT);
+	struct dh_voice voices[2] = {0};
+	unsigned used = 0;
+	dh_note_voice(voices, &used, 2, 100000, false, true);
+	dh_note_voice(voices, &used, 2, 105333, true, true);
+	dh_note_voice(voices, &used, 2, 137333, true, false);
+	CHECK(used == 1 && voices[0].active == 3 && voices[0].accepted == 1 &&
+	    voices[0].unpowered == 1 && voices[0].resting == 1);
+	dh_note_voice(voices, &used, 2, 169334, true, false);
+	dh_note_voice(voices, &used, 2, 201335, true, false);
+	CHECK(used == 2 && voices[1].first == 169334 && voices[1].last == 169334 && voices[1].active == 1);
 	return 0;
 }

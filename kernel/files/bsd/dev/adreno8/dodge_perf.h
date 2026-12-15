@@ -19,6 +19,7 @@ enum {
 	DODGE_DRAW_SLOTS = 9,
 	DODGE_AB_FLOOR = 10,
 	DODGE_TARGET_BANDS = 11,
+	DODGE_RETURN_WINDOW = 12,
 };
 
 #ifdef __cplusplus
@@ -57,6 +58,23 @@ dodge_sweep_capacity(uint64_t request, uint64_t ordinary, uint64_t live, uint64_
 	if (budget < (320ull << 20) || !end || end <= ordinary || ordinary < request ||
 	    end - request > request / 4 || live > (512ull << 20) - end) return ordinary;
 	return end;
+}
+
+/* R164/165: a dip below 1 GiB made the compositor throw away whole
+ * groups of blur buffers. Phase out credit for *already retired* bytes
+ * over the last 256 MiB, rather than at one page boundary. The normal
+ * pressure limits still govern below 768 MiB. No credit on a miss. */
+static inline uint64_t
+dodge_return_window(uint64_t available, uint64_t retired)
+{
+	const uint64_t floor = 96ull << 20, start = 768ull << 20;
+	if (available <= start || retired <= floor) return floor;
+	uint64_t steps = retired >> 25;
+	if (steps > 16) steps = 16;
+	uint64_t weight = (available - start) >> 20;
+	if (weight > 256) weight = 256;
+	uint64_t budget = floor + (((steps + 4) * weight / 256) << 24);
+	return budget < retired ? budget : retired;
 }
 
 /* Resolve the two physical domains from the loader's actual logical order.
