@@ -25,6 +25,7 @@ dd_eligible(const uint8_t *swap, MiniIOSurface *s, const DodgeFrameStamp &stamp)
  * stops between transfers, so timing must come from the completion clock.
  * Only the reaper records batches, after releasing the scanout hold. */
 static TUNABLE(uint32_t, gDodgeTimeline, "dodge_timing", 0);
+static TUNABLE(uint32_t, gDodgeGpuTimeline, "gpu_tl", 0);
 extern "C" uint64_t annibale_cpufreq_touched(void);
 
 static void
@@ -58,7 +59,7 @@ dd_timeline(uint64_t at, uint32_t swap, bool flush)
 
 static void
 dd_trace_frame(uint32_t swap, uint64_t at, uint64_t submitted, uint64_t entered,
-    uint64_t ready, uint64_t launched, uint64_t touch)
+    uint64_t ready, uint64_t launched, uint64_t touch, uint32_t sid, DodgeFrameStamp stamp)
 {
 	static uint64_t previous;
 	static unsigned reported;
@@ -72,6 +73,11 @@ dd_trace_frame(uint32_t swap, uint64_t at, uint64_t submitted, uint64_t entered,
 	if (previous && at > previous && micros(at - previous) >= 12000 && touch &&
 	    touch <= at && micros(at - touch) < 350000 && reported < 8192) {
 		reported++;
+		/* The fence we actually waited for, not the most recent GPU job
+		 * when this thread wakes up. The surface may be reused by then. */
+		if (gDodgeGpuTimeline == 1)
+			annibale_tl("dodge: source %u %llu %u %u %u\n", swap,
+			    (unsigned long long)micros(at), sid, stamp.seed, stamp.fence);
 		annibale_tl("dodge: stages %u %llu %llu %llu %llu %llu %llu %llu\n", swap,
 		    (unsigned long long)micros(previous), (unsigned long long)micros(submitted),
 		    (unsigned long long)micros(entered), (unsigned long long)micros(ready),
@@ -122,6 +128,8 @@ IOMobileFramebuffer::dodgeReaper(void *arg, wait_result_t result __unused)
 		MiniIOSurfaceEndScan(s);
 		uint64_t completed = taken && stable ? flip.taken : 0;
 		uint32_t swap = dodge_scan.swap;
+		uint32_t sid = dodge_scan.last_sid;
+		DodgeFrameStamp stamp = dodge_scan.stamp;
 		uint64_t submitted = dodge_scan.submitted, entered = dodge_scan.entered;
 		uint64_t ready = dodge_scan.ready, launched = dodge_scan.began;
 		uint64_t input = gDodgeTimeline == 1 ? annibale_cpufreq_touched() : 0;
@@ -131,7 +139,7 @@ IOMobileFramebuffer::dodgeReaper(void *arg, wait_result_t result __unused)
 		IOLockUnlock(fb->fLock);
 		MiniIOSurfaceReleaseDisplay(s);
 		if (completed && gDodgeTimeline == 1)
-			dd_trace_frame(swap, completed, submitted, entered, ready, launched, input);
+			dd_trace_frame(swap, completed, submitted, entered, ready, launched, input, sid, stamp);
 		IOLockLock(fb->fLock);
 		if (!dodge_scan.pending && dodge_scan.onscreen && !dodge_scan.failed) {
 			/* Loader #23 can see splash only. Update it after motion stops,

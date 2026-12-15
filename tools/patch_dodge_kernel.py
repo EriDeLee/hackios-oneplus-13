@@ -538,7 +538,45 @@ dodgeTargetReport(void)
 \t\t    fPid, fLeftCount, fKeptBytes >> 20, dodgeKeptBudget(fDodgeDisplayClient, fKeptBytes) >> 20);""")
 
 
+def patch_frame_trace(xfiles: Path) -> None:
+    """Sample shared surface uses under the existing lock, before updating drawn."""
+    submit = xfiles / "iokit/Kernel/AnnibaleGPUSubmit.inc"
+    replace_once(submit, "\t\tuint32_t big = 0, all_words = 0;", """\t\tuint32_t big = 0, all_words = 0;
+\t\tuint32_t surfaces = 0, recent = 0, outside = 0;""")
+    # Inside gpu_log's existing BO walk. A bit means two submits named the
+    # same surface object, not necessarily a write followed by a read.
+    replace_once(submit, "\t\t\tbig += b != NULL && b->size >= (4u << 20);", """\t\t\tbig += b != NULL && b->size >= (4u << 20);
+\t\t\tif (b && b->surface) {
+\t\t\t\tsurfaces++;
+\t\t\t\tuint32_t prior = b->surface->drawn;
+\t\t\t\tuint32_t distance = request->fence - prior;
+\t\t\t\tif (prior && prior < request->fence && distance <= 32 &&
+\t\t\t\t    !(request->fence >> 27))
+\t\t\t\t\trecent |= 1u << (distance - 1);
+\t\t\t\telse if (prior)
+\t\t\t\t\toutside++;
+\t\t\t}""")
+    replace_once(submit, "\t\t    request->nr_bos, big, all_words);", """\t\t    request->nr_bos, big, all_words);
+\t\tannibale_tl("dodge: refs %u %u %u %u\\n", request->fence, surfaces, recent, outside);""")
+    # Bound clock conversion error without changing the legacy boot anchor.
+    hfi = xfiles / "bsd/dev/adreno8/adreno8_hfi.c"
+    replace_once(hfi, '\t\tannibale_tl("tl: R %u ctx ', '''\t\tif (!(msg[2] & 255u)) {
+\t\t\tuint64_t before = mach_absolute_time(), after;
+\t\t\tuint32_t hi = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_HI);
+\t\t\tuint32_t lo = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_LO);
+\t\t\tif (hi == adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_HI)) {
+\t\t\t\tabsolutetime_to_nanoseconds(mach_absolute_time(), &after);
+\t\t\t\tabsolutetime_to_nanoseconds(before, &nanos);
+\t\t\t\tannibale_tl("dodge: ao %llu %llu %llu\\n",
+\t\t\t\t    (unsigned long long)((((uint64_t)hi << 32) | lo) * 10 / 192),
+\t\t\t\t    (unsigned long long)(nanos / 1000), (unsigned long long)(after / 1000));
+\t\t\t}
+\t\t}
+\t\tannibale_tl("tl: R %u ctx ''')
+
+
 def patch_runtime_diagnostics(xfiles: Path, repo_root: Path) -> None:
+    patch_frame_trace(xfiles)
     gpu = xfiles / "bsd" / "dev" / "adreno8"
     dispatch = gpu.parent / "annibale" / "annibale_gpu_dispatch.c"
     iokit = xfiles / "iokit" / "Kernel"
