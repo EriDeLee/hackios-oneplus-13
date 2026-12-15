@@ -1156,6 +1156,13 @@ poster samples apart from periodic samples. These compiler estimates have
 no GPU timestamps. Use `motion_profile.py` for actual execution and
 surface history during gestures. Overlapping calls are not additive.
 
+For matching runs, `python tools/paired_motion.py SCENE BEFORE_LOG BEFORE_SEQUENCE AFTER_LOG AFTER_SEQUENCE`
+compares the same contact ordinals. The first pull, later pulls and both
+dismissal groups stay separate, as do movement, a switcher hold and the
+post-release tail. Missing pairs are counted. `median_change` is the median
+of the paired differences. Verify the starting layout and destination
+visually; a command name cannot establish either.
+
 #### Frame stages and longer tests
 
 `--stages` shows logged long intervals with recent input.

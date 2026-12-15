@@ -59,6 +59,7 @@ def segment(start, end, stamps, earlier, rows, trace):
         "duration_us": end - start,
         "transfers": len(stamps),
         "first_us": stamps[0] - start if stamps else None,
+        "second_us": stamps[1] - start if len(stamps) >= 2 else None,
         "last_us": stamps[-1] - start if stamps else None,
         "edge_gap_us": stamps[0] - earlier if stamps and earlier is not None else None,
         "internal_gaps": len(pairs),
