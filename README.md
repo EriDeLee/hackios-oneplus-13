@@ -1874,3 +1874,33 @@ python tools/assemble_ramboot.py --screen-image SCREEN.img --screen-sha256 SCREE
 Use the SHA-256 of the entire screen image here. The assembler verifies
 its firmware, replaces the diagnostic payload with the loader and USB flag,
 and preserves the BootShim, device tree and Android ramdisk.
+
+### Experimental deadline before USB
+
+On PJZ110 one temporary boot stopped in DXE, before the loader's USB
+timeout was running. A separate test of virtual watchdog expiry reached
+Qualcomm USB `900E` and required manual recovery. The optional
+[DXE deadline](uefi/dodge_dxe_deadline.S) uses a different mechanism:
+core 5 requests a normal PSCI reset after 20 seconds. The pre-UEFI proof
+returned to RR A in 39.661 s on PJZ110. Recovery during DXE and the normal
+handoff still need device testing. The default assembler reproduces the original image.
+
+Only the pinned #17 screen firmware and its 176-byte shim are accepted.
+Build the selected `.text` with Clang and LLVM:
+
+```sh
+clang --target=aarch64-none-elf -DDODGE_DEADLINE_PROOF=1 -c uefi/dodge_dxe_deadline.S -o proof.o
+llvm-objcopy -O binary -j .text proof.o proof.bin
+clang --target=aarch64-none-elf -c uefi/dodge_dxe_deadline.S -o guard.o
+llvm-objcopy -O binary -j .text guard.o guard.bin
+```
+
+`--dxe-deadline proof --deadline-code proof.bin` produces a supervised
+reset experiment. It never enters UEFI. Distinguish the 20 s helper reset
+from an immediate refusal or the primary's 35 s fallback. With
+`--dxe-deadline guard --deadline-code guard.bin`, the initial XNUP carries
+a handoff request. The [matching loader](uefi/loader/dodge_dxe_deadline.inc)
+must see both an acknowledgement and PSCI core-off within one second
+before accepting any USB command. Require `getvar:dodge-dxe-guard` to
+report `helper-off-v1` before allocating memory. The earlier #23 loader
+does not support this handoff.

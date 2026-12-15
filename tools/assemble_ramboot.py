@@ -15,6 +15,33 @@ from memprobe_image import page, parse_image, require, sha, verify_screen_firmwa
 # Keep this compatibility at the reader, not in the version emitted by CI.
 RAM_LOADER_VERSION = re.compile(rb"XNULOADER-VERSION:dodge-(?:ram|zw)-[0-9]+\0")
 
+# These are the two .text sections built from uefi/dodge_dxe_deadline.S.
+# The fall-through build addresses the FD relative to the end of a 176-byte
+# shim. Refuse any other entry sequence, including an already guarded image.
+SCREEN_SHIM = "ddfccdd8589985b9683696b8cb08868007a9e8ee577b867332dbc612155e242a"
+SCREEN_FD = "ac78b54d75f9fc714bf8138c6942c785a2c1f730799ca3002ab6e0b582df1bf7"
+DXE_DEADLINE = {
+    "proof": "409a989c37187516f54255201e8ba9b4950ac9316676b1ea64fb454d501bfc38",
+    "guard": "e884694aeeb5338ac4bd42b1ae96817a58311cec658cd6f6afc978c51989eccc",
+}
+
+
+def guarded_shim(shim: bytes, mode: str, code: bytes) -> bytes:
+    require(len(shim) == 176 and sha(shim) == SCREEN_SHIM, "unexpected OnePlus 13 BootShim")
+    require(mode in DXE_DEADLINE and sha(code) == DXE_DEADLINE[mode], "unexpected deadline code or mode")
+    return shim[:64] + code + shim[64:]
+
+
+def deadline_payload(usb: bytes) -> bytes:
+    """Add an explicit, zero-length handoff request to the verified initial XNUP only."""
+    require(len(usb) < (2 << 20) - 32 and usb[:8] == struct.pack("<4sI", b"XNUP", len(usb) - 8)
+            and len(usb) % 16 == 0, "invalid initial loader extent")
+    require(b"dodge-dxe-guard\0" in usb and b"helper-off-v1\0" in usb,
+            "guard needs a loader with the core-5 handoff")
+    # The 24-byte entry moves the terminator. BootShim copies to the next
+    # 16 bytes; the last eight bytes are padding outside the declared body.
+    return struct.pack("<4sI16sII", b"XNUP", len(usb) + 16, b"dodge-dxe-v1", 0, 0) + usb[8:] + bytes(8)
+
 
 def loader_payload(directory: Path, build_id: str) -> bytes:
     """Accept exactly one EFI application and the USB flag, with no disk entries."""
@@ -41,12 +68,19 @@ def loader_payload(directory: Path, build_id: str) -> bytes:
     return usb
 
 
-def assemble(screen: bytes, screen_sha256: str, directory: Path, build_id: str) -> bytes:
+def assemble(screen: bytes, screen_sha256: str, directory: Path, build_id: str, *,
+             deadline: tuple[str, bytes] | None = None) -> bytes:
     require(sha(screen) == screen_sha256, "screen image checksum mismatch")
     original = parse_image(screen)
     verify_screen_firmware(original.fd)
     usb = loader_payload(directory, build_id)
-    raw = original.raw[:original.payload_offset] + usb
+    shim = original.raw[:original.payload_offset - len(original.fd)]
+    if deadline is not None:
+        require(sha(original.fd) == SCREEN_FD, "unverified deadline firmware layout")
+        shim = guarded_shim(shim, *deadline)
+        if deadline[0] == "guard":
+            usb = deadline_payload(usb)
+    raw = shim + original.fd + usb
     require(len(raw) % 16 == 0, "unaligned BootShim image")
     kernel = gzip.compress(raw, compresslevel=6, mtime=0) + original.dtb
     header = bytearray(original.header)
@@ -65,9 +99,15 @@ def main() -> None:
     ap.add_argument("--screen-sha256", required=True, help="SHA-256 of the verified screen boot.img")
     ap.add_argument("--loader-dir", type=Path, required=True)
     ap.add_argument("--build-id", required=True, help="full Git commit of the loader job")
+    ap.add_argument("--dxe-deadline", choices=DXE_DEADLINE, help="proof resets before UEFI; guard needs a matching loader")
+    ap.add_argument("--deadline-code", type=Path, help="matching raw .text from dodge_dxe_deadline.S")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
-    image = assemble(args.screen_image.read_bytes(), args.screen_sha256, args.loader_dir, args.build_id)
+    if bool(args.dxe_deadline) != bool(args.deadline_code):
+        ap.error("supply both --dxe-deadline and --deadline-code")
+    deadline = (args.dxe_deadline, args.deadline_code.read_bytes()) if args.dxe_deadline else None
+    image = assemble(args.screen_image.read_bytes(), args.screen_sha256, args.loader_dir, args.build_id,
+                     deadline=deadline)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("xb") as f:
         f.write(image)

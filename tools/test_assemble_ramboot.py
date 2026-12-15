@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from assemble_ramboot import loader_payload, sha
+from assemble_ramboot import deadline_payload, loader_payload, sha
 
 
 class LoaderIdentityTests(unittest.TestCase):
@@ -49,6 +49,20 @@ class LoaderIdentityTests(unittest.TestCase):
                     self.bundle(version, **change)
                     with self.assertRaisesRegex(ValueError, "build or mode"):
                         loader_payload(self.folder, self.commit)
+
+    def test_deadline_needs_matching_loader_and_no_change_to_loader_bytes(self):
+        with self.assertRaisesRegex(ValueError, "handoff"):
+            deadline_payload(self.bundle(b"dodge-zw-23"))
+        usb = self.bundle(b"dodge-ram-121", extra=b"dodge-dxe-guard\0helper-off-v1\0")
+        guarded = deadline_payload(usb)
+        self.assertEqual(len(guarded) % 16, 0)
+        size, = struct.unpack_from("<I", guarded, 4)
+        self.assertEqual(guarded[8:32], b"dodge-dxe-v1".ljust(24, b"\0"))
+        self.assertEqual(guarded[32:8 + size], usb[8:])
+        self.assertEqual(guarded[8 + size:], bytes(8))
+        for invalid in (guarded, usb[1:], usb + bytes(16)):
+            with self.assertRaises(ValueError):
+                deadline_payload(invalid)
 
     def test_probe_or_unknown_version_is_not_a_ram_loader(self):
         for version in (b"dodge-mp-15", b"dodge-probe-24", b"dodge-ram-", b"dodge-ram-24-debug"):

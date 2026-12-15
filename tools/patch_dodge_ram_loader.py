@@ -147,6 +147,7 @@ def main() -> int:
     # This progress screen precedes the iOS compositor and ignores fbwidth/fbheight.
     icon = Path(__file__).resolve().parents[1] / "uefi" / "loader" / "dodge_boot_icon.h"
     shutil.copyfile(icon, xdir / icon.name)
+    shutil.copyfile(icon.with_name("dodge_dxe_deadline.inc"), xdir / "dodge_dxe_deadline.inc")
     replace_once(
         xdir / "ui_font_private.h",
         "static void\nui_boot_progress(int pct,",
@@ -485,7 +486,11 @@ ui_flush_splash_fb(void)
     replace_once(
         inc06,
         '\t\t} else if (str_eq(var, "max-download-size")) {',
-        """\t\t} else if (str_eq(var, "dodge-ui-scale")) {
+        """#ifdef DODGE_ZERO_WRITE
+\t\t} else if (str_eq(var, "dodge-dxe-guard")) {
+\t\t\tfb_reply("OKAY", dodge_helper_off ? "helper-off-v1" : "absent");
+#endif
+\t\t} else if (str_eq(var, "dodge-ui-scale")) {
 \t\t\tfb_reply("OKAY", dodge_native_panel() ? "4" : "3");
 \t\t} else if (str_eq(var, "dodge-ram16")) {
 \t\t\tfb_reply("OKAY", dodge_native_panel() ? "1" : "0");
@@ -496,6 +501,7 @@ ui_flush_splash_fb(void)
         "static int usb_connected;",
         """static int usb_connected;
 #ifdef DODGE_ZERO_WRITE
+#include "dodge_dxe_deadline.inc"
 static int dodge_host_replied;
 #endif""",
     )
@@ -693,6 +699,11 @@ static int dodge_host_replied;
 \tprint("dodge: starting USB\\n");
 \tif (!usb_start()) {
 \t\tprint("dodge: USB unavailable; restarting\\n");
+\t\treboot();
+\t}
+\tif (!dodge_deadline_handoff((const struct payload_header *)PAYLOAD_BASE,
+\t    (volatile uint32_t *)DODGE_HELPER_MAILBOX)) {
+\t\tprint("dodge: DXE deadline handoff failed; restarting\\n");
 \t\treboot();
 \t}
 \tscreen_quiet = 1;

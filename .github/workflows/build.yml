@@ -68,6 +68,16 @@ jobs:
         run: |
           mkdir -p dist-boot dist-boot-logs
           {
+            clang -std=c11 -O2 -Wall -Wextra -Werror repo/tools/test_dodge_deadline.c -o "$RUNNER_TEMP/test-deadline"
+            "$RUNNER_TEMP/test-deadline"
+            (cd repo/tools && python3 -B -m unittest test_assemble_ramboot)
+            for mode in guard proof; do
+              flags=()
+              if [ "$mode" = proof ]; then flags+=(-DDODGE_DEADLINE_PROOF=1); fi
+              clang --target=aarch64-none-elf "${flags[@]}" -c repo/uefi/dodge_dxe_deadline.S -o "$RUNNER_TEMP/$mode.o"
+              llvm-objcopy -O binary -j .text "$RUNNER_TEMP/$mode.o" "$RUNNER_TEMP/$mode.bin"
+              (cd repo/tools && python3 -B -c 'import sys, assemble_ramboot as a; from pathlib import Path; m=sys.argv[1]; assert a.sha(Path(sys.argv[2]).read_bytes()) == a.DXE_DEADLINE[m]' "$mode" "$RUNNER_TEMP/$mode.bin")
+            done
             python3 repo/tools/patch_dodge_ram_loader.py upstream-kernel
             version="dodge-ram-${GITHUB_RUN_NUMBER}"
             if [ "$MEMPROBE" = 1 ]; then
@@ -96,6 +106,8 @@ jobs:
           grep -aq "disabled in zero-write RAM-boot mode" loader.efi
           grep -aq "dodge-ui-scale" loader.efi
           grep -aq "dodge-ram16" loader.efi
+          grep -aq 'dodge-dxe-guard' loader.efi
+          grep -aq 'helper-off-v1' loader.efi
           grep -aq "dodge: mismatched 16 GiB kernel" loader.efi
           grep -aq "dodge: native 1440x3168" loader.efi
           sha256sum loader.efi usb-payload.bin | tee SHA256SUMS
