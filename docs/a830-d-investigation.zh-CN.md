@@ -155,6 +155,26 @@ R122 私有缓存中与采样的 2,441、2,404、1,799 条指令片元程序吻�
 
 总线依据：[原厂读写、等待事件选择](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno.c#L1964-L2002)、[Gen8 寄存器](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/gen8_reg.h#L1260-L1306)、[计数器选择与使能](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/5660ca564f2f9aadc31e063c327f7efa43acff65/vendor/qcom/opensource/graphics-kernel/adreno_gen8_perfcounter.c#L132-L188)。仅诊断组在 GPU 电源已持有且计数器空闲时启用，最多 1,024 个窗口。`dispatch_profile.py` 的 `bus_with_gaps_and_tail` 仅保留完整窗口，按结束时间和长度匹配。计数保持原始单位，不折算为 DDR 实测 GB/s 或阻塞毫秒；带宽请求单列。恢复后重新查询，跨恢复、倒退和不稳定的计数不拼接。
 
+## 8. R124 / R125：优先选空闲超大核
+
+**这组结果不足以把选核提示设为默认。** 两次独立 RAM 启动，内核 [#118](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49524820880)，图形 #116，显示与手势 #106，R122 的 712 条只读 IR3 缓存。核对了内核和助手镜像的散列、系统盘分块清单与动作顺序。启动参数只差时间和 `cpu-observe` / `placement`，均为四核、2,500 MHz 动态上限、GPU 上限 1,100 MHz，均确认 120 Hz 和 LTPO。两次都正常返回 RR A。
+
+| 场景 | 对照：平均 / 1% Low（FPS） | 优先选核：平均 / 1% Low（FPS） | 接触中最长帧间隔（ms） |
+|---|---:|---:|---:|
+| 通知中心 8 次 | 64.22 / 12.71 | 64.58 / 14.20 | 99.34 → 107.63 |
+| 控制中心 8 次 | 66.36 / 16.10 | 65.31 / 16.11 | 74.53 → 74.53 |
+| 桌面翻页 6 次 | 110.59 / 27.30 | 111.03 / 24.16 | 57.99 → 74.52 |
+
+这些是带逐笔日志的短诊断。平均按接触总时长计算；1% Low 分别只取最慢的 2、2、3 个接触内间隔。单次接触都短于一秒，不拼成滚动秒成绩。两轮起始桌面截图分别有一块、两块空白小组件。四份完整 CPU 温度报告均无 ≥70°C 的采样，不过超大核组峰值从 64.5°C 升到 68.3°C，超过选核提示要求的 65°C。
+
+**提示大多在两个面板测完后才生效。** R125 的四个约 30 秒报告分别记录 0、0、2、123 次更改选核提示。通知中心在启动后 127.592～136.019 秒，第二个报告结束于 138.867 秒。第三个报告覆盖控制中心、点设置和上滑，第四个报告覆盖桌面翻页与进入资源库。提示次数不等于线程实际迁移次数。
+
+- **设置：** 松手到下一次确认送屏为 422.984 → 433.614 ms。跨松手的完整间隔为 463.552 → 455.274 ms，其中 GPU 空闲且下一笔工作还未提交的部分为 444.329 → 444.657 ms。桌面主线程最长一轮为 276.879 → 278.054 ms。两次最终均进入设置，第一笔送屏不等于应用已可用。
+- **通知中心：** 重复下拉的三段松手后 350 ms 共送屏 53 → 50 次。GPU 在合计 1,050 ms 内执行 1,049.686 → 1,048.830 ms，壁纸占 604.351 → 615.360 ms。
+- **实际画面：** 两次请求多任务后都回到桌面，排除多任务卡片成绩。两次均经第二页进入分组资源库。组内滑动前后缩略图主体几乎相同，反向滑动打开了字母搜索和键盘，不能据此给分组连续滚动打分。
+
+复算时依次使用序号 1 `notices-eight`、2 `control-eight`、3 `action-settings`、4 `action-switcher`、5 `desk-six`、6 和 7 `action-library`、8 `action-groups-down`、9 `action-groups-up`。面板抬手后取 350 ms，单动作取 900 ms。两轮均取能覆盖该动作的第一份完整记录。
+
 ## 复算口径
 
 ```text
