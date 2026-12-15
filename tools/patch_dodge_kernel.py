@@ -86,6 +86,20 @@ def patch_gpu_runtime(xfiles: Path, repo_root: Path) -> None:
     cpp = xfiles / "iokit" / "Kernel" / "AnnibaleGPU.cpp"
     memory = cpp.with_name("AnnibaleGPUMemory.inc")
 
+    # First fit in the original external window. Only the order of reading
+    # occupied page-table entries changes; the guard is part of span.
+    smmu = gpu / "adreno8_smmu.c"
+    span = repo_root / "kernel/files/bsd/dev/adreno8/dodge_bo_span.inc"
+    replace_once(smmu, "bool\nadreno8_space_find_range(",
+                 "extern bool platform_is_dodge(void);\n" + span.read_text("utf-8") +
+                 "\nbool\nadreno8_space_find_range(")
+    replace_once(smmu, "\tcandidate = (start + alignment - 1) & ~(alignment - 1);",
+                 """\tif (space == &adreno8_gpu_space && start >= ADRENO8_GPU_BO_START &&
+\t    end <= ADRENO8_GPU_BO_END && !(start & SMMU_GRANULE_MASK) &&
+\t    alignment == SMMU_GRANULE && size >= (2ull << 20) && platform_is_dodge())
+\t\treturn dodge_bo_span(space, start, end, size, address);
+\tcandidate = (start + alignment - 1) & ~(alignment - 1);""")
+
     # SMMU_GRANULE is 4096u. Complementing its mask in 32 bits truncated
     # *both* ends of small invalidations, but all external BOs start >= 4 GiB.
     # Large updates already use a whole-ASID flush. Keep the range path and
@@ -580,6 +594,29 @@ def patch_frame_trace(xfiles: Path) -> None:
     # gGPULock. No addresses or buffer handles leave the kernel.
     cpp = submit.with_name("AnnibaleGPU.cpp")
     memory = submit.with_name("AnnibaleGPUMemory.inc")
+    # Attribute the slowest matching allocation to intervals in the same
+    # call. Optional stack storage avoids a shared timestamp across unlocks
+    # in reclaimSpace. Neither imports nor the reuse path collect marks.
+    replace_once(cpp, "struct gpu_garbage;", """struct gpu_garbage;
+struct dodge_map_clock {
+\tuint64_t allocated, locked, reserved, filled;
+};""")
+    signature = "uint32_t * handle, IOReturn * error,\n"
+    replace_once(cpp, signature + "\t    struct gpu_garbage * garbage = NULL);",
+                 signature + "\t    struct gpu_garbage * garbage = NULL, dodge_map_clock *mapClock = NULL);")
+    replace_once(memory, signature + "    struct gpu_garbage * garbage)",
+                 signature + "    struct gpu_garbage * garbage, dodge_map_clock *mapClock)")
+    replace_once(memory, "\tb->address = address;\n\t/* one entry for each 4 KB",
+                 "\tif (mapClock) mapClock->reserved = mach_absolute_time();\n\tb->address = address;\n\t/* one entry for each 4 KB")
+    replace_once(memory, "\tmapped = annibale_gpu_mapped() && mapped;",
+                 "\tif (mapClock) mapClock->filled = mach_absolute_time();\n\tmapped = annibale_gpu_mapped() && mapped;")
+    replace_once(memory, "\tgGPUStat.locking += mach_absolute_time() - allocated;",
+                 """\tuint64_t locked = mach_absolute_time();
+\tgGPUStat.locking += locked - allocated;
+\tdodge_map_clock marks = {allocated, locked, 0, 0};
+\tbool traceMap = gpu_log && fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET;""")
+    replace_once(memory, "\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);",
+                 "\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage, traceMap ? &marks : NULL);")
     replace_once(cpp, "\tuint32_t                        fence;          /* the last submission",
                  "\tuint16_t                        dodgeSample;\n\tuint32_t                        fence;          /* the last submission")
     replace_once(memory, "/* The descriptor and IOVA remain owned until unmap",
@@ -588,6 +625,7 @@ def patch_frame_trace(xfiles: Path) -> None:
 static struct {
 \tconst gpu_buffer *owner;
 \tuint64_t began, made;
+\tdodge_map_clock marks;
 } dodgeAllocations[256];
 static uint32_t dodgeNextAllocation;
 
@@ -602,14 +640,15 @@ static uint32_t dodgeNextAllocation;
 \t\t\t\tabsolutetime_to_nanoseconds(cost, &ns);
 \t\t\t\tif (ns >= 1000000) {
 \t\t\t\t\tuint32_t slot = dodgeNextAllocation++ & 255u;
-\t\t\t\t\tdodgeAllocations[slot] = {b, began, began + cost};
+\t\t\t\t\tdodgeAllocations[slot] = {b, began, began + cost, marks};
 \t\t\t\t\tb->dodgeSample = (uint16_t)(slot + 1);
 \t\t\t\t}
 \t\t\t}""")
     replace_once(submit, "\t\tuint32_t big = 0, all_words = 0;", """\t\tuint32_t big = 0, all_words = 0;
 \t\tuint32_t surfaces = 0, recent = 0, outside = 0;
 \t\tuint32_t sampled = 0, missed = 0;
-\t\tuint64_t longest = 0, first = 0, capacity = 0;""")
+\t\tuint64_t longest = 0, first = 0, capacity = 0;
+\t\tdodge_map_clock marks = {};""")
     # Inside gpu_log's existing BO walk. A bit means two submits named the
     # same surface object, not necessarily a write followed by a read.
     replace_once(submit, "\t\t\tbig += b != NULL && b->size >= (4u << 20);", """\t\t\tbig += b != NULL && b->size >= (4u << 20);
@@ -622,6 +661,7 @@ static uint32_t dodgeNextAllocation;
 \t\t\t\t\t\tfirst = a.began;
 \t\t\t\t\t\tlongest = a.made - first;
 \t\t\t\t\t\tcapacity = b->size;
+\t\t\t\t\t\tmarks = a.marks;
 \t\t\t\t\t}
 \t\t\t\t\ta.owner = NULL;
 \t\t\t\t} else missed++;
@@ -645,6 +685,17 @@ static uint32_t dodgeNextAllocation;
 \t\t\tannibale_tl("dodge: scratch %u %u %u %llu %llu %llu\\n", request->fence,
 \t\t\t    sampled, missed, (unsigned long long)capacity, (unsigned long long)(begin_ns / 1000),
 \t\t\t    (unsigned long long)(end_ns / 1000));
+\t\t\tif (sampled && marks.filled) {
+\t\t\t\tuint64_t ns[4];
+\t\t\t\tabsolutetime_to_nanoseconds(marks.allocated, &ns[0]);
+\t\t\t\tabsolutetime_to_nanoseconds(marks.locked, &ns[1]);
+\t\t\t\tabsolutetime_to_nanoseconds(marks.reserved, &ns[2]);
+\t\t\t\tabsolutetime_to_nanoseconds(marks.filled, &ns[3]);
+\t\t\t\tannibale_tl("dodge: map v1 %u %llu %llu %llu %llu %llu %llu\\n", request->fence,
+\t\t\t\t    (unsigned long long)(begin_ns / 1000), (unsigned long long)(ns[0] / 1000),
+\t\t\t\t    (unsigned long long)(ns[1] / 1000), (unsigned long long)(ns[2] / 1000),
+\t\t\t\t    (unsigned long long)(ns[3] / 1000), (unsigned long long)(end_ns / 1000));
+\t\t\t}
 \t\t}""")
     # Bound clock conversion error without changing the legacy boot anchor.
     hfi = xfiles / "bsd/dev/adreno8/adreno8_hfi.c"

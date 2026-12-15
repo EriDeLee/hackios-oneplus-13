@@ -20,6 +20,8 @@ ROLES = re.compile(r"dodge: roles (\d+) (incomplete|(?:\d+ ){7}\d+)\s*$")
 SAMPLED, STORE, CLEARED, RESTORE, SYSMEM = 1, 2, 4, 8, 16
 SOURCE = re.compile(r"dodge: source (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
 SCRATCH = re.compile(r"dodge: scratch (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$")
+MAP = re.compile(r"dodge: map v1 ((?:\d+ ){6}\d+)\s*$")
+MAP_PHASES = ("before_relock_us", "relock_us", "reserve_handle_us", "map_pages_us", "publish_finish_us")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
@@ -132,7 +134,7 @@ def clock_offset(anchors, samples):
 class Timeline:
     def __init__(self, lines, touches):
         queued, retired, self.refs, self.sources = {}, {}, {}, {}
-        self.scratch, self.roles = {}, {}
+        self.scratch, self.roles, self.mapping = {}, {}, {}
         anchors, samples = set(), set()
         for line in lines:
             if "tl: Q " in line and (m := QUEUE.search(line)):
@@ -167,6 +169,11 @@ class Timeline:
                 ):
                     raise ValueError("invalid first-use allocation record")
                 unique(self.scratch, fence, (count, missed, size, start, end))
+            elif "dodge: map v1 " in line and (m := MAP.search(line)):
+                fence, *marks = map(int, m[1].split())
+                if not 0 < fence < 1 << 27 or not marks[0] or marks != sorted(marks) or marks[-1] - marks[0] < 1000:
+                    raise ValueError("invalid mapping timestamps")
+                unique(self.mapping, fence, marks)
             elif "GPU recovery completed" in line or "dodge: GPU terminal" in line:
                 raise ValueError("GPU recovery or loss in capture")
 
@@ -199,6 +206,10 @@ class Timeline:
                 raise ValueError("inconsistent GPU timestamps")
             if fence in self.scratch and (job.client != COMPOSITOR or self.scratch[fence][-1] > job.queued):
                 raise ValueError("inconsistent first-use allocation owner or time")
+            if fence in self.mapping:
+                marks = self.mapping[fence]
+                if fence not in self.scratch or self.scratch[fence][-2:] != (marks[0], marks[-1]):
+                    raise ValueError("mapping timestamps do not match first-use allocation")
             if self.jobs and (self.jobs[-1].end > job.start or self.jobs[-1].queued > job.queued):
                 raise ValueError("overlapping or unordered GPU jobs")
             self.jobs.append(job)
@@ -213,6 +224,10 @@ class Timeline:
             us = min(end, job.end) - max(start, job.start)
             if us > 0:
                 yield job, us
+
+    def map_phases(self, fence):
+        marks = self.mapping[fence]
+        return {key: b - a for key, a, b in zip(MAP_PHASES, marks[:-1], marks[1:], strict=True)}
 
     def history(self, job):
         """Last uses of the same surface objects, not a read/write dependency graph."""
@@ -296,6 +311,7 @@ class Timeline:
         work = Counter()
         ahead = Counter()
         allocations = Counter()
+        mapped = Counter()
         for touch in touches:
             for job, us in self.intersect(touch.down, touch.up):
                 work[job.client] += us
@@ -311,6 +327,9 @@ class Timeline:
                 allocations["buffers"] += count
                 allocations["overwritten"] += missed
                 allocations["longest_us"] = max(allocations["longest_us"], end - begin)
+                if job.fence in self.mapping:
+                    mapped.update(self.map_phases(job.fence))
+                    mapped["samples"] += 1
             poster = [(j, us) for j, us in self.intersect(job.queued, job.start)
                       if j.client == POSTER and j.fence < job.fence]
             overlap = sum(us for _, us in poster)
@@ -331,6 +350,10 @@ class Timeline:
                 ahead["no_direct_match"] += 1
         duration = sum(t.up - t.down for t in touches)
         frames = sum(len(t.frames) for t in touches)
+        if mapped:
+            # One longest first-use sample per submission. Concurrent
+            # allocators can overlap, so these are not wall-clock stalls.
+            allocations["longest_per_submit_phases"] = dict(mapped)
         return {
             "clock": self.clock,
             "paired": sum(touches[0].down <= j.queued <= touches[-1].up for j in self.jobs),
@@ -373,6 +396,8 @@ class Timeline:
                     "capacity_bytes": size if count else None,
                     "pre_swap_overlap_us": max(0, min(stop, end) - max(prev, begin)) if count else None,
                 }
+                if fence in self.mapping:
+                    info["source"]["first_use"]["phases"] = self.map_phases(fence)
         return info
 
 

@@ -109,6 +109,19 @@ class FrameTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "first-use"):
                 profile(scene() + ["dodge: scratch " + record], 7, "glide")
 
+    def test_map_phases_need_the_exact_longest_allocation(self):
+        lines = scene() + ["dodge: scratch 4 2 0 37748736 994000 1000000"]
+        times = "dodge: map v1 4 994000 997000 997000 998300 999900 1000000"
+        stats = profile(lines + [times, times], 7, "glide")
+        phases = stats["tail"][0]["gpu"]["source"]["first_use"]["phases"]
+        self.assertEqual(phases, {"before_relock_us": 3000, "relock_us": 0, "reserve_handle_us": 1300,
+                                  "map_pages_us": 1600, "publish_finish_us": 100})
+        self.assertEqual(stats["gpu"]["first_use"]["longest_per_submit_phases"], dict(phases, samples=1))
+        for bad in (times.replace("994000", "993999"), times.replace("998300", "996000"),
+                    times.replace("1000000", "999999"), times.replace("v1 4", "v1 3")):
+            with self.assertRaisesRegex(ValueError, "mapping"):
+                profile(lines + [bad], 7, "glide")
+
     def test_turns_use_gap_start_and_independent_job_start(self):
         # Two cycles, one complete Today-side reversal. Both endpoints
         # resemble this reversal modulo one second, but neither is a turn.
