@@ -95,13 +95,6 @@ profile_cover_active(id controller, SEL cmd, id reason)
 }
 
 static void
-profile_pocket(id obj, SEL cmd, NSUInteger mode, NSInteger orientation)
-{
-	typedef void (*Mode)(id, SEL, NSUInteger, NSInteger);
-	PANEL_TIME(pocket, ((Mode)original[ProfilePocket])(obj, cmd, mode, orientation));
-}
-
-static void
 profile_bar_items(id obj, SEL cmd, id data, id style, id animations)
 {
 	typedef void (*Items)(id, SEL, id, id, id);
@@ -226,8 +219,6 @@ install_panel_times(void)
 	    "_createOrDestroyTimeElementIfNecessary", "v16@0:8", (IMP)profile_clock_element);
 	install(ProfileFooter, "CSFixedFooterViewController", false,
 	    "_addStatusTextViewControllerIfNecessary", "v16@0:8", (IMP)profile_footer);
-	install(ProfilePocket, "CCUIHeaderPocketView", false, "setMode:orientationHint:",
-	    "v32@0:8Q16q24", (IMP)profile_pocket);
 	install(ProfileMetrics, "CCUIStatusBar", false, "_updateMetricsIfNeeded", "v16@0:8", (IMP)profile_metrics);
 	install(ProfileBarItems, "STUIStatusBar", false, "_updateDisplayedItemsWithData:styleAttributes:extraAnimations:",
 	    "v40@0:8@16@24@32", (IMP)profile_bar_items);

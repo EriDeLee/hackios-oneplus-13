@@ -73,7 +73,10 @@ grid_area(id list)
 
 /* Measure the native work synchronously nested in one visibility
  * change. Do not infer it from the next display completion. */
-typedef struct { double mode, status, pause, batch; unsigned calls; } WidgetTimes;
+typedef struct {
+	double mode, status, pause, batch, scene, flush;
+	unsigned calls, transitions, created, flushes;
+} WidgetTimes;
 static WidgetTimes *widget_times;
 static id<DodgeTodayList> batching_list;
 
@@ -131,10 +134,12 @@ grid_content(id<DodgeTodayList> list, SEL cmd, NSUInteger state)
 	static unsigned reports;
 	if (reports < 128 && (local.mode || local.status || local.pause)) {
 		reports++;
-		char line[148];
-		snprintf(line, sizeof(line), "dodge: widgets %s at %.0f state %lu mode %.0f status %.0f pause %.0f batches %u us %.0f",
+		char line[210];
+		snprintf(line, sizeof(line), "dodge: widgets %s at %.0f state %lu mode %.0f status %.0f pause %.0f batches %u us %.0f "
+		    "scene %u/%u/%.0f flush %u/%.0f",
 		    area, start * 1e6, (unsigned long)state, local.mode * 1e6, local.status * 1e6, local.pause * 1e6,
-		    local.calls, local.batch * 1e6);
+		    local.calls, local.batch * 1e6, local.transitions, local.created, local.scene * 1e6,
+		    local.flushes, local.flush * 1e6);
 		sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 	}
 }
@@ -191,6 +196,32 @@ stack_list(id<DodgeWidgetStack> stack)
 @protocol DodgeWidgetContainer <NSObject>
 - (id<DodgeWidgetHost>)_widgetHostViewController;
 @end
+
+static void
+profile_scene(id<DodgeWidgetHost> host, SEL cmd, BOOL foreground)
+{
+	WidgetTimes *times = [NSThread isMainThread] ? widget_times : NULL;
+	bool missing = times && ![host _hasScene];
+	double start = times ? CACurrentMediaTime() : 0;
+	((StackAppearance)original[ProfileScene])(host, cmd, foreground);
+	if (times) {
+		times->scene += CACurrentMediaTime() - start;
+		times->transitions++;
+		if (missing && [host _hasScene]) times->created++;
+	}
+}
+
+static void
+profile_flush(id host, SEL cmd, id reason)
+{
+	WidgetTimes *times = [NSThread isMainThread] ? widget_times : NULL;
+	double start = times ? CACurrentMediaTime() : 0;
+	((TodayUpdateAction)original[ProfileFlush])(host, cmd, reason);
+	if (times) {
+		times->flush += CACurrentMediaTime() - start;
+		times->flushes++;
+	}
+}
 
 /* 23G90 SBIconListView's visibility block has encoding
  * v32@?0@"SBIconView"8Q16^B24. It synchronously updates content (pause
@@ -1120,6 +1151,7 @@ profile_pages(id pages, SEL cmd)
 }
 
 #include "dodge_panel_times.inc"
+#include "dodge_control_bar.inc"
 
 static id
 profile_panel(id panel, SEL cmd, BOOL animated, BOOL interactive)
@@ -1242,6 +1274,7 @@ home_pages(id<DodgeHomePages> folder, SEL cmd)
 static void
 install_today(void)
 {
+	install_control_bar();
 	if (!original[ControlLoaded]) {
 		Class panel = objc_lookUpClass("CCUIMainViewController");
 		if (panel && today_method(panel, @selector(presentationState), "Q16@0:8") &&
@@ -1250,6 +1283,11 @@ install_today(void)
 			install(ControlLoaded, "CCUIMainViewController", false, "viewDidLoad", "v16@0:8", (IMP)control_loaded);
 	}
 	if (profile_grids) {
+		if (today_method(objc_lookUpClass("CHUISWidgetHostViewController"), @selector(_hasScene), "B16@0:8"))
+			install(ProfileScene, "CHUISWidgetHostViewController", false, "_updateSceneToForeground:",
+			    "v20@0:8B16", (IMP)profile_scene);
+		install(ProfileFlush, "CHUISWidgetHostViewController", false, "_flushBatchUpdatesIfNecessaryForReason:",
+		    "v24@0:8@16", (IMP)profile_flush);
 		install_panel_times();
 		install(ProfilePanel, "CCUIMainViewController", false, "_beginPresentationAnimated:interactive:",
 		    "@24@0:8B16B20", (IMP)profile_panel);
