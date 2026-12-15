@@ -20,6 +20,7 @@ static int fd;
 static bool speaker_test;
 static bool pcm_after_failure;
 static bool motion_test;
+static bool camera_test;
 static mach_timebase_info_data_t tb;
 
 static void
@@ -389,6 +390,8 @@ main(void)
 	    !strstr(args, "rootdev=md0") || strstr(args, "root_apfs=") || strstr(args, "ufs=")) return 0;
 	speaker_test = strstr(args, "dodge_sound=1") && strstr(args, "batt_dsp=4");
 	motion_test = strstr(args, "dodge_timing=1") != NULL;
+	camera_test = strstr(args, " dodge_burst=9 ") && strstr(args, " cam=5 ") &&
+	    strstr(args, " dodge_camera_mode=7 ") && strstr(args, " batt_dsp=4 ");
 	if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom || tb.denom > 1000000) return 0;
 	/* iOS may reclaim an idle test job (R30: LONGIDLE_EXIT). All
 	 * instances share the same boot-relative deadline. This limits only

@@ -131,7 +131,28 @@ dodge_cam_drop(const struct dodge_cam_ops *ops, struct dodge_cam_result *r,
 }
 
 static bool
-dodge_camera_probe_main(const struct dodge_cam_ops *ops, struct dodge_cam_result *r)
+dodge_camera_power_down(const struct dodge_cam_ops *ops, struct dodge_cam_result *r)
+{
+	/* Stop a failed transaction before dropping sensor power. A completed
+	 * read (including a different chip ID) follows the normal .402 path. */
+	bool complete = r->status == DCAM_MATCH || r->status == DCAM_DIFFERENT;
+	if (!complete) dodge_cam_drop(ops, r, DCAM_CCI, 0);
+	dodge_cam_drop(ops, r, DCAM_RESET_HIGH, 1000);
+	dodge_cam_drop(ops, r, DCAM_MCLK, 1000);
+	dodge_cam_drop(ops, r, DCAM_VIO, 0);
+	dodge_cam_drop(ops, r, DCAM_VDIG, 0);
+	dodge_cam_drop(ops, r, DCAM_VAF, 0);
+	dodge_cam_drop(ops, r, DCAM_CUSTOM1, 0);
+	dodge_cam_drop(ops, r, DCAM_VANA, 0);
+	dodge_cam_drop(ops, r, DCAM_CUSTOM2, 0);
+	dodge_cam_drop(ops, r, DCAM_PINS, 0);
+	if (complete) dodge_cam_drop(ops, r, DCAM_CCI, 0);
+	dodge_cam_drop(ops, r, DCAM_TITAN, 0);
+	return r->status == DCAM_MATCH && !r->pending;
+}
+
+static bool
+dodge_camera_acquire_main(const struct dodge_cam_ops *ops, struct dodge_cam_result *r, bool retain)
 {
 	if (!r) return false;
 	*r = (struct dodge_cam_result){ .status = DCAM_UNAVAILABLE, .failed_at = DCAM_COUNT };
@@ -158,20 +179,12 @@ dodge_camera_probe_main(const struct dodge_cam_ops *ops, struct dodge_cam_result
 		if (i == DCAM_CCI) r->status = ops->read_id ? ops->read_id(ops->ctx, r) : dodge_cam_read_id(ops, r);
 	}
 
-	/* Stop a failed transaction before dropping sensor power. A completed
-	 * read (including a different chip ID) follows the normal .402 path. */
-	bool complete = r->status == DCAM_MATCH || r->status == DCAM_DIFFERENT;
-	if (!complete) dodge_cam_drop(ops, r, DCAM_CCI, 0);
-	dodge_cam_drop(ops, r, DCAM_RESET_HIGH, 1000);
-	dodge_cam_drop(ops, r, DCAM_MCLK, 1000);
-	dodge_cam_drop(ops, r, DCAM_VIO, 0);
-	dodge_cam_drop(ops, r, DCAM_VDIG, 0);
-	dodge_cam_drop(ops, r, DCAM_VAF, 0);
-	dodge_cam_drop(ops, r, DCAM_CUSTOM1, 0);
-	dodge_cam_drop(ops, r, DCAM_VANA, 0);
-	dodge_cam_drop(ops, r, DCAM_CUSTOM2, 0);
-	dodge_cam_drop(ops, r, DCAM_PINS, 0);
-	if (complete) dodge_cam_drop(ops, r, DCAM_CCI, 0);
-	dodge_cam_drop(ops, r, DCAM_TITAN, 0);
-	return r->status == DCAM_MATCH && !r->pending;
+	if (retain && r->status == DCAM_MATCH) return true;
+	return dodge_camera_power_down(ops, r);
+}
+
+static bool
+dodge_camera_probe_main(const struct dodge_cam_ops *ops, struct dodge_cam_result *r)
+{
+	return dodge_camera_acquire_main(ops, r, false);
 }

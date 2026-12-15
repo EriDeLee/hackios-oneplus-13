@@ -31,9 +31,11 @@ action(const char *name, unsigned long long sequence, uint64_t deadline)
 		{"action-today", 19, 11000, 38000, 54500, 38000, 360, 0},
 		{"action-leave-today", 20, 54500, 38000, 11000, 38000, 360, 0},
 		{"action-groups-back", 21, 32768, 27000, 32768, 34000, 420, 0},
+		{"action-camera", 22, 310, 276, 0, 0, 70, 0},
 	};
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		if (strcmp(name, paths[i].name)) continue;
+		if (paths[i].id == 22 && !camera_test) return false;
 		uint64_t now = mach_absolute_time();
 		if (now >= deadline || deadline - now < 2300000000ull * tb.denom / tb.numer ||
 		    !still_requested(sequence)) return false;

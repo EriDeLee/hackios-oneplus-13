@@ -245,7 +245,7 @@ class ResidentKernelTests(unittest.TestCase):
         for n, mode in enumerate(("supplies", "sensor"), 1):
             cmd = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"][:-1].decode()
             self.assertIn("dodge_camera_id=1 dodge_camera_mode=7 dodge_camera_rx=1 dodge_burst=" + str(n), cmd)
-        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=8"), cmd.replace("dodge_camera_rx=1", "")):
+        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=10"), cmd.replace("dodge_camera_rx=1", "")):
             with self.assertRaisesRegex(ValueError, "camera burst"):
                 ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
         with self.assertRaisesRegex(ValueError, "camera burst"):
@@ -275,6 +275,9 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "IFE mapping"):
             self.build(*direct, "map")
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: IFE slots v2 ")
+        with self.assertRaisesRegex(ValueError, "IFE mapping"):
+            self.build(*direct, "map")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: IFE vacant v2 ")
         self.assertIn(b"dodge_burst=6", self.build(*direct, "map")[b"cmdline"])
         with self.assertRaisesRegex(ValueError, "single RAW10"):
             self.build(*direct, "frame")
@@ -284,6 +287,24 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertIn("dodge_burst=7", cmd.split())
         with self.assertRaises(ValueError):
             ramboot.encode_xnup_payload(self.kernel, self.root, cmd, usb=False, memsize_hex="400000000")
+        with self.assertRaisesRegex(ValueError, "two-slot"):
+            self.build(*direct, "video")
+        self.kernel.write_bytes(self.kernel.read_bytes() +
+                                b"\0dodge: video check v1 \0dodge: IFE video v1 \0dodge: IFE video end v1 ")
+        video = self.build(*direct, "video")[b"cmdline"][:-1].decode()
+        self.assertNotIn("cam=5", video)
+        with self.assertRaisesRegex(ValueError, "camera preview"):
+            self.build(*direct, "preview")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: camera preview ready v1 ")
+        with self.assertRaisesRegex(ValueError, "camera preview"):
+            self.build(*direct, "preview")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-camera-media-v1")
+        preview = self.build(*direct, "preview")[b"cmdline"][:-1].decode()
+        self.assertEqual(preview, video.replace("dodge_burst=8", "dodge_burst=9 cam=5"))
+        for bad in (preview.replace(" cam=5", ""), preview.replace("cam=5", "cam=1"), video + " cam=5",
+                    preview + " cam_pattern=1", preview + " cam_hw=0"):
+            with self.assertRaises(ValueError):
+                ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
 
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

@@ -22,7 +22,8 @@ ACTIONS = {"action-settings": (1, 70), "action-home": (2, 240), "action-switcher
            "action-notices": (13, 450), "action-dismiss": (14, 250),
            "action-icon-menu": (15, 750), "action-switcher-hold": (16, 990),
            "action-switcher-ease": (17, 990), "action-switcher-short": (18, 1130),
-           "action-today": (19, 360), "action-leave-today": (20, 360), "action-groups-back": (21, 420)}
+           "action-today": (19, 360), "action-leave-today": (20, 360), "action-groups-back": (21, 420),
+           "action-camera": (22, 70)}
 HOLDS_US = {3: (280000, 280000), 16: (340000, 650000), 17: (340000, 650000), 18: (480000, 650000)}
 ACTION = re.compile(r"\bdodge-test: (action-id|drag-stop-us|observed-us) (\d+)\s*$")
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")

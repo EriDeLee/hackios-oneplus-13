@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'macos-only' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['kernel/files/bsd/dev/dodge/dodge_camera_preview.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -255,8 +258,12 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && github.event.before == 'ae84ea954a3c3f9a20c9e1aad70b3e5d04073832' &&
+      startsWith(github.event.head_commit.message, 'camera: park empty routes and add a bounded mode-7 preview path')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -301,7 +308,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -389,7 +396,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -408,7 +415,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -524,6 +531,11 @@ jobs:
             grep -aq "dodge: target capacity v1 " "$kernel"
             grep -aq "dodge: IFE translation v1 " "$kernel"
             grep -aq "dodge: IFE slots v2 " "$kernel"
+            grep -aq "dodge: IFE vacant v2 " "$kernel"
+            grep -aq "dodge: IFE video v1 " "$kernel"
+            grep -aq "dodge: IFE video end v1 " "$kernel"
+            grep -aq "dodge: video check v1 " "$kernel"
+            grep -aq "dodge: camera preview ready v1 " "$kernel"
             grep -aq "dodge: PMIC start v2 " "$kernel"
             grep -aq "dodge: IFE detach v1 " "$kernel"
             grep -aq "dodge: IFE single v1 " "$kernel"
@@ -697,6 +709,7 @@ jobs:
             grep -aq 'drag-stop-us' dist-out/dodge-gestures
             grep -aq 'action-icon-menu' dist-out/dodge-gestures
             grep -aq 'action-switcher-hold' dist-out/dodge-gestures
+            grep -aq 'action-camera' dist-out/dodge-gestures
             for action in switcher-ease switcher-short today leave-today groups-back; do
               grep -aq "action-$action" dist-out/dodge-gestures
             done
@@ -725,6 +738,7 @@ jobs:
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-widgets.patch"
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-air-draw.patch"
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_metal.py" "$K/tools/userland-driver" "$U/tools/mesa/air"
+            python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_camera.py" "$U/userland/src/services"
             xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off \
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_air_angles.c" -o "$RUNNER_TEMP/test-dodge-air-angles"
             "$RUNNER_TEMP/test-dodge-air-angles"
@@ -804,6 +818,7 @@ jobs:
             bundle="$dist/AnnibaleMetal.bundle"
             mkdir -p "$bundle"
             cp "$obj/"*.dylib "$obj/input26-service" "$obj/hello_dyn" "$dist/"
+            grep -aq 'dodge: media mode7 v1 ' "$dist/libannibale-media.dylib"
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -Wall -Wextra -Werror \
               "$GITHUB_WORKSPACE/repo/userland/dodge_cache.c" -o "$dist/dodge-cache"
             /usr/bin/codesign --force --sign - "$dist/dodge-cache"
@@ -963,7 +978,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -1001,7 +1016,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: matrix.part == 'kernel'
         with:
-          name: dodge-offscreen-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-offscreen-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dodge-offscreen
           if-no-files-found: error
           retention-days: 7
@@ -1010,7 +1025,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

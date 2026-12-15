@@ -1846,6 +1846,8 @@ def build_helper_vtree(
         media = userland_dist / CAMERA_BRIDGE_LIB
         if not media.is_file() or b"/dev/annibale-camera\0" not in media.read_bytes():
             raise ValueError("camera bridge requires the 23G90 media library")
+        if camera_phy_module and b"dodge: media mode7 v1 " in media.read_bytes():
+            v_put_bytes(root, "share/dodge-camera-media-v1", b"1\n", mode=0o444)
         inject_lines.insert(-1, f"{HELPER_LIB_DIR}/{CAMERA_BRIDGE_LIB} cameracaptured mediaserverd deferredmediad")
     config = ("\n".join(inject_lines) + "\n").encode("utf-8")
     if len(config) >= 4096:

@@ -89,26 +89,32 @@ dc_writer_prepare(struct dc_writer *w, const struct dc_dma *m)
 }
 
 static bool
+dc_writer_wait(struct dc_writer *w, uint32_t expected)
+{
+	w->completed = false;
+	w->step = 6;
+	for (w->waited = 0; w->waited < 200000; w->waited += 500) {
+		w->buf = reg_rd(csid_lite_base, CAM980_BUF_STATUS);
+		w->path |= reg_rd(csid_lite_base, CAM980_PATH_STATUS);
+		w->rx |= reg_rd(csid_lite_base, CAM980_RX_STATUS);
+		w->overflow = reg_rd(csid_lite_base, CAM980_BUS_OVERFLOW);
+		if (w->buf == UINT32_MAX || w->overflow || (w->rx & CAM980_RX_FATAL) ||
+		    (w->path & CAM980_PATH_FATAL)) break;
+		if (w->buf & CAM980_RDI0_DONE) {
+			w->consumed = reg_rd(csid_lite_base, CAM980_WM_CONSUMED);
+			w->completed = w->consumed == expected;
+			break;
+		}
+		dc_burst_wait(500);
+	}
+	return w->completed;
+}
+
+static bool
 dc_writer_capture(struct dc_writer *w, struct dc_burst_result *s)
 {
 	w->step = 5;
-	if (dc_burst_start(s)) {
-		w->step = 6;
-		for (; w->waited < 200000; w->waited += 500) {
-			w->buf = reg_rd(csid_lite_base, CAM980_BUF_STATUS);
-			w->path |= reg_rd(csid_lite_base, CAM980_PATH_STATUS);
-			w->rx |= reg_rd(csid_lite_base, CAM980_RX_STATUS);
-			w->overflow = reg_rd(csid_lite_base, CAM980_BUS_OVERFLOW);
-			if (w->buf == UINT32_MAX || w->overflow || (w->rx & CAM980_RX_FATAL) ||
-			    (w->path & CAM980_PATH_FATAL)) break;
-			if (w->buf & CAM980_RDI0_DONE) {
-				w->consumed = reg_rd(csid_lite_base, CAM980_WM_CONSUMED);
-				w->completed = w->consumed == DC_RAW_WM;
-				break;
-			}
-			dc_burst_wait(500);
-		}
-	}
+	if (dc_burst_start(s)) (void)dc_writer_wait(w, DC_RAW_WM);
 	bool off = dc_burst_stop(s);
 	struct dc_packet before = {0}, p = dc_packet_state();
 	uint32_t footer = reg_rd(csid_lite_base, 0x228);

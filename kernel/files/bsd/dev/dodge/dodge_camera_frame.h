@@ -9,6 +9,7 @@ enum {
 	DC_RAW_PAGES = (DC_RAW_BYTES + 4095) / 4096,
 	DC_RAW_EXTENT = DC_RAW_PAGES * 4096,
 	DC_RAW_IOVA = 0x40000000,
+	DC_RAW_SLOT = 0x800000,
 	DC_RAW_WM = DC_RAW_IOVA >> 8,
 	DC_RAW_SHAPE = (DC_RAW_HEIGHT << 16) | (DC_RAW_STRIDE / 16),
 	DC_RAW_PATH = (0x2bu << 16) | (2u << 12) | (2u << 8) | (1u << 6),
@@ -17,22 +18,28 @@ _Static_assert(DC_RAW_STRIDE == DC_RAW_WIDTH * 5 / 4 && !(DC_RAW_STRIDE % 16), "
 _Static_assert(DC_RAW_EXTENT == 0x385000 && DC_RAW_BYTES == 0x384f00, "mode 7 extent");
 
 static bool
-dc_raw_pages(uint64_t pt[4][512], const uint64_t table[4], uint64_t base)
+dc_raw_pages(uint64_t pt[][512], const uint64_t *table, uint64_t base, unsigned slots)
 {
-	if (!base || (base & 4095u) || base > (1ull << 36) - DC_RAW_EXTENT) return false;
-	for (unsigned i = 0; i < 4; ++i) {
+	if (slots != 1 && slots != 2) return false;
+	unsigned bytes = (slots - 1) * DC_RAW_SLOT + DC_RAW_EXTENT, tables = 2 + 2 * slots;
+	if (!base || (base & 4095u) || base > (1ull << 36) - bytes) return false;
+	for (unsigned i = 0; i < tables; ++i) {
 		if (!table[i] || (table[i] & 4095u) || (table[i] >> 36) ||
-		    (table[i] >= base && table[i] < base + DC_RAW_EXTENT)) return false;
+		    (table[i] >= base && table[i] < base + bytes)) return false;
 		for (unsigned j = 0; j < i; ++j) if (table[i] == table[j]) return false;
 	}
-	for (unsigned i = 0; i < 4; ++i)
+	for (unsigned i = 0; i < tables; ++i)
 		for (unsigned j = 0; j < 512; ++j) pt[i][j] = 0;
 	pt[0][DC_RAW_IOVA >> 30] = table[1] | 3;
-	pt[1][0] = table[2] | 3;
-	pt[1][1] = table[3] | 3;
-	for (unsigned i = 0; i < DC_RAW_PAGES; ++i) {
-		/* Same Normal-NC RW, outer shareable, NX leaf as the .402 radio. */
-		pt[2 + i / 512][i % 512] = (base + 4096u * i) | (3ull << 53) | 0xe43u;
+	for (unsigned slot = 0; slot < slots; ++slot) {
+		unsigned leaf = 2 + 2 * slot, index = (slot * DC_RAW_SLOT) >> 21;
+		pt[1][index] = table[leaf] | 3;
+		pt[1][index + 1] = table[leaf + 1] | 3;
+		for (unsigned i = 0; i < DC_RAW_PAGES; ++i) {
+			/* Same Normal-NC RW, outer shareable, NX leaf as the .402 radio. */
+			pt[leaf + i / 512][i % 512] = (base + slot * DC_RAW_SLOT + 4096u * i) |
+			    (3ull << 53) | 0xe43u;
+		}
 	}
 	return true;
 }

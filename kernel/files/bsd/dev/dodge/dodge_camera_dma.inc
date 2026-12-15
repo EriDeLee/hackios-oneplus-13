@@ -2,10 +2,11 @@
  * an identity domain. The disabled bank stays reserved to camera for
  * the rest of this RAM boot, including any other subsystem's teardown. */
 #include "dodge_camera_frame.h"
-static uint64_t dc_pt[4][512] __attribute__((aligned(4096)));
+static uint64_t dc_pt[6][512] __attribute__((aligned(4096)));
+_Static_assert(DC_RAW_SLOT == CAMERA_SLOT_SIZE && CAMERA_REGION_SIZE >= 2 * DC_RAW_SLOT, "capture storage");
 struct dc_dma {
-	uint32_t step, slot, saved_route, fsr;
-	bool context, route, published, translated;
+	uint32_t step, slot, fsr;
+	bool context, route, published, translated, pair;
 };
 
 /* R166: the shared driver's first invalid SMR need not be an empty
@@ -49,16 +50,19 @@ dc_ife_scan(uint32_t *slot, bool used[83])
 }
 
 static bool
-dc_dma_storage(uint64_t *root)
+dc_dma_storage(uint64_t *root, unsigned slots)
 {
 	if (DC_RAW_EXTENT > CAMERA_SLOT_SIZE || !cam_region_alloc() || !cam_region_vbase) return false;
-	uint64_t pa = kvtophys(cam_region_vbase), tables[4];
-	for (unsigned i = 0; i < 4; ++i) tables[i] = kvtophys((vm_offset_t)dc_pt[i]);
-	for (unsigned i = 0; i < DC_RAW_EXTENT; i += 4096)
-		if (kvtophys(cam_region_vbase + i) != pa + i) return false;
-	if (!dc_raw_pages(dc_pt, tables, pa)) return false;
-	memset((void *)cam_region_vbase, 0xa5, DC_RAW_EXTENT);
-	FlushPoC_DcacheRegion(cam_region_vbase, DC_RAW_EXTENT);
+	uint64_t pa = kvtophys(cam_region_vbase), tables[6];
+	for (unsigned i = 0; i < 6; ++i) tables[i] = kvtophys((vm_offset_t)dc_pt[i]);
+	if (!dc_raw_pages(dc_pt, tables, pa, slots)) return false;
+	for (unsigned slot = 0; slot < slots; ++slot) {
+		unsigned off = slot * DC_RAW_SLOT;
+		for (unsigned i = 0; i < DC_RAW_EXTENT; i += 4096)
+			if (kvtophys(cam_region_vbase + off + i) != pa + off + i) return false;
+		memset((void *)(cam_region_vbase + off), 0xa5, DC_RAW_EXTENT);
+		FlushPoC_DcacheRegion(cam_region_vbase + off, DC_RAW_EXTENT);
+	}
 	FlushPoC_DcacheRegion((vm_offset_t)dc_pt, sizeof(dc_pt));
 	*root = tables[0];
 	return true;
@@ -82,11 +86,13 @@ dc_dma_up_locked(struct dc_dma *m, uint64_t root)
 	if (!dc_ife_scan(&m->slot, referenced) || m->slot >= 132 ||
 	    reg_rd(base, CAM_SMMU_SMR(m->slot))) return false;
 	m->step = 22;
-	m->saved_route = reg_rd(base, CAM_SMMU_S2CR(m->slot));
-	if (m->saved_route == UINT32_MAX) return false;
+	/* Compare-only. Even an empty match can read back an out-of-range
+	 * context number. This value is never a legal restore command. */
+	uint32_t prior = reg_rd(base, CAM_SMMU_S2CR(m->slot));
+	if (prior == UINT32_MAX) return false;
 	unsigned bank = 6;
 	while (bank < 82 && (referenced[bank] || !cam_smmu_bank_free(bank))) ++bank;
-	printf("dodge: IFE candidate slot %u route %#x bank %u\n", m->slot, m->saved_route, bank);
+	printf("dodge: IFE candidate slot %u route %#x bank %u\n", m->slot, prior, bank);
 	if (bank == 82) return false;
 	m->step = 3;
 	cam_smmu_bank = (uint8_t)bank;
@@ -128,7 +134,7 @@ dc_dma_up_locked(struct dc_dma *m, uint64_t root)
 	m->step = 6;
 	if (!(reg_rd(base, cb + CAM_SMMU_SCTLR) & 1u) || !cam_smmu_invalidate() ||
 	    (reg_rd(base, cb + CAM_SMMU_FSR) & CAM_SMMU_FSR_FAULT) ||
-	    reg_rd(base, CAM_SMMU_SMR(m->slot)) || reg_rd(base, CAM_SMMU_S2CR(m->slot)) != m->saved_route)
+	    reg_rd(base, CAM_SMMU_SMR(m->slot)) || reg_rd(base, CAM_SMMU_S2CR(m->slot)) != prior)
 		return false;
 	m->route = true;
 	reg_wr(base, CAM_SMMU_S2CR(m->slot), CAM_SMMU_FAULT | CAM_SMMU_NSH);
@@ -167,8 +173,13 @@ dc_dma_down_locked(struct dc_dma *m)
 			m->published = false;
 			cam_smmu_slot = 0xffu;
 		}
-		reg_wr(base, CAM_SMMU_S2CR(m->slot), m->saved_route);
-		if (reg_rd(base, CAM_SMMU_S2CR(m->slot)) != m->saved_route) return false;
+		/* R167: stale 0x0300006e in an empty slot names CB110 on an
+		 * 83-bank device. Follow .402 free_sme: leave the route blocked
+		 * and the match invalid. Never replay the stale register. */
+		uint32_t parked = reg_rd(base, CAM_SMMU_S2CR(m->slot));
+		printf("dodge: IFE vacant v2 %u %#x\n", m->slot, parked);
+		if (parked != (CAM_SMMU_FAULT | CAM_SMMU_NSH) || reg_rd(base, CAM_SMMU_SMR(m->slot)))
+			return false;
 		m->route = false;
 	}
 	if (m->context) {
@@ -188,14 +199,14 @@ dc_dma_up(struct dc_dma *m)
 {
 	uint64_t root;
 	m->step = 1;
-	if (!cam_native_idle() || !dc_dma_storage(&root)) return false;
+	if (!cam_native_idle() || !dc_dma_storage(&root, m->pair ? 2 : 1)) return false;
 	if (!cam_smmu_base) cam_smmu_base = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
 	if (!cam_smmu_base) return false;
 	annibale_apps_smmu_lock();
 	bool ok = dc_dma_up_locked(m, root);
 	annibale_apps_smmu_unlock();
 	printf("dodge: IFE translation v1 %u %u %u %u\n", m->step, (unsigned)ok,
-	    (unsigned)DC_RAW_PAGES, (unsigned)m->translated);
+	    (unsigned)DC_RAW_PAGES * (m->pair ? 2u : 1u), (unsigned)m->translated);
 	return ok;
 }
 

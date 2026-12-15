@@ -574,6 +574,9 @@ dc_id(void *ctx, struct dodge_cam_result *r)
 	return DCAM_MATCH;
 }
 
+#include "dodge_camera_video.inc"
+#include "dodge_camera_preview.inc"
+
 static void
 dodge_camera_identify(void)
 {
@@ -589,11 +592,30 @@ dodge_camera_identify(void)
 		uint32_t rx = 0;
 		board.rx.requested = PE_parse_boot_argn("dodge_camera_rx", &rx, sizeof(rx)) && rx == 1;
 		if (PE_parse_boot_argn("dodge_burst", &board.burst, sizeof(board.burst)) &&
-		    (!board.rx.requested || board.burst < 1 || board.burst > 7)) return;
+		    (!board.rx.requested || board.burst < 1 || board.burst > 9)) return;
 		if (board.burst >= 3 && !(board.phy_program = dc_phy_program())) {
 			printf("dodge: invalid PHY5 program before power\n");
 			return;
 		}
+	}
+	if (board.burst == 8) {
+		struct dc_video *v = &dc_session;
+		bool captured = dc_video_begin(v, board.program, board.phy_program);
+		for (unsigned i = 0; captured && i < 8; ++i)
+			captured = dc_video_take(v, i < 7) && dc_video_return(v);
+		bool end = dc_video_end(v);
+		printf("dodge: video check v1 %u %llu %u %u %u\n", v->frames,
+		    (unsigned long long)(v->stamp - v->first), (unsigned)captured, (unsigned)end,
+		    (unsigned)dc_board_held);
+		return;
+	}
+	bool preview = board.burst == 9;
+	if (preview) {
+		uint32_t cam = 0;
+		if (!PE_parse_boot_argn("cam", &cam, sizeof(cam)) || cam != 5) return;
+		/* Only identify in standby at boot. No open or enumeration may
+		 * implicitly arm the image writer or start the sensor. */
+		board.burst = 0;
 	}
 	const struct dodge_cam_ops ops = {&board, dc_claim, dc_release, dc_delay, NULL, NULL, dc_id};
 	dc_board_held = true;
@@ -609,6 +631,7 @@ dodge_camera_identify(void)
 	    (unsigned)(ok && board.mode_ok), r.pending);
 	if (board.rx.requested) printf("dodge: camera receiver verified %u pending %#x\n",
 	    (unsigned)(ok && board.mode_ok && board.rx.identified), r.pending);
+	if (preview && ok && board.mode_ok && board.rx.identified) dc_publish(board.program, board.phy_program);
 	if (board.burst) {
 		struct dc_burst_result *s = &board.observed;
 		printf("dodge: sensor burst v1 %u %u %u %u %u %u %u %u %u %u %u %#x %#x\n",

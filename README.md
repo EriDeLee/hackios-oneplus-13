@@ -1868,6 +1868,14 @@ single WM0 address. It checks completion, the consumed address, FIFO,
 translation faults, all 1,488 rows and the end guard before reporting
 aggregate pixel statistics. This test does not publish an image.
 
+After validating single-frame capture, `--camera-burst video` requests
+eight consecutive frames on alternating, separately guarded buffers.
+`--camera-burst preview` requires the corresponding mode-7 media library
+and `--camera-bridge`. The capture daemon can request one live session
+of up to 60 seconds. Device discovery does not start the sensor. Each
+frame needs a fresh completion at the expected address, a checked payload
+and a valid power reading. Initial focus and sensor exposure stay fixed.
+
 `--haptic identify` checks the PMIH010X channels, `--haptic pulse`
 requests a bounded two-period drive and `--haptic ios` accepts the iOS
 actuator's 48 kHz waveform. These experiments require `--battery-dsp`.

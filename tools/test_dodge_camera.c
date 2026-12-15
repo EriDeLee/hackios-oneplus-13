@@ -142,11 +142,12 @@ main(void)
 	CHECK(!dc_rt_confirm(false, 0x10, 1, 0x80000000, 0x100001, 0xe0000000));
 	CHECK(!dc_rt_confirm(false, 0x10, 0x80000000, 0, 0x100001, 0xe0000000));
 	CHECK(!dc_rt_confirm(false, 0x10, 0x80000000, 0x80000000, 0x100001, 0xe00000c8));
-	static uint64_t pt[4][512];
+	static uint64_t pt[6][512];
 	static uint8_t pixels[DC_RAW_EXTENT];
-	uint64_t page[] = {0x110000000ull, 0x110001000ull, 0x110002000ull, 0x110003000ull};
+	uint64_t page[] = {0x110000000ull, 0x110001000ull, 0x110002000ull, 0x110003000ull,
+	    0x110004000ull, 0x110005000ull};
 	uint64_t base = 0x240000000ull;
-	CHECK(dc_raw_pages(pt, page, base));
+	CHECK(dc_raw_pages(pt, page, base, 1));
 	CHECK(pt[0][1] == (page[1] | 3) && pt[1][0] == (page[2] | 3) && pt[1][1] == (page[3] | 3));
 	for (unsigned i = 0; i < 512; i++) {
 		if (i != 1) CHECK(!pt[0][i]);
@@ -157,11 +158,20 @@ main(void)
 		if (i >= DC_RAW_PAGES) CHECK(!p);
 		else CHECK((p & 0xffffff000ull) == base + 4096u * i && (p & 0xfffu) == 0xe43u);
 	}
-	CHECK(!dc_raw_pages(pt, page, base + 1));
-	CHECK(!dc_raw_pages(pt, page, page[3]));
-	CHECK(!dc_raw_pages(pt, page, (1ull << 36) - DC_RAW_EXTENT + 4096));
+	CHECK(!dc_raw_pages(pt, page, base + 1, 1));
+	CHECK(!dc_raw_pages(pt, page, page[3], 1));
+	CHECK(!dc_raw_pages(pt, page, (1ull << 36) - DC_RAW_EXTENT + 4096, 1));
+	CHECK(!dc_raw_pages(pt, page, base, 0) && !dc_raw_pages(pt, page, base, 3));
+	CHECK(!dc_raw_pages(pt, page, (1ull << 36) - DC_RAW_EXTENT, 2));
+	CHECK(dc_raw_pages(pt, page, base, 2));
+	CHECK(!pt[1][2] && !pt[1][3] && pt[1][4] == (page[4] | 3) && pt[1][5] == (page[5] | 3));
+	for (unsigned i = 0; i < 1024; i++) {
+		uint64_t p = pt[4 + i / 512][i % 512];
+		if (i >= DC_RAW_PAGES) CHECK(!p);
+		else CHECK(p == pt[2 + i / 512][i % 512] + DC_RAW_SLOT);
+	}
 	page[1] = page[0];
-	CHECK(!dc_raw_pages(pt, page, base));
+	CHECK(!dc_raw_pages(pt, page, base, 1));
 	struct dc_raw_stats stats;
 	memset(pixels, 0xa5, sizeof(pixels));
 	CHECK(!dc_raw_check(pixels, &stats) && !stats.rows);
@@ -266,6 +276,14 @@ main(void)
 	};
 	struct dodge_cam_result r;
 	CHECK(!dodge_camera_probe_main(0, &r) && r.status == DCAM_UNAVAILABLE);
+	{
+		struct fake f = { .fault = GOOD, .fail_at = DCAM_COUNT };
+		const struct dodge_cam_ops ops = { &f, claim, release, wait_us, read_reg, write_reg, 0 };
+		CHECK(dodge_camera_acquire_main(&ops, &r, true));
+		CHECK(!f.drops && r.pending == BIT(DCAM_COUNT) - 1 && f.held == r.pending);
+		CHECK(dodge_camera_power_down(&ops, &r) && !r.pending && !f.held && !f.invalid);
+		CHECK(f.drops == DCAM_COUNT && f.order[DCAM_COUNT - 1] == DCAM_TITAN);
+	}
 	for (unsigned fault = GOOD; fault <= LATE_ERROR; fault++) {
 		struct fake f = { .fault = fault, .fail_at = DCAM_COUNT };
 		CHECK(run(&f, &r) == (fault == GOOD));

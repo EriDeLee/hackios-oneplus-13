@@ -85,7 +85,8 @@ PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
                "ab-floor": 10, "target-bands": 11}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
-CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7}
+CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7,
+                "video": 8, "preview": 9}
 HAPTIC_MARKERS = (b"dodge: haptic PMIH010X v1 ", b"dodge: haptic PCM ready ",
                   b"dodge: haptic burst v1 ", b"dodge: haptic exit v1 ")
 PERF_MARKERS = (b"dodge: performance trial ", b"dodge: placement v1 ", b"dodge: foreground v1 ",
@@ -204,6 +205,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += " dodge_camera_rx=1"
         if camera_burst:
             cmdline += f" dodge_burst={CAMERA_BURST[camera_burst]}"
+            if camera_burst == "preview":
+                cmdline += " cam=5"
         if radio_mac is not None:
             if not re.fullmatch(r"(?i)[0-9a-f][26ae](?::[0-9a-f]{2}){5}", radio_mac):
                 raise ValueError("Wi-Fi requires a locally administered unicast address")
@@ -462,18 +465,29 @@ def encode_xnup_payload(
             b"dodge: CSI RT state v3 " not in kernel):
         raise ValueError("camera fabric requires the PJZ110 RT clock and reset-mask checks")
     if burst_mode >= 6 and (not usb or haptics or not direct or b"dodge: IFE slots v2 " not in kernel or
-                            not all(m in kernel for m in (b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 "))):
+                            not all(m in kernel for m in (b"dodge: IFE translation v1 ", b"dodge: IFE detach v1 ",
+                                                          b"dodge: IFE vacant v2 "))):
         raise ValueError("IFE mapping requires isolated USB RAM boot, direct display and translated camera memory")
-    if burst_mode == 7 and not all(m in kernel for m in (
+    if burst_mode >= 7 and not all(m in kernel for m in (
             b"dodge: IFE single v1 ", b"dodge: RAW10 pixels v1 ", b"dodge: IFE done v1 ")):
         raise ValueError("single RAW10 frame requires the one-address writer and pixel validation")
+    if burst_mode >= 8 and not all(m in kernel for m in (
+            b"dodge: video check v1 ", b"dodge: IFE video v1 ", b"dodge: IFE video end v1 ")):
+        raise ValueError("camera video requires the two-slot mode-7 kernel")
+    if burst_mode == 9 and ("cam=5" not in args or b"dodge: camera preview ready v1 " not in kernel or
+                            b"dodge-camera-media-v1" not in helper or
+                            any(a.partition("=")[0] in ("cam_pattern", "cam_hw", "cam_probe", "cam_bcm",
+                                                        "cam_keep_stream", "cam_pdaf", "cam_rt_mhz", "cam_wm_prefetch")
+                                for a in args)):
+        raise ValueError("camera preview requires the PJZ110 kernel and --camera-bridge with the mode-7 media library")
     if any(a.startswith("dodge_camera_rx=") for a in args) and (
             "dodge_camera_rx=1" not in args or "dodge_camera_mode=7" not in args or
             b"dodge: camera receiver verified " not in kernel):
         raise ValueError("camera receiver check requires the PJZ110 receiver kernel and mode 7")
     if any(a.startswith("dodge_camera_mode=") for a in args):
         if ("dodge_camera_mode=7" not in args or "dodge_camera_id=1" not in args or
-                "rootdev=md0" not in args or any(a.startswith(("ufs=", "root_apfs=", "cam=")) for a in args) or
+                "rootdev=md0" not in args or any(a.startswith(("ufs=", "root_apfs=")) for a in args) or
+                [a for a in args if a.partition("=")[0] == "cam"] != (["cam=5"] if burst_mode == 9 else []) or
                 b"dodge: camera standby verified " not in kernel or b"dodgemain-402-mode7.bin" not in helper):
             raise ValueError("camera mode check requires the RAM-only .402 main sensor kernel and --main-camera-module")
     if "dodge_sound=1" in args and b"aw882xx_acf.bin" not in helper:
@@ -803,7 +817,7 @@ def main() -> int:
         parser.add_argument("--camera-receiver-check", action="store_true",
                             help="Also check idle CSID/IFE-lite0 versions with the main sensor in standby")
         parser.add_argument("--camera-burst", choices=CAMERA_BURST,
-                            help="Probe the camera chain; map tests memory in standby, frame requests one RAW10 capture")
+                            help="Probe the main sensor, map memory, capture one frame or eight (video), or test native preview")
         parser.add_argument("--battery-dsp", action="store_true",
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
