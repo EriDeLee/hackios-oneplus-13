@@ -1564,13 +1564,22 @@ retried after 149 ms and completed the first 2.4 GHz request in 988 ms.
 That pass received no frames. A subsequent refresh saw one 2.4 GHz
 access point. The three 5 GHz requests took 291, 1,986 and 277 ms.
 
-The next revision uses the stock active dwell for the single cold retry
+[Kernel #101](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49464400092)
+uses the stock active dwell for the single cold retry
 if the interrupted pass heard nothing on 2.4 GHz. After a populated
 5 GHz fast list the same station worker can finish the deferred channels
 while disconnected. It checks for other work before starting and during
 the scan. `Peach list remainder result` reports this time separately.
 The next request can publish the additional observations. The first list
 stays stable while Settings reads it, with one completion per request.
+
+R121 exercised both paths. The cold 2.4 GHz pass aborted at 148 ms,
+then retried with a 50 ms active dwell. The request completed in 854 ms
+with one 2.4 GHz access point in the cache. The three 5 GHz requests took
+290, 278 and 277 ms. The station completed the remaining 15 channels in
+1,831 ms after publishing the first list. The second request on R120
+had taken 1,986 ms. This comparison covers discovery only; association,
+enterprise login and Internet access require separate checks.
 
 ### Battery on the RAM profile
 
