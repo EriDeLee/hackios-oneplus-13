@@ -62,3 +62,18 @@ class DriverTests(unittest.TestCase):
         self.assertEqual((group["draws"], group["eligible"], group["bound"]), (16384, 16148, 13890))
         with self.assertRaises(ValueError):
             report([layout.replace("6945", "8075")])
+
+    def test_pressure_reports_count_returns_but_not_idle_bytes_twice(self):
+        unavailable = BB + "cold images v1 1 4294967295 0 0 0 0 0 11 us"
+        a = BB + "cold images v1 2 19328 20 23552 15360 4 8192 230 us"
+        b = BB + "cold images v1 3 3648 16 15360 7168 1 7168 170 us"
+        values = report([a, b, unavailable, a])["cold_images"]
+        self.assertEqual(values, {"reports": 3, "unknown_pressure": 1, "below_384_mib": 2,
+                                  "max_examined": 20, "max_sampled_idle_kib": 23552,
+                                  "max_sampled_cold_kib": 15360, "returned_objects": 5,
+                                  "returned_kib": 15360, "reported_cost_us": 411, "max_cost_us": 230})
+        for bad in (a.replace("19328", "24576"), a.replace("8192", "9216"),
+                    b.replace("16 15360", "1 7168"), b.replace("v1 3", "v1 2"),
+                    b.replace(" 1 7168", " 0 7168")):
+            with self.assertRaises(ValueError):
+                report([a, bad])

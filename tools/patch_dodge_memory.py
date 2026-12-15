@@ -24,6 +24,7 @@ def patch_freedreno(fd: Path, change):
     change(bo, '   fd_bo_stats_note(FD_BO_STAT_MADE, flags);',
            '''   dodge_memory_acquire(&dev->dodge_memory, &bo->dodge_charged, bo->size);
    fd_bo_stats_note(FD_BO_STAT_MADE, flags);''')
+    patch_pressure(drm, change)
     # Both single and array releases reach try_recycle on the 1 -> 0
     # transition. Remove the charge BEFORE publishing the BO to the cache.
     # Cache eviction is a separate path and must never subtract again.
@@ -54,6 +55,73 @@ fd_dodge_allocation(struct pipe_screen *screen, struct pipe_resource *resource)
 }
 
 /* special case to resize query buf after allocated.. */''')
+
+
+def patch_pressure(drm: Path, change):
+    cache = drm / "freedreno_bo_cache.c"
+    private = drm / "freedreno_priv.h"
+    policy = Path(__file__).resolve().parents[1] / "userland/dodge_cold_images.inc"
+    change(private, "struct fd_bo_cache {\n   const char *name;",
+           """struct fd_bo_cache {
+   const char *name;
+   uint64_t dodge_next_trim;
+   unsigned dodge_reports;
+   bool dodge_compositor, dodge_trace;""")
+    change(private, "unsigned fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time);",
+           """unsigned fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time);
+void fd_dodge_pressure(struct fd_device *dev, uint64_t began);""")
+    change(cache, '#include "freedreno_priv.h"', '''#include "freedreno_priv.h"
+#include "util/os_time.h"
+#include <sys/sysctl.h>''')
+    change(cache, "   cache->name = name;", """   cache->name = name;
+   const char *client = getprogname();
+   cache->dodge_compositor = !coarse && client && !strcmp(client, "backboardd") && os_page_size == 16384;
+   const char *trace = cache->dodge_compositor ? getenv("ANNIBALE_PASS_TIMES") : NULL;
+   cache->dodge_trace = trace && !strcmp(trace, "1");
+   cache->dodge_next_trim = 0;
+   cache->dodge_reports = 0;""")
+    change(cache, "static void\ndump_cache_stats(", policy.read_text("utf-8") + r"""
+/* Reuse bo_new's timestamp. Only one pressure pass at a time per device.
+ * Query XNU before taking the cache lock, and close after releasing it. */
+void
+fd_dodge_pressure(struct fd_device *dev, uint64_t began)
+{
+   struct fd_bo_cache *cache = &dev->bo_cache;
+   if (!cache->dodge_compositor) return;
+   uint64_t next = __atomic_load_n(&cache->dodge_next_trim, __ATOMIC_RELAXED);
+   if (began < next || !__atomic_compare_exchange_n(&cache->dodge_next_trim, &next, UINT64_MAX,
+                                                    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+   int saved = errno;
+   uint32_t pages = UINT32_MAX;
+   size_t length = sizeof(pages);
+   bool known = !sysctlbyname("kern.memorystatus_available_pages", &pages, &length, NULL, 0) &&
+                length == sizeof(pages) && pages != UINT32_MAX;
+   bool pressure = known && pages < 384u * 64;
+   struct dodge_cold result = {0};
+   struct timespec now;
+   if (pressure && !clock_gettime(CLOCK_MONOTONIC, &now))
+      dodge_cold_images(dev, now.tv_sec, &result);
+   uint64_t ended = os_time_get_nano() / 1000;
+   if (cache->dodge_trace && cache->dodge_reports < 128 &&
+       (!cache->dodge_reports || pressure)) {
+      printf("dodge: cold images v1 %u %u %u %u %u %u %u %llu us\n",
+             ++cache->dodge_reports, known ? pages : UINT32_MAX,
+             result.seen, result.idle_kib, result.cold_kib, result.count, result.released_kib,
+             (unsigned long long)(ended >= began ? ended - began : 0));
+   }
+   errno = saved;
+   __atomic_store_n(&cache->dodge_next_trim, ended + (!known ? 1000000 : pressure ? 16000 : 64000),
+                    __ATOMIC_RELEASE);
+}
+
+static void
+dump_cache_stats(""")
+    change(drm / 'freedreno_bo.c', """   uint64_t began = os_time_get_nano() / 1000;
+   bo = dev->funcs->bo_new(dev, size, flags);""", """   uint64_t began = os_time_get_nano() / 1000;
+   if (size >= (8u << 20) && flags == (FD_BO_NOMAP | FD_BO_HINT_IMAGE) &&
+       cache == &dev->bo_cache && dodge_memory_read(&dev->dodge_memory) >= (512ull << 20))
+      fd_dodge_pressure(dev, began);
+   bo = dev->funcs->bo_new(dev, size, flags);""")
 
 
 def patch_air(air: Path, change):

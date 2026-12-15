@@ -25,6 +25,7 @@ LAYOUT = re.compile(
     r"fp16 (\d+) imported (\d+) views (\d+)")
 QUERY = re.compile(r"Metal memory queries (\d+) active (\d+) KiB")
 RETRY = re.compile(r"surface close retries (\d+)")
+COLD = re.compile(r"cold images v1 ((?:\d+ ){7}\d+) us")
 TALLY = re.compile(r"calls in (\d+) ms, selector:calls/us((?: 0x[0-9a-f]+:\d+/\d+)+)")
 SELECTORS = {0x09: "close", 0x42: "allocate", 0x43: "describe", 0x46: "submit",
              0x47: "wait", 0x7c: "caller_memory", 0x7e: "surface", 0xf0: "map", 0xf1: "unmap"}
@@ -74,10 +75,27 @@ def tallies(stats, m):
     stats["windows"] = stats.get("windows", 0) + 1
 
 
+def cold_stats(samples):
+    if not samples:
+        return None
+    out = Counter(reports=len(samples))
+    for pages, seen, idle, cold, dropped, kib, us in samples.values():
+        out["unknown_pressure"] += pages == 0xffffffff
+        out["below_384_mib"] += pages < 384 * 64
+        out["max_examined"] = max(out["max_examined"], seen)
+        out["max_sampled_idle_kib"] = max(out["max_sampled_idle_kib"], idle)
+        out["max_sampled_cold_kib"] = max(out["max_sampled_cold_kib"], cold)
+        out["returned_objects"] += dropped
+        out["returned_kib"] += kib
+        out["reported_cost_us"] += us
+        out["max_cost_us"] = max(out["max_cost_us"], us)
+    return dict(out)
+
+
 def report(lines):
     schedule, drm = defaultdict(Counter), defaultdict(dict)
     mesh, bind, layout = Counter(), Counter(), Counter()
-    samples, queries, retries = {}, {}, Counter()
+    samples, queries, trims, retries = {}, {}, {}, Counter()
     partial = Counter()
     for line in lines:
         if not (p := PREFIX.search(line)):
@@ -125,8 +143,16 @@ def report(lines):
             if not seq or seq & (seq - 1):
                 raise ValueError("invalid surface retry milestone")
             retries[client] = max(retries[client], seq)
+        elif m := COLD.fullmatch(body):
+            seq, pages, seen, idle, cold, count, kib, us = map(int, m[1].split())
+            if (client != COMPOSITOR or not 1 <= seq <= 128 or pages > 0xffffffff or
+                    (pages >= 384 * 64 and (seq > 1 or seen)) or seen > 64 or count > 4 or
+                    not 1024 * count <= kib <= min(cold, 8192, count * 7168) or
+                    cold > idle or idle > seen * 7168 or (count and (seen <= count or idle <= kib))):
+                raise ValueError("inconsistent cold image report")
+            unique(trims, (pid, seq), (pages, seen, idle, cold, count, kib, us))
         elif body.startswith(("IR3 schedule ", "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
-                              "Metal memory queries ", "surface close retries ")):
+                              "Metal memory queries ", "surface close retries ", "cold images v1 ")):
             partial["driver"] += 1
     if mesh:
         mesh["mean_us"] = round(mesh["total_us"] / mesh["draws"], 3)
@@ -147,6 +173,7 @@ def report(lines):
         "compositor_memory": {"query_milestone": max(seq for _, seq in queries),
                               "max_sampled_active_kib": max(queries.values())} if queries else None,
         "close_retry_milestone": dict(retries),
+        "cold_images": cold_stats(trims),
         "incomplete_lines": dict(partial),
     }
 
