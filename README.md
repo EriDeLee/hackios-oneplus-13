@@ -635,6 +635,44 @@ reference in a diagnostic RAM helper, pass `--gesture-test --offscreen-reference
 to `tools/build_images.py` outside cache collection. This places it at
 `/annibale/bin/dodge-offscreen` for a separate run.
 
+#### Offscreen A830 packet comparison
+
+`--offscreen-pair` is a separate, one-shot use of the RAM test helper.
+Add it to `--gesture-test --offscreen-reference PATH_TO_DODGE_OFFSCREEN`
+with the matching graphics build. It replaces gesture input with a waiting
+process. Use the 16 GiB native 4× direct profile with `--battery-dsp` and
+`--gesture-test`, without timing, cache collection or a performance trial.
+The program opens Metal only on the first explicit request. Once the
+desktop and the `a830-pair v1 ready` marker are present, the two host steps
+are:
+
+```text
+python tools/ramboot.py request-offscreen-pair
+python tools/pm4_pair.py LOG
+```
+
+Run the second step on one complete snapshot after `a830-pair v1 end 1 0`.
+An interrupted request needs a new comparison boot. The program first
+checks allocation, clear, copy and readback. For each geometry it then
+checks the stock packet and pixels before the [A830 encoder](userland/dodge_pm4_draw.inc)
+can write a draw packet. Mesa still owns state setup, resource tracking,
+barriers, submission and fences. The system UI uses its regular path.
+
+The comparison covers a six-vertex quad and a 21,600-element mesh with
+16- and 32-bit indices at 64×64 and 1440×3168. Each path uses separate
+targets. All four must agree byte for byte as well as pass the CPU oracle.
+Fallback, an absent or duplicate draw, and incomplete results fail the
+comparison. The report excludes one warm-up per shape and all readbacks.
+It measures wall time from command-buffer creation through `commit` and
+through completion, **not** isolated GPU time or display FPS.
+
+The regular compositor now records a four-byte binding layout per eligible
+pipeline. It still validates resources and offsets on every draw.
+`tools/driver_profile.py` reports actual compact bindings in diagnostic
+groups of 8,192 draws. In [motion reports](tools/motion_profile.py),
+`long_gap_commits` clips observed Metal phases to intervals of at least
+25 ms within a contact. Unobserved and deferred work stay separate.
+
 Build `macos-only` for the Metal front end, AIR and kernel together. On
 R39 both compositor processes use an interactive completion worker.
 The driver drains completions in FIFO batches, reuses binding lookups

@@ -631,6 +631,36 @@ def fetch_loader_log(loader: RamLoader, out_file: Path | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def request_offscreen_pair(loader: RamLoader) -> None:
+    """One fixed command on a running, separately prepared comparison boot."""
+    if (loader.getvar("product") != "xnuloader" or
+            not re.fullmatch(r"dodge-(?:zw|ram)-[0-9]+", loader.getvar("version-bootloader")) or
+            not loader.getvar("result").startswith("running ")):
+        raise RuntimeError("expected a running OnePlus 13 RAM boot")
+    log = fetch_loader_log(loader, None)
+    markers = re.findall(r"(?m)\bsay \d+ dodge-offscreen: a830-pair v1 ([^\r\n]+)", log)
+    if (markers != ["ready"] or "dodge-test: ready" in log or
+            any(s in log for s in ("GPU recovery completed", "dodge: GPU terminal", "dodge: direct stopped",
+                                   "dodge: frame source changed", "crashed: dodge-offscreen", "panic(cpu")) or
+            not all(s in log for s in ("dodge: AA569 120 Hz confirmed", "dodge: LTPO demand transfers verified"))):
+        raise RuntimeError("need a fresh, ready A830 comparison helper and native display")
+    samples = re.findall(r"(?m)^op13-battery: live sample \d+ SOC=(\d+)/10000 .*?"
+                         r"temperature=(\d+)/100C external=(\d+)", log)
+    if not samples:
+        raise RuntimeError("missing battery telemetry")
+    soc, temp, power = map(int, samples[-1])
+    if not (4200 <= soc <= 10000 and 0 < temp < 4000 and power == 1):
+        raise RuntimeError("battery reserve, USB power or temperature")
+    if (not re.search(r"(?m)^s3910: t=.* reports=0 .* active=0 ", log) or
+            re.search(r"(?m)^s3910: t=.* (?:reports|active)=[1-9]|"
+                      r"^buttons: so far (?!0 presses of power, 0 of volume up, 0 of volume down)", log)):
+        raise RuntimeError("missing idle input evidence or physical activity")
+    if not loader.getvar("result").startswith("running "):
+        raise RuntimeError("comparison boot has ended")
+    if loader.command("oem sh dodge-test a830-pair") != "1":
+        raise RuntimeError("unexpected comparison sequence, do not resend")
+
+
 def collect_pipelines(loader: RamLoader, folder: Path) -> None:
     """After an orderly return the staged log must be saved before replacing it."""
     if __package__:
@@ -678,6 +708,7 @@ def main() -> int:
 
     p_status = sub.add_parser("status", help="Query xnuloader variables and print loader log")
     p_status.add_argument("--save-log", type=Path, default=None, help="Save loader log to file")
+    sub.add_parser("request-offscreen-pair", help="Request one A830 comparison on an already running dedicated helper")
     p_collect = sub.add_parser("collect-pipelines", help="Save the staged final log, then the Metal prewarm data")
     p_collect.add_argument("--out-dir", type=Path, required=True, help="New directory under local/ for this return")
 
@@ -786,6 +817,12 @@ def main() -> int:
             checkpoint=args.checkpoint,
             usb=True,
         )
+        return 0
+
+    if args.cmd == "request-offscreen-pair":
+        with open_loader(args.serial) as loader:
+            request_offscreen_pair(loader)
+        print("[WinUSB] A830 pair requested once; verify the completed log with tools/pm4_pair.py.")
         return 0
 
     if args.cmd == "collect-pipelines":
