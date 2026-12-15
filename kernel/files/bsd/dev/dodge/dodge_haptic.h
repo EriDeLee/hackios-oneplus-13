@@ -27,7 +27,9 @@ struct dh_change {
 struct dh_device {
 	struct dh_change undo[16];
 	unsigned count;
-	bool playing;
+	unsigned stop_polls;
+	uint8_t stop_power, stop_fault, original_en, original_play;
+	bool playing, stop_ack, emergency;
 };
 
 /* Transport functions are supplied by the driver, or by the host test. */
@@ -73,7 +75,10 @@ dh_update(struct dh_device *dev, uint16_t reg, uint8_t mask, uint8_t value)
 	if (reg == 0xf04c && (before[0] & DH_PLAY)) return false;
 	next[0] = (before[0] & ~mask) | (value & mask);
 	if (len == 2) next[1] = (uint8_t)(DH_PERIOD_STEPS & 255);
-	if (!memcmp(before, next, len)) return true;
+	bool unchanged = !memcmp(before, next, len);
+	/* Emergency stop can zero EN and amplitude even if the setup found
+	 * them already at their targets (R140 entered with EN=0x80). */
+	if (unchanged && reg != 0xf046 && reg != 0xf126) return true;
 	unsigned i = 0;
 	while (i < dev->count && dev->undo[i].reg != reg) i++;
 	if (i == dev->count) {
@@ -84,7 +89,7 @@ dh_update(struct dh_device *dev, uint16_t reg, uint8_t mask, uint8_t value)
 	/* A failed read cannot have started the motor. Once journaled,
 	 * even an unacknowledged PLAY must be explicitly stopped. */
 	if (reg == 0xf04c) dev->playing = true;
-	return dh_put(reg, next, len);
+	return unchanged || dh_put(reg, next, len);
 }
 
 static bool
@@ -95,12 +100,22 @@ dh_fault_free(void)
 }
 
 static bool
-dh_power(unsigned target)
+dh_power(struct dh_device *dev, unsigned target)
 {
-	for (unsigned i = 0; i < 8; ++i) {
-		uint8_t power;
-		dh_delay(500);
-		if (!dh_read(0xf00b, &power, 1) || power == 0xff || !dh_fault_free()) return false;
+	/* .402 haptics_wait_brake_complete: no brake samples, one cycle of
+	 * margin, checking every half-cycle through the last poll. The original
+	 * 8 x 500 us was shorter than one 130 Hz cycle. Keep READY independent. */
+	unsigned limit = target ? 8 : 3;
+	for (unsigned i = 0; i < limit; ++i) {
+		uint8_t power = 0xff, fault = 0xff;
+		dh_delay(target ? 500 : DH_PERIOD_US / 2);
+		bool read_ok = dh_read(0xf00b, &power, 1) && dh_read(0xf00c, &fault, 1);
+		if (!target) {
+			dev->stop_polls = i + 1;
+			dev->stop_power = power;
+			dev->stop_fault = fault;
+		}
+		if (!read_ok || power == 0xff || fault) return false;
 		if ((power & 3) == target) return true;
 	}
 	return false;
@@ -113,6 +128,11 @@ dh_begin(struct dh_device *dev, uint8_t amp)
 	uint8_t cl, zx;
 	if (!amp || amp > DH_LIMIT || dev->count || dev->playing ||
 	    !dh_identify(&id) || !dh_idle(&id)) return false;
+	dev->emergency = dev->stop_ack = false;
+	dev->stop_polls = 0;
+	dev->stop_fault = dev->stop_power = 0xff;
+	dev->original_en = id.enabled;
+	dev->original_play = id.play;
 	/* HAP530 uses hardware-follow boost. Avoid an inherited open-loop
 	 * charge path. Keep the vendor's 500 us enable debounce and 500 mV
 	 * headroom at this voltage, regardless of nominal coil impedance. */
@@ -132,7 +152,7 @@ dh_begin(struct dh_device *dev, uint8_t amp)
 	    !dh_update(dev, 0xf126, 0xff, amp) ||
 	    !dh_fault_free()) return false;
 	/* All fifteen .402 short effects disable the brake and auto resonance. */
-	return dh_update(dev, 0xf04c, 0xff, DH_PLAY | DH_DIRECT) && dh_power(DH_READY);
+	return dh_update(dev, 0xf04c, 0xff, DH_PLAY | DH_DIRECT) && dh_power(dev, DH_READY);
 }
 
 static bool
@@ -150,7 +170,9 @@ dh_release(struct dh_device *dev)
 	bool ok = true;
 	if (dev->playing) {
 		uint8_t stop = DH_DIRECT, zero = 0;
-		if (!dh_put(0xf04c, &stop, 1) || !dh_power(0)) {
+		dev->stop_ack = dh_put(0xf04c, &stop, 1);
+		if (!dev->stop_ack || !dh_power(dev, 0)) {
+			dev->emergency = true;
 			(void)dh_put(0xf126, &zero, 1);
 			(void)dh_put(0xf04c, &stop, 1);
 			(void)dh_put(0xf046, &zero, 1);
@@ -162,6 +184,16 @@ dh_release(struct dh_device *dev)
 	unsigned pending = 0;
 	for (unsigned i = dev->count; i; --i) {
 		struct dh_change *v = &dev->undo[i-1];
+		if (v->reg == 0xf046 && (v->old[0] & 128)) {
+			uint8_t en;
+			if (dh_read(0xf046, &en, 1) && en == v->old[0]) continue;
+			if (!dh_fault_free()) {
+				pending |= 1u << (i-1);
+				ok = false;
+				continue;
+			}
+			dh_delay(500);
+		}
 		if (!dh_put(v->reg, v->old, v->len)) {
 			pending |= 1u << (i-1);
 			ok = false;

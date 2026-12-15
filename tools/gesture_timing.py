@@ -19,7 +19,9 @@ ACTIONS = {"action-settings": (1, 70), "action-home": (2, 240), "action-switcher
            "action-card-left": (4, 360), "action-card-right": (5, 360), "action-resume": (6, 70),
            "action-list-down": (7, 380), "action-list-up": (8, 380), "action-library": (9, 350),
            "action-groups-down": (10, 400), "action-groups-up": (11, 400), "action-control": (12, 450),
-           "action-notices": (13, 450), "action-dismiss": (14, 250)}
+           "action-notices": (13, 450), "action-dismiss": (14, 250),
+           "action-icon-menu": (15, 750), "action-switcher-hold": (16, 990)}
+HOLDS_US = {3: (280000, 280000), 16: (340000, 650000)}
 ACTION = re.compile(r"\bdodge-test: (action-id|drag-stop-us|observed-us) (\d+)\s*$")
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")
 LATE = re.compile(r"\bdodge-test: touch-worst-us (\d+)\s*$")
@@ -139,14 +141,15 @@ def capture_motion(lines, sequence, scene, post_us):
     stop = None
     if scene in ACTIONS:
         code, duration_ms = ACTIONS[scene]
-        expected = ["action-id", "drag-stop-us", "observed-us"] if code == 3 else ["action-id", "observed-us"]
+        expected = ["action-id", "drag-stop-us", "observed-us"] if code in HOLDS_US else ["action-id", "observed-us"]
         if ([key for key, _ in marks] != expected or marks[0][1] != code or
                 marks[-1][1] < finish + 900000 or not delays or delays[0] > 120000 or
                 not 0 <= finish - start - duration_ms * 1000 <= 120000):
             raise ValueError("wrong action or incomplete observation")
-        if code == 3:
+        if code in HOLDS_US:
             stop = marks[1][1]
-            if stop - start < 280000 or finish - stop < 280000:
+            moving, held = HOLDS_US[code]
+            if stop - start < moving or finish - stop < held:
                 raise ValueError("invalid switcher hold")
     elif marks:
         raise ValueError("an action is not a scored gesture")

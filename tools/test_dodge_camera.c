@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_probe.inc"
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_burst.inc"
+#include "../kernel/files/bsd/dev/dodge/dodge_camera_rail.h"
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 #define BIT(x) (1u << (x))
@@ -131,6 +132,28 @@ run(struct fake *f, struct dodge_cam_result *r)
 int
 main(void)
 {
+	for (unsigned i = 0; i < 2; ++i) {
+		const struct dc_phy_rail *rail = &dc_phy_rails[i];
+		struct dc_phy_state s = { .type = 4 };
+		CHECK(dc_phy_check(rail, &s) == DC_PHY_IDLE);
+		s.status = 0x80;
+		CHECK(dc_phy_check(rail, &s) == DC_PHY_UNKNOWN);
+		s.enable = 0x80;
+		s.mode = 7;
+		for (unsigned mv = 0; mv < 4096; ++mv) {
+			s.low = (uint8_t)mv;
+			s.high = (uint8_t)(mv >> 8);
+			unsigned min = i ? 880 : 1200, max = i ? 920 : 1256;
+			CHECK(dc_phy_check(rail, &s) == (mv >= min && mv <= max ? DC_PHY_POWERED : DC_PHY_UNKNOWN));
+		}
+		s.low = (uint8_t)rail->min_mv;
+		s.high = (uint8_t)(rail->min_mv >> 8);
+		s.mode = 4;
+		CHECK(dc_phy_check(rail, &s) == DC_PHY_UNKNOWN);
+		s.mode = 7;
+		s.status = 0xff;
+		CHECK(dc_phy_check(rail, &s) == DC_PHY_UNKNOWN);
+	}
 	for (refused = 0; refused <= 21; ++refused) {
 		elapsed = access_count = stop_count = stream = 0;
 		struct dc_burst_result s = {0};

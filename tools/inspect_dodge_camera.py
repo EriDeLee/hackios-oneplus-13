@@ -342,14 +342,23 @@ def main_receiver(tree: dict, paths: dict, control: dict) -> dict:
     require(control["phy"] == 5 and control["phy_base"] == blocks["phy"]["base"], "main PHY mismatch")
     phy = tree["/soc/qcom,csiphy5@adb3000"]
     rails = {}
-    for name, expected in (("csi-vdd-1p2", "ldog3"), ("csi-vdd-0p9", "ldof1")):
+    # PM8550VE does not use the PM8010 LDO numbering scheme. Resolve the
+    # PPID through the same supply phandle as qti-ocp-notifier.c, not the
+    # LDO number or the order in the regulator list.
+    ocp = tree["/soc/regulator-ocp-notifier"]
+    require(enabled(ocp) and strings(ocp["compatible"]) == ["qcom,regulator-ocp-notifier"],
+            "missing PMIC supply map")
+    for name, expected, ppid in (("csi-vdd-1p2", "ldog3", 0x6c3), ("csi-vdd-0p9", "ldof1", 0x5c1)):
         handle, = cells(phy[name + "-supply"])
         path = paths[handle]
         reg, driver = tree[path], tree[path.rsplit("/", 1)[0]]
         require(enabled(reg) and strings(driver["qcom,resource-name"]) == [expected] and
                 strings(driver["compatible"]) == ["qcom,rpmh-vrm-regulator"], f"unexpected {name}")
-        rails[name] = dict(rpmh=expected, init_uv=cells(reg["qcom,init-voltage"])[0],
-                           init_mode=cells(reg["qcom,init-mode"])[0])
+        keys = [key for key, value in ocp.items() if key.startswith("periph-") and
+                key.endswith("-supply") and value == phy[name + "-supply"]]
+        require(keys == [f"periph-{ppid:03x}-supply"], f"unexpected {name} PPID")
+        rails[name] = dict(rpmh=expected, ppid=ppid, init_uv=cells(reg["qcom,init-voltage"])[0],
+                            init_mode=cells(reg["qcom,init-mode"])[0])
     ife = tree["/soc/qcom,cam_smmu/msm_cam_smmu_ife"]
     provider, sid, mask = cells(ife["iommus"])
     require(enabled(ife) and paths[provider] == "/soc/apps-smmu@15000000" and

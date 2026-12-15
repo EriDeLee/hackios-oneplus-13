@@ -5,6 +5,7 @@
 #include "dodge_camera_mode.inc"
 #include "dodge_camera_receiver.inc"
 #include "dodge_camera_burst.inc"
+#include "dodge_camera_rail.h"
 
 /* The four AO clock enables at the end of cam_cc_sun_probe in the
  * original .402 vendor_boot. No resets or PLL programming are needed. */
@@ -437,40 +438,48 @@ dc_burst_wait(unsigned us)
 	delay_for_interval(us, NSEC_PER_USEC);
 }
 
-/* PHY5 uses PM8550VE G L3 (1.2 V) and F L1 (0.88 V). Require idle
- * hardware and an exact observer before borrowing either shared supply.
- * The receiver remains idle. Its DMA route is not configured here. */
-static const char *const dc_phy_names[] = { "ldog3", "ldof1" };
-static const unsigned dc_phy_mv[] = { 1200, 880 };
+static enum dc_phy_condition
+dc_phy_observe(struct dodge_cam_board *b, unsigned i, struct dc_phy_state *s)
+{
+	unsigned index = DCAM_COUNT + i;
+	uint8_t end_status, end_enable;
+	if (!dc_read(b, index, 4, &s->type) || s->type != 4 ||
+	    !dc_read(b, index, 8, &s->status) || !dc_read(b, index, 0x46, &s->enable) ||
+	    !dc_read(b, index, 0x40, &s->low) || !dc_read(b, index, 0x41, &s->high) ||
+	    !dc_read(b, index, 0x45, &s->mode) || !dc_read(b, index, 8, &end_status) ||
+	    !dc_read(b, index, 0x46, &end_enable) || s->status != end_status || s->enable != end_enable)
+		return DC_PHY_UNKNOWN;
+	return dc_phy_check(&dc_phy_rails[i], s);
+}
 
 static void
 dc_burst_probe(struct dodge_cam_board *b)
 {
-	static const unsigned ppid[] = { 0x642, 0x540 };
-	bool idle = true;
+	enum dc_phy_condition initial[2];
 	for (unsigned i = 0; i < 2; ++i) {
-		unsigned index = DCAM_COUNT + i;
-		uint32_t vrm = annibale_cmd_db_lookup(dc_phy_names[i], NULL, NULL);
-		uint8_t type = 0, status = 0xff, en = 0xff;
-		bool ok = ((vrm >> 16) & 15) == 4 && dc_channel(b, index, ppid[i], -1) &&
-		    dc_read(b, index, 4, &type) && type == 4 && dc_read(b, index, 8, &status) &&
-		    dc_read(b, index, 0x46, &en) && !((status | en) & 128);
-		printf("dodge: PHY5 supply %u ppid %#x vrm %#x type %#x status %#x enable %#x idle %u\n",
-		    i, ppid[i], vrm, (unsigned)type, (unsigned)status, (unsigned)en, (unsigned)ok);
-		if (!ok) idle = false;
+		const struct dc_phy_rail *r = &dc_phy_rails[i];
+		uint32_t vrm = annibale_cmd_db_lookup(r->name, NULL, NULL);
+		struct dc_phy_state s = {0};
+		bool mapped = vrm == r->vrm && dc_channel(b, DCAM_COUNT + i, r->ppid, -1);
+		initial[i] = mapped ? dc_phy_observe(b, i, &s) : DC_PHY_UNKNOWN;
+		printf("dodge: PHY5 supply v2 %u ppid %#x vrm %#x map %u type %#x status %#x enable %#x mv %u mode %#x state %u\n",
+		    i, r->ppid, vrm, (unsigned)mapped, (unsigned)s.type, (unsigned)s.status, (unsigned)s.enable,
+		    (unsigned)s.low | (unsigned)s.high << 8, (unsigned)s.mode, (unsigned)initial[i]);
 	}
-	if (!idle || b->burst != 2 || !cam_native_idle()) return;
+	if (!initial[0] || !initial[1] || b->burst != 2 || !cam_native_idle()) return;
 	for (unsigned i = 0; i < 2; ++i) {
-		uint8_t status, en;
-		unsigned index = DCAM_COUNT + i;
-		if (!dc_read(b, index, 8, &status) || !dc_read(b, index, 0x46, &en) ||
-		    ((status | en) & 128)) break;
+		struct dc_phy_state s;
+		const struct dc_phy_rail *r = &dc_phy_rails[i];
+		if (dc_phy_observe(b, i, &s) != initial[i]) return;
+		if (initial[i] == DC_PHY_POWERED) continue;
 		b->phy_votes |= 1u << i;
-		if (!annibale_rpmh_regulator(dc_phy_names[i], dc_phy_mv[i], true, ANNIBALE_RPMH_MODE_HPM)) break;
+		if (!annibale_rpmh_regulator(r->name, r->min_mv, true, ANNIBALE_RPMH_MODE_HPM)) return;
 		dc_burst_wait(500);
-		if (!dc_read(b, index, 8, &status) || !(status & 128) || status == 0xff) break;
-		if (i == 1 && cam_native_idle()) b->burst_ok = dc_burst_run(&b->observed);
+		if (dc_phy_observe(b, i, &s) != DC_PHY_POWERED) return;
 	}
+	struct dc_phy_state s;
+	if (dc_phy_observe(b, 0, &s) == DC_PHY_POWERED && dc_phy_observe(b, 1, &s) == DC_PHY_POWERED &&
+	    cam_native_idle()) b->burst_ok = dc_burst_run(&b->observed);
 }
 
 /* The ordinary power-down path has now asserted reset and removed the
@@ -481,13 +490,14 @@ dc_burst_release(struct dodge_cam_board *b)
 	for (unsigned n = 2; n; --n) {
 		unsigned i = n - 1;
 		if (!(b->phy_votes & (1u << i))) continue;
-		if (!annibale_rpmh_regulator(dc_phy_names[i], 0, false, ANNIBALE_RPMH_MODE_NONE)) continue;
+		const struct dc_phy_rail *r = &dc_phy_rails[i];
+		if (!annibale_rpmh_regulator(r->name, 0, false, ANNIBALE_RPMH_MODE_NONE)) continue;
 		for (unsigned retry = 0; retry < 250; ++retry) {
 			uint8_t status, en;
 			if (!dc_read(b, DCAM_COUNT + i, 8, &status) ||
 			    !dc_read(b, DCAM_COUNT + i, 0x46, &en)) break;
 			if (!((status | en) & 128)) {
-				if (annibale_rpmh_regulator(dc_phy_names[i], dc_phy_mv[i], false, ANNIBALE_RPMH_MODE_LPM))
+				if (annibale_rpmh_regulator(r->name, r->min_mv, false, ANNIBALE_RPMH_MODE_LPM))
 					b->phy_votes &= ~(1u << i);
 				break;
 			}

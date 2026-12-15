@@ -7,6 +7,7 @@
 
 static uint8_t regmap[768], initial[768];
 static unsigned operations, fail_at, writes, bad, waited, ready, plays;
+static unsigned discharge, power_off_at;
 
 static bool
 dh_read(uint16_t reg, uint8_t *v, unsigned len)
@@ -29,19 +30,29 @@ dh_write(uint16_t reg, const uint8_t *v, unsigned len)
 			    regmap[0x5c] != 6 || regmap[0x5d] != 2 || (regmap[0x63] & 128) ||
 			    !regmap[0x126] || regmap[0x126] > DH_LIMIT || regmap[0xc]) bad++;
 			regmap[11] = ready ? 3 : 0;
-		} else regmap[11] = 0;
+		} else if ((regmap[0x4c] & 128) && discharge) {
+			power_off_at = waited + discharge;
+		} else if (!power_off_at) regmap[11] = 0;
 	}
 	if ((regmap[0x4c] & 128) && reg != 0xf126 && reg != 0xf04c) bad++;
 	memcpy(regmap + (reg - 0xf000), v, len);
 	return ++operations != fail_at;
 }
 
-static void dh_delay(unsigned us) { waited += us; }
+static void dh_delay(unsigned us)
+{
+	waited += us;
+	if (power_off_at && waited >= power_off_at) {
+		regmap[11] = 0;
+		power_off_at = 0;
+	}
+}
 
 static void
 reset_bus(void)
 {
 	operations = writes = waited = bad = plays = fail_at = 0;
+	discharge = power_off_at = 0;
 	ready = 1;
 	memset(regmap, 0, sizeof(regmap));
 	regmap[1] = regmap[0x101] = 5;
@@ -91,6 +102,26 @@ int main(void)
 	reset_bus();
 	ready = 0;
 	CHECK(!dh_begin(&dev, 64) && dh_release(&dev) && !memcmp(regmap, initial, sizeof(initial)));
+	/* Real R140 entry: already enabled, direct source selected. Check
+	 * delayed power-down and the fallback that changes unchanged values. */
+	for (unsigned us = 1; us <= 18000; us += 31) {
+		reset_bus();
+		regmap[0x46] = 128;
+		regmap[0x4c] = 1;
+		regmap[0x126] = 64;
+		memcpy(initial, regmap, sizeof(initial));
+		discharge = us;
+		CHECK(dh_begin(&dev, 64));
+		bool ok = dh_release(&dev);
+		CHECK(ok == (us <= 3 * (DH_PERIOD_US / 2)));
+		CHECK(dev.stop_ack && dev.emergency == !ok);
+		if (!ok) {
+			CHECK(!regmap[0x46] && !regmap[0x126] && !((regmap[0x4c]) & 128));
+			dh_delay(DH_DRIVE_US);
+			CHECK(dh_release(&dev));
+		}
+		CHECK(!dev.count && !dev.playing && !bad && !memcmp(regmap, initial, sizeof(initial)));
+	}
 	struct dh_pcm pcm = {0};
 	int16_t block[256];
 	memset(block, 0, sizeof(block));

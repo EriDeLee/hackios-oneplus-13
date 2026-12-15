@@ -151,6 +151,24 @@ class MotionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             timing.capture(tap(), 10, "glide")
 
+    def test_menu_and_longer_switcher_hold_are_not_old_actions(self):
+        lines = ["dodge-test: begin 1", "dodge-test: action-id 16", "dodge-test: drag-stop-us 1340000",
+                 "dodge-test: down-us 1000000", "dodge-test: up-us 1990000",
+                 "dodge-test: touch-worst-us 0", "dodge-test: observed-us 2890100",
+                 "dodge-test: complete 1", "dodge: shown 1 1 5 5 990000 30000 420000 720000 1000000"]
+        a, = motion(lines, 1, "action-switcher-hold")["actions"]
+        self.assertEqual([a[k]["transfers"] for k in ("touch", "hold", "post")], [1, 1, 1])
+        with self.assertRaises(ValueError):
+            timing.capture(lines, 1, "action-switcher")
+        with self.assertRaisesRegex(ValueError, "hold"):
+            timing.capture([s.replace("1340000", "1350000") for s in lines], 1, "action-switcher-hold")
+        lines[1:3] = ["dodge-test: action-id 15"]
+        lines[3] = "dodge-test: up-us 1750000"
+        touch, = timing.capture(lines, 1, "action-icon-menu")
+        self.assertEqual(touch.up - touch.down, 750000)
+        with self.assertRaises(ValueError):
+            timing.capture(lines, 1, "action-settings")
+
     def test_contact_score_excludes_every_release_frame(self):
         lines = ["dodge-test: begin 2"]
         for i in range(8):

@@ -2542,7 +2542,7 @@ annibale_buttons_init(void)
 
     for name in ("dodge_haptic.h", "dodge_haptic.inc", "dodge_camera_probe.inc",
                  "dodge_camera_board.inc", "dodge_camera_mode.inc", "dodge_camera_receiver.inc",
-                 "dodge_camera_burst.inc"):
+                 "dodge_camera_burst.inc", "dodge_camera_rail.h"):
         shutil.copy2(repo_root / "kernel/files/bsd/dev/dodge" / name, upstream_drivers / name)
     haptic = upstream_drivers / "annibale_haptic.c"
     replace_once(haptic, "void\nannibale_haptic_init(void)\n{", """#include "dodge_haptic.inc"

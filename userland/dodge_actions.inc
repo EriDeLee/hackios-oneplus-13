@@ -22,6 +22,10 @@ action(const char *name, unsigned long long sequence, uint64_t deadline)
 		{"action-control", 12, 58982, 328, 58982, 45875, 450, 0},
 		{"action-notices", 13, 19661, 328, 19661, 49151, 450, 0},
 		{"action-dismiss", 14, 32768, 65207, 32768, 29491, 250, 0},
+		/* Let SpringBoard produce the feedback for a real icon menu.
+		 * No motion samples while stationary, no menu command selected. */
+		{"action-icon-menu", 15, 136, 582, 0, 0, 750, 0},
+		{"action-switcher-hold", 16, 32768, 65100, 32768, 41800, 340, 650},
 	};
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		if (strcmp(name, paths[i].name)) continue;
@@ -34,13 +38,14 @@ action(const char *name, unsigned long long sequence, uint64_t deadline)
 			    paths[i].ms, paths[i].hold)) return false;
 		} else {
 			uint64_t start = mach_absolute_time();
-			if (!tap(paths[i].x, paths[i].y)) return false;
+			if (!press(paths[i].x, paths[i].y, paths[i].ms)) return false;
 			uint64_t end = mach_absolute_time();
 			uint64_t us = (end - start) * tb.numer / tb.denom / 1000;
-			if (us < 70000 || us > 190000) return false;
+			unsigned requested = paths[i].ms * 1000;
+			if (us < requested || us > requested + 120000) return false;
 			note("down-us", (unsigned)(start * tb.numer / tb.denom / 1000));
 			note("up-us", (unsigned)(end * tb.numer / tb.denom / 1000));
-			note("touch-worst-us", (unsigned)(us - 70000));
+			note("touch-worst-us", (unsigned)(us - requested));
 		}
 		/* No more input. Retain the release transition without creating
 		 * another display link, or manufacturing a final transfer. */

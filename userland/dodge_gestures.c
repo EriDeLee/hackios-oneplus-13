@@ -183,14 +183,20 @@ pcm_check(void)
 }
 
 static bool
-tap(unsigned x, unsigned y)
+press(unsigned x, unsigned y, unsigned ms)
 {
 	/* Fixed destinations in the 360 x 792 point PJZ110 RAM layout. */
 	x = x * 65535u / 360u;
 	y = y * 65535u / 792u;
 	if (!send_one(ANNIBALE_TOUCH_DOWN, 0, x, y)) return false;
-	usleep(70000);
-	return send_one(ANNIBALE_TOUCH_UP, 0, x, y);
+	bool ok = usleep(ms * 1000) == 0;
+	return send_one(ANNIBALE_TOUCH_UP, 0, x, y) && ok;
+}
+
+static bool
+tap(unsigned x, unsigned y)
+{
+	return press(x, y, 70);
 }
 
 /* Independent of the 4 ms continuous stress test. These normalized paths,

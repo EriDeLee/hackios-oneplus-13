@@ -183,6 +183,13 @@ dh_next(bool first)
 }
 
 static bool
+dh_restored(struct dh_identity *tail)
+{
+	return dh_identify(tail) && dh_idle(tail) && tail->enabled == dh_hw.original_en &&
+	    tail->play == dh_hw.original_play;
+}
+
+static bool
 dh_play(uint8_t first)
 {
 	bool ok = dh_begin(&dh_hw, first);
@@ -202,8 +209,24 @@ dh_play(uint8_t first)
 	}
 	bool restored = dh_release(&dh_hw);
 	uint64_t end = now_us();
+	struct dh_identity tail = {0};
+	bool verified = restored && dh_restored(&tail);
+	if (dh_events < 32 || !verified) {
+		say("dodge: haptic stop v2 %u %u %u %#x %#x %u %u %#x %#x %u\n",
+		    dh_events + 1, (unsigned)dh_hw.stop_ack, dh_hw.stop_polls,
+		    (unsigned)dh_hw.stop_power, (unsigned)dh_hw.stop_fault, (unsigned)dh_hw.emergency,
+		    dh_hw.count, (unsigned)tail.enabled, (unsigned)tail.play, (unsigned)verified);
+	}
+	/* Never serve a second event after a failed stop. Give the supply a
+	 * cycle to settle and restore pending controls here, not at shutdown. */
+	if (!restored) {
+		dh_delay(DH_DRIVE_US);
+		bool retried = dh_release(&dh_hw);
+		say("dodge: haptic cleanup v2 %u %u %u\n", (unsigned)retried, dh_hw.count,
+		    (unsigned)(retried && dh_restored(&tail)));
+	}
 	lck_spin_lock(&stream_lock);
-	if (cycles == limit || !ok || !restored) {
+	if (cycles == limit || !ok || !verified) {
 		dh_input.peak = dh_input.fraction = dh_input.used = 0;
 		dh_rest_until = end + 60000;
 	}
@@ -214,7 +237,7 @@ dh_play(uint8_t first)
 		say("dodge: haptic burst v1 %u %u %u %u %llu %u %u %u\n",
 		    dh_mode, dh_events, cycles, (unsigned)peak, (unsigned long long)(end - began),
 		    (unsigned)ok, (unsigned)restored, dropped);
-	return ok && restored;
+	return ok && verified;
 }
 
 static void
