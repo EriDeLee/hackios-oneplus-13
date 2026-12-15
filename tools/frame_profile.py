@@ -1,11 +1,12 @@
 """Join confirmed transfers to the serial A830 diagnostic timeline. No device access."""
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+from statistics import median
 
 import gesture_timing as timing
 
@@ -206,6 +207,32 @@ class Timeline:
         return info
 
 
+def opening_stats(touches, tail, trace):
+    """Panel pulls alternate with dismissals. A first completion may already be in flight."""
+    ends = {item["end_us"] for item in tail}
+    queued = [j.queued for j in trace.jobs if j.client == COMPOSITOR]
+    pulls = []
+    for t in touches[::2]:
+        second = t.frames[1] if len(t.frames) > 1 else None
+        current = {"second_us": second - t.down if second is not None else None,
+                   "first_gap_in_tail": second in ends}
+        if trace.jobs and second is not None:
+            i = bisect_left(queued, t.down)
+            current["first_submit_us"] = (queued[i] - t.down
+                                          if i < len(queued) and queued[i] <= second else None)
+            current["busy_us"] = sum(us for _, us in trace.intersect(t.down, second))
+        pulls.append(current)
+    repeats = pulls[1:]
+    stats = {"first": pulls[0], "repeats": len(repeats),
+             "first_gap_in_tail": sum(p["first_gap_in_tail"] for p in pulls)}
+    for key in ("second_us", "first_submit_us", "busy_us"):
+        values = [p[key] for p in repeats if p.get(key) is not None]
+        stats[key] = {"count": len(values), "median": median(values) if values else None}
+        if key == "second_us":
+            stats[key]["at_least_75ms"] = sum(v >= 75000 for v in values)
+    return stats
+
+
 def profile(lines, sequence, scene):
     touches = timing.capture(lines, sequence, scene)
     trace = Timeline(lines, touches)
@@ -216,7 +243,7 @@ def profile(lines, sequence, scene):
     tail = []
     for gap, end in timing.tail_pairs(touches):
         i = bisect_right(downs, end) - 1
-        frame = {"contact": i + 1, "at_us": end - gap - downs[i], "gap_us": gap,
+        frame = {"contact": i + 1, "at_us": end - gap - downs[i], "end_us": end, "gap_us": gap,
                  "stages": None, "gpu": None}
         if row := by_end.get(end):
             clipped = timing.interval_stages(row)
@@ -227,6 +254,7 @@ def profile(lines, sequence, scene):
     first = {r["contact"]: r for r in timing.first_stages(lines, touches)}
     edges = [{"contact": i, "frame_count": len(t.frames),
               "first_us": t.frames[0] - t.down if t.frames else None,
+              "second_us": t.frames[1] - t.down if len(t.frames) > 1 else None,
               "last_us": t.up - t.frames[-1] if t.frames else None,
               "in_flight": first.get(i, {}).get("in_flight")}
              for i, t in enumerate(touches, 1)]
@@ -235,6 +263,7 @@ def profile(lines, sequence, scene):
             "between_16_17ms": sum(16000 <= v < 17000 for v in gaps),
             "tail_stages": timing.tail_stages(touches, stages, clip=True),
             "tail": tail, "edges": edges,
+            "opening": opening_stats(touches, tail, trace) if scene.startswith(("control-", "notices-")) else None,
             "gpu": trace.contact_stats(touches) if trace.jobs else None}
 
 

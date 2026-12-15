@@ -1,6 +1,6 @@
 import unittest
 
-from frame_profile import Timeline, profile
+from frame_profile import Timeline, opening_stats, profile
 from gesture_timing import Touch
 
 
@@ -29,6 +29,23 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_opening_keeps_cold_pull_and_missing_second_separate(self):
+        touches = [
+            Touch(100, 150000, (101, 120100)),
+            Touch(200000, 400000, (200010, 390000)),
+            Touch(500000, 600000, (500110, 575000)),
+            Touch(700000, 760000, (710000, 720000)),
+            Touch(800000, 900000, (810000,)),
+            Touch(910000, 990000, (911000, 925000)),
+        ]
+        tail = [{"end_us": 390000}, {"end_us": 575000}]
+        stats = opening_stats(touches, tail, Timeline([], touches))
+        self.assertEqual(stats["first"]["second_us"], 120000)
+        self.assertEqual(stats["first_gap_in_tail"], 1)
+        self.assertEqual(stats["repeats"], 2)
+        self.assertEqual(stats["second_us"], {"count": 1, "median": 75000, "at_least_75ms": 1})
+        self.assertIsNone(stats["busy_us"]["median"])
+
     def test_transfer_gates_and_partial_poster_overlap(self):
         report = profile(scene(), 7, "glide")
         self.assertNotIn("private-name", str(report))

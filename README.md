@@ -542,6 +542,12 @@ gaps, then clips GPU execution to each contact. Queue overlap is measured
 per waiting job; two jobs can wait for the same work. Do not add their
 waiting times to estimate GPU utilization.
 
+For both panels, `opening` separates the initial pull from repeats. It
+reports the second completion after touch-down, how many first gaps enter
+the slowest 1%, and, on GPU profiles, the first compositor submission and
+GPU work up to that second completion. Check coverage against `repeats`:
+missing completions are not zero-latency samples.
+
 With the GPU timeline enabled, the kernel records the confirmed slow frame's surface, seed and fence in
 `dodge: source`. `dodge: refs` gives the submission fence, surface buffer
 count, a 32-bit mask of prior uses of the same surface objects (bit 0:
