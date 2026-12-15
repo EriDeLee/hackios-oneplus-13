@@ -832,6 +832,48 @@ def bind_faces(air: Path):
     change(draw, "draw->scissor != NULL ? render->rast_scissor : render->rast,", "raster,")
 
 
+def specialize_index_range(air: Path):
+    """Preserve Metal's bounds check while reducing both unsigned index widths in parallel."""
+    reflect = air / "air_metal_reflect_vertex.inc"
+    source = reflect.read_text("utf-8")
+    start = source.index("static void\nindex_range(")
+    old = source[start:source.index("/* What a stage expects", start)]
+    if old.count("if (v == restart)") != 1 or "min <= max ? min : 0" not in old:
+        raise RuntimeError("unexpected AIR index bounds")
+    helper = Path(__file__).resolve().parents[1] / "userland/dodge_indices.h"
+    change(reflect, old, helper.read_text("utf-8") + "\n\n")
+    change(air / "air_metal_resource_private.h", "   bool software, dodge_window_server, dodge_layout_profile;",
+           """   bool software, dodge_window_server, dodge_layout_profile, dodge_poster_profile;
+   unsigned dodge_index_draws, dodge_index_16;
+   uint64_t dodge_indices, dodge_index_time, dodge_index_peak;""")
+    change(air / "air_metal.c", '   device->dodge_layout_profile = layout_trace && !strcmp(layout_trace, "1");',
+           """   device->dodge_layout_profile = layout_trace && !strcmp(layout_trace, "1");
+   const char *poster_trace = !software && getprogname() && !strcmp(getprogname(), "MercuryPosterExtension")
+      ? getenv("ANNIBALE_PASS_TIMES") : NULL;
+   device->dodge_poster_profile = poster_trace && !strcmp(poster_trace, "1");""")
+    draw = air / "air_metal_render_draw.inc"
+    change(draw, """      index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
+                  draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
+                  &max_index);""", r"""      bool sample_indices = device->dodge_poster_profile && draw->vertex_count >= 4096;
+      uint64_t start_indices = sample_indices ? device_us() : 0;
+      dodge_index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
+                        draw->index_buffer_offset, draw->vertex_count, index_size, &min_index, &max_index);
+      if (sample_indices) {
+         uint64_t elapsed = device_us() - start_indices;
+         device->dodge_index_16 += index_size == 2;
+         device->dodge_indices += draw->vertex_count;
+         device->dodge_index_time += elapsed;
+         device->dodge_index_peak = MAX2(device->dodge_index_peak, elapsed);
+         if (++device->dodge_index_draws == 512) {
+            printf("dodge: AIR mesh 512 u16 %u indices %llu total %llu peak %llu us\n",
+                   device->dodge_index_16, (unsigned long long)device->dodge_indices,
+                   (unsigned long long)device->dodge_index_time, (unsigned long long)device->dodge_index_peak);
+            device->dodge_index_draws = device->dodge_index_16 = 0;
+            device->dodge_indices = device->dodge_index_time = device->dodge_index_peak = 0;
+         }
+      }""")
+
+
 def patch_air(air: Path):
     bind_faces(air)
     lower_fragment_angles(air)
@@ -945,6 +987,7 @@ dodge_release_constants(const struct rwa_bound *bound)
     bind_used_colors(air)
     patch_dodge_access.patch(air, change)
     patch_dodge_bindings.patch(air, change)
+    specialize_index_range(air)
 
 
 def track_tile_inputs(fd: Path):
