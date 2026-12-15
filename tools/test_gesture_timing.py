@@ -1,11 +1,34 @@
 import unittest
 
 from gesture_timing import (
-    Touch, capture, first_stages, interval_stages, join_snapshots, meets_110, slow_frames, summary, tail_stages,
+    Touch, capture, first_stages, interval_stages, join_snapshots, meets_110, panel_stages, slow_frames, summary,
+    tail_stages,
 )
 
 
 class TimingTests(unittest.TestCase):
+    def test_panel_repeats_keep_empty_contacts_and_exclude_in_flight_from_latency(self):
+        touches = [Touch(t, t + 100000, (t + 10000, t + 30000)) for t in range(100000, 900000, 100000)]
+        touches[4] = Touch(500000, 600000, ())
+        lines = [
+            "dodge: stages 1 99000 101000 102000 103000 104000 110000 105000",
+            "dodge: stages 5 290000 299000 301000 302000 304000 310000 305000",
+            "dodge: stages 7 390000 407000 407100 407200 408000 410000 406000",
+            "dodge: stages 8 410000 423000 423100 423200 424000 430000 421000",
+        ]
+        first = {r["contact"]: r for r in first_stages(lines, touches)}
+        report = panel_stages("notices-eight", touches, first, slow_frames(lines, touches, 12000))
+        pull = report["repeat_pull"]
+        self.assertEqual((pull["contacts"], pull["empty"], pull["first_missing"], pull["first_in_flight"]),
+                         (3, 1, 1, 1))
+        self.assertIsNone(pull["first_wait_median_ms"])
+        self.assertEqual(pull["tail"]["captured"], 0)
+        dismiss = report["repeat_dismiss"]
+        self.assertEqual((dismiss["first_requested_during_touch"], dismiss["first_before_swap_median_ms"]), (1, 7))
+        self.assertEqual(dismiss["tail"]["before_swap_mean_ms"], 13)
+        with self.assertRaises(ValueError):
+            panel_stages("control-48", touches, first, [])
+
     def test_low_uses_slowest_durations_not_percentiles_or_average_rates(self):
         times = tuple(range(0, 1_000_000, 10_000)) + (1_010_000, 1_110_000)
         result = summary([Touch(0, 1_110_000, times)])

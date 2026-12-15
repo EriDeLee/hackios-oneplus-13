@@ -348,6 +348,37 @@ def tail_stages(touches, rows, *, clip=False):
     return result
 
 
+def panel_stages(scene, touches, leading, rows):
+    """Separate each direction's first trial from repeats, keeping the original contact IDs.
+
+    A transfer already in flight can finish just after touch-down. It
+    counts toward observed FPS but cannot date the panel's response.
+    """
+    if scene not in ("control-48", "notices-48", "control-eight", "notices-eight") or len(touches) != SCENES[scene]:
+        raise ValueError("expected a complete alternating panel run")
+    rows = tuple(rows)  # slow_frames also supplies a one-pass iterator.
+    report = {}
+    for start, name in ((0, "pull"), (1, "dismiss")):
+        for first, indices in ((True, [start]), (False, range(start + 2, len(touches), 2))):
+            group = [touches[i] for i in indices]
+            recorded = [leading[i + 1] for i in indices if i + 1 in leading]
+            fresh = [r for r in recorded if not r["in_flight"]]
+            measured = summary(group)
+            report[("first_" if first else "repeat_") + name] = {
+                "contacts": len(group), "empty": measured["empty"],
+                "contact_fps": measured["contact_fps"], "low_1_fps": measured["low_1_fps"],
+                "first_missing": len(group) - measured["empty"] - len(recorded),
+                "first_in_flight": len(recorded) - len(fresh),
+                "first_requested_during_touch": len(fresh),
+                "first_wait_median_ms": round(statistics.median(r["wait_us"] for r in fresh) / 1000, 3)
+                if fresh else None,
+                "first_before_swap_median_ms": round(statistics.median(r["before_swap_us"] for r in fresh) / 1000, 3)
+                if fresh else None,
+                "tail": tail_stages(group, rows, clip=True),
+            }
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -376,5 +407,8 @@ if __name__ == "__main__":
         print("stage coverage >=12 ms", len(rows), "of", sum(g >= 12000 for t in sample for g in t.gaps()))
         print("slowest 1% stages", tail_stages(sample, rows))
         print("slowest 1% inside interval", tail_stages(sample, rows, clip=True))
+        if args.scene.startswith(("control-", "notices-")):
+            for label, values in panel_stages(args.scene, sample, leading, rows).items():
+                print(label, values)
         for row in rows:
             print(row)
