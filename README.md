@@ -1531,7 +1531,7 @@ The original fast path recognized only an empty channel list. The
 [scan policy](kernel/files/bsd/dev/dodge/dodge_scan.h) now checks coverage
 against the current enabled band, so duplicate or missing channels cannot
 turn a subset into a full sweep. A first populated list can defer radar and
-listen-only 5 GHz channels to the next refresh. If the fast pass finds no
+listen-only 5 GHz channels until after the first response. If the fast pass finds no
 recent 5 GHz results while disconnected, it covers the deferred channels
 before reporting completion. The radio keeps its normal passive dwell.
 
@@ -1558,6 +1558,19 @@ driver abort after 142–160 ms. Firmware also reported a failed country
 update on each of those boots. An initial full-band 2.4 GHz list can
 now retry once after an early abort while disconnected, using the
 currently enabled channels. A pending connection request takes priority.
+
+R120 ([kernel #100](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49462067369))
+retried after 149 ms and completed the first 2.4 GHz request in 988 ms.
+That pass received no frames. A subsequent refresh saw one 2.4 GHz
+access point. The three 5 GHz requests took 291, 1,986 and 277 ms.
+
+The next revision uses the stock active dwell for the single cold retry
+if the interrupted pass heard nothing on 2.4 GHz. After a populated
+5 GHz fast list the same station worker can finish the deferred channels
+while disconnected. It checks for other work before starting and during
+the scan. `Peach list remainder result` reports this time separately.
+The next request can publish the additional observations. The first list
+stays stable while Settings reads it, with one completion per request.
 
 ### Battery on the RAM profile
 
