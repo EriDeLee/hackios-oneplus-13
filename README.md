@@ -559,6 +559,20 @@ The diagnostic GPU pass profile logs `dodge: Metal memory queries` in the
 compositor. Compare the frequency of those queries, allocation peaks and
 frame times on the same UI workload before attributing a speedup.
 
+When the idle buffer budget falls to zero, a [retired target](kernel/files/iokit/Kernel/DodgeRetiredTarget.inc)
+can go directly from the compositor's pending list to a new handle.
+This requires the same client, size and flags, driver-owned backing, and
+completion of the original global fence. A pending or imported buffer
+never qualifies. `dodge: retired targets` distinguishes checks from uses.
+
+With `gpu_log=1`, each slow compositor allocation of at least 8 MiB taking
+at least 1 ms gets a slot in a 256-entry ring. `dodge: scratch` records the
+first submission using it. For multiple such allocations in a submission
+the trace keeps the longest duration, the total count and overwritten
+count. `frame_profile.py` joins the record by fence to the actual source,
+and clips the overlap to the part of the frame before the display request.
+An overlap alone does not establish that the allocation blocked that frame.
+
 For a local JSON report of the actual slowest 1% and contact edges, use
 `python tools/frame_profile.py FIRST_LOG notices-48 SEQUENCE --next SECOND_LOG`.
 The [profiler](tools/frame_profile.py) works on timing-only captures too.
