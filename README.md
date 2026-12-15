@@ -1523,6 +1523,26 @@ On R42 the open network returned a DHCP offer and acknowledgment.
 iOS opened the captive portal in WebSheet. Internet access after login
 and successful enterprise authentication still need verification.
 
+#### Peach split-band lists
+
+R38 and R42 show Settings asking for the 11 enabled 2.4 GHz channels and
+then all 24 enabled 5 GHz channels. The 24-channel request took 1.97–1.99 s.
+The original fast path recognized only an empty channel list. The
+[scan policy](kernel/files/bsd/dev/dodge/dodge_scan.h) now checks coverage
+against the current enabled band, so duplicate or missing channels cannot
+turn a subset into a full sweep. A first populated list can defer radar and
+listen-only 5 GHz channels to the next refresh. If the fast pass finds no
+recent 5 GHz results while disconnected, it covers the deferred channels
+before reporting completion. The radio keeps its normal passive dwell.
+
+`dodge: Peach list eligible` reports selected and deferred counts. A
+fallback is a second firmware pass within the original request. Compare
+the total `a scan for the kernel` time, not just the first pass. The
+`Peach association work` duration ends before native enterprise login.
+`802.1X wait ended` distinguishes a leave, replacement, power change,
+lost link, timeout and native result. A native result still requires
+successful authorization and DHCP.
+
 ### Battery on the RAM profile
 
 For `.402` put the 54 `adsp` and `adsp_dtb` files (`.mdt` and `.bNN`)
