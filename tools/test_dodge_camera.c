@@ -2,9 +2,27 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../kernel/files/bsd/dev/dodge/dodge_camera_probe.inc"
+#include "../kernel/files/bsd/dev/dodge/dodge_camera_burst.inc"
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 #define BIT(x) (1u << (x))
+
+static unsigned elapsed, access_count, refused, stop_count, stream;
+static bool dc_burst_get(uint16_t reg, uint8_t *out)
+{
+	if (reg != 5 && reg != 0x100) __builtin_trap();
+	*out = reg == 0x100 ? (uint8_t)stream : stream ? (uint8_t)(elapsed / 41667) : 255;
+	return ++access_count != refused;
+}
+static bool dc_burst_set(uint16_t reg, uint8_t value)
+{
+	static const uint16_t off[] = { 0x3160, 0x3161, 0x0100 };
+	if (!value && reg != off[stop_count++ % 3]) __builtin_trap();
+	if (value && (reg != 0x100 || value != 1 || stream)) __builtin_trap();
+	if (reg == 0x100) stream = value;
+	return ++access_count != refused;
+}
+static void dc_burst_wait(unsigned us) { elapsed += us; }
 
 enum fault {
 	GOOD, OTHER_ID, DEAD_CCI, OLD_IRQ, OLD_DATA, Q0_BUSY, Q1_BUSY, BAD_TIMING,
@@ -113,6 +131,16 @@ run(struct fake *f, struct dodge_cam_result *r)
 int
 main(void)
 {
+	for (refused = 0; refused <= 21; ++refused) {
+		elapsed = access_count = stop_count = stream = 0;
+		struct dc_burst_result s = {0};
+		bool ok = dc_burst_run(&s);
+		CHECK(!stream && elapsed <= 244000);
+		if (refused == 1 || refused == 2) CHECK(!s.attempted && !stop_count);
+		else CHECK(s.attempted && s.stopped && stop_count == (refused >= 17 && refused <= 20 ? 6u : 3u));
+		CHECK(ok == (!refused || (refused >= 17 && refused <= 20)));
+		if (ok) CHECK(s.active && s.samples == 12 && s.changes == 3 && s.before == 255 && s.after == 255);
+	}
 	static const unsigned down[] = { DCAM_RESET_HIGH, DCAM_MCLK, DCAM_VIO, DCAM_VDIG,
 	    DCAM_VAF, DCAM_CUSTOM1, DCAM_VANA, DCAM_CUSTOM2, DCAM_PINS };
 	static const enum dodge_cam_status expected[] = {

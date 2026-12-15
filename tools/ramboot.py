@@ -83,6 +83,10 @@ BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
 BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9}
+HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
+CAMERA_BURST = {"supplies": 1, "sensor": 2}
+HAPTIC_MARKERS = (b"dodge: haptic PMIH010X v1 ", b"dodge: haptic PCM ready ",
+                  b"dodge: haptic burst v1 ", b"dodge: haptic exit v1 ")
 PERF_MARKERS = (b"dodge: performance trial ", b"dodge: placement v1 ", b"dodge: foreground v1 ",
                 b"dodge: poster admission ", b"dodge: GMU AB v1 ", b"dodge: activity v1 ", b"dodge: bus v1 ",
                 b"dodge: GBIF v1 ")
@@ -129,7 +133,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False,
                     gesture_test: bool = False, gesture_timing: bool = False, motion_profile: bool = False,
                     camera_mode_check: bool = False,
-                    camera_receiver_check: bool = False, perf_trial: str | None = None) -> str:
+                    camera_receiver_check: bool = False, perf_trial: str | None = None,
+                    haptic: str | None = None, camera_burst: str | None = None) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -140,6 +145,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         raise ValueError("--direct-display requires --adaptive-refresh")
     if speakers and not battery_dsp:
         raise ValueError("--speakers requires the shared --battery-dsp transport")
+    if haptic is not None and (haptic not in HAPTIC_MODES or not battery_dsp or perf_trial):
+        raise ValueError("haptic trial requires battery telemetry and an isolated board profile")
     if gesture_test and not direct_display:
         raise ValueError("--gesture-test requires the native direct display test profile")
     if (gesture_timing or motion_profile) and not gesture_test:
@@ -147,6 +154,10 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     if perf_trial is not None and (perf_trial not in PERF_TRIALS or not battery_dsp or
                                    not (gesture_timing or motion_profile) or gpu_mhz != 1100):
         raise ValueError("performance trial requires --battery-dsp, gesture timing and --gpu-max-mhz 1100")
+    if camera_burst is not None and (camera_burst not in CAMERA_BURST or not battery_dsp or perf_trial or
+                                     haptic not in (None, "identify")):
+        raise ValueError("camera burst requires battery telemetry without a drive or performance trial")
+    camera_receiver_check = camera_receiver_check or bool(camera_burst)
     camera_mode_check = camera_mode_check or camera_receiver_check
     if (radio_mac is not None or camera_id or camera_mode_check or battery_dsp or boot_utc is not None) and (
             window != EXTENDED_WINDOW or not display_buffering):
@@ -190,6 +201,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += " dodge_camera_mode=7"
         if camera_receiver_check:
             cmdline += " dodge_camera_rx=1"
+        if camera_burst:
+            cmdline += f" dodge_burst={CAMERA_BURST[camera_burst]}"
         if radio_mac is not None:
             if not re.fullmatch(r"(?i)[0-9a-f][26ae](?::[0-9a-f]{2}){5}", radio_mac):
                 raise ValueError("Wi-Fi requires a locally administered unicast address")
@@ -198,6 +211,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
             cmdline += " " + BATTERY_ARGS
         if speakers:
             cmdline += " dodge_sound=1"
+        if haptic:
+            cmdline += f" dodge_haptic={HAPTIC_MODES[haptic]}"
         if boot_utc is not None:
             if not 1700000000 <= boot_utc < 4102444800:
                 raise ValueError("--boot-utc requires Unix seconds in the supported RTC range")
@@ -420,8 +435,19 @@ def encode_xnup_payload(
             if DOUBLE_BUFFER_MARKER not in kernel:
                 raise ValueError("kernel lacks OnePlus 13 display buffering support")
     helper = root_apfs_path.read_bytes()
+    haptics = [a for a in args if a.partition("=")[0] == "dodge_haptic"]
+    if haptics and (len(haptics) != 1 or haptics[0] not in {f"dodge_haptic={v}" for v in HAPTIC_MODES.values()} or trials or
+                    window != EXTENDED_WINDOW or "batt_dsp=4" not in args or
+                    any(a.partition("=")[0] in ("hv_haptic", "haptic", "haptic_amp", "haptic_vmax_mv") for a in args) or
+                    not all(marker in kernel for marker in HAPTIC_MARKERS)):
+        raise ValueError("haptic trial needs its PJZ110 kernel, battery telemetry and isolated profile")
     if trials == ["dodge_perf=9"] and b"dodge-draw-slots-v1" not in helper:
         raise ValueError("draw-slots requires the matching Metal helper")
+    burst = [a for a in args if a.partition("=")[0] == "dodge_burst"]
+    if burst and (len(burst) != 1 or burst[0] not in {f"dodge_burst={v}" for v in CAMERA_BURST.values()} or
+                  trials or haptics not in ([], ["dodge_haptic=1"]) or "batt_dsp=4" not in args or
+                  "dodge_camera_rx=1" not in args or b"dodge: sensor burst v1 " not in kernel):
+        raise ValueError("camera burst requires the .402 receiver, telemetry and compatible kernel")
     if any(a.startswith("dodge_camera_rx=") for a in args) and (
             "dodge_camera_rx=1" not in args or "dodge_camera_mode=7" not in args or
             b"dodge: camera receiver verified " not in kernel):
@@ -757,10 +783,14 @@ def main() -> int:
                             help="Identify the main sensor, program .402 mode 7 in standby and check timing")
         parser.add_argument("--camera-receiver-check", action="store_true",
                             help="Also check idle CSID/IFE-lite0 versions with the main sensor in standby")
+        parser.add_argument("--camera-burst", choices=CAMERA_BURST,
+                            help="Probe PHY5 supplies or check a bounded mode-7 sensor start and stop")
         parser.add_argument("--battery-dsp", action="store_true",
                             help="Read battery state with the .402 ADSP on md0; cold reboot after return")
         parser.add_argument("--boot-utc", type=int, help="Expected UTC at XNU startup in Unix seconds")
         parser.add_argument("--speakers", action="store_true", help="Use the shared .402 DSP and AW88230 pair")
+        parser.add_argument("--haptic", choices=HAPTIC_MODES,
+                            help="PMIH010X: read only, one two-period pulse, or bounded iOS actuator events")
         parser.add_argument("--gesture-test", action="store_true", help="Enable the finite test job in a RAM-only helper")
         parser.add_argument("--gesture-timing", action="store_true",
                             help="Time confirmed transfers during a direct-display gesture test")
@@ -782,7 +812,7 @@ def main() -> int:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
              args.radio_mac is not None or args.camera_id or args.camera_mode_check or args.camera_receiver_check or
-             args.battery_dsp or args.speakers or args.perf_trial or
+             args.battery_dsp or args.speakers or args.perf_trial or args.haptic or args.camera_burst or
              args.gesture_test or args.gesture_timing or args.motion_profile or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
@@ -802,6 +832,7 @@ def main() -> int:
                 adaptive_refresh=args.adaptive_refresh, direct_display=args.direct_display,
                 radio_mac=args.radio_mac, camera_id=args.camera_id, camera_mode_check=args.camera_mode_check,
                 camera_receiver_check=args.camera_receiver_check,
+                haptic=args.haptic, camera_burst=args.camera_burst,
                 battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
                 gesture_timing=args.gesture_timing, motion_profile=args.motion_profile, perf_trial=args.perf_trial,
             )

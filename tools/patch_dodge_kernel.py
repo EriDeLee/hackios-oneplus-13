@@ -2009,6 +2009,7 @@ annibale_audio_init(void)
 \t\t}
 \t\tannibale_outbox_init();
 \t\tannibale_camera_init();
+\t\tannibale_haptic_init();
 \t\tmhi_pcie_init();
 \t\treturn;
 \t}
@@ -2539,8 +2540,27 @@ annibale_buttons_init(void)
 \t\t}""",
     )
 
-    for name in ("dodge_camera_probe.inc", "dodge_camera_board.inc", "dodge_camera_mode.inc", "dodge_camera_receiver.inc"):
+    for name in ("dodge_haptic.h", "dodge_haptic.inc", "dodge_camera_probe.inc",
+                 "dodge_camera_board.inc", "dodge_camera_mode.inc", "dodge_camera_receiver.inc",
+                 "dodge_camera_burst.inc"):
         shutil.copy2(repo_root / "kernel/files/bsd/dev/dodge" / name, upstream_drivers / name)
+    haptic = upstream_drivers / "annibale_haptic.c"
+    replace_once(haptic, "void\nannibale_haptic_init(void)\n{", """#include "dodge_haptic.inc"
+
+void
+annibale_haptic_init(void)
+{
+\tif (platform_is_dodge()) {
+\t\tdh_init();
+\t\treturn;
+\t}""")
+    replace_once(haptic, "void\nannibale_haptic_quiesce(void)\n{", """void
+annibale_haptic_quiesce(void)
+{
+\tif (dh_mode) {
+\t\tdh_quiesce();
+\t\treturn;
+\t}""")
     replace_once(upstream_drivers / "annibale_camera.c",
                  "void\nannibale_camera_init(void)\n{\n\tstatic bool initialized = false;",
                  """#include "dodge_camera_board.inc"

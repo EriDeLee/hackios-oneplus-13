@@ -172,8 +172,13 @@ def main_standby_program(data: bytes) -> bytes:
     mode, = [m for m in sensor.previews() if m["mode"] == 7]
     stream, = mode["streams"]
     require((stream["width"], stream["height"], mode["phy"], mode["lanes"], mode["fps"],
-             mode["line_length"], mode["frame_length"]) == (1984, 1488, "C-PHY", 3, 24, 14976, 2380),
+              mode["line_length"], mode["frame_length"]) == (1984, 1488, "C-PHY", 3, 24, 14976, 2380),
             "unexpected .402 preview timing")
+    transitions = [(s["address"], s["values"], s["op"], s["address_bytes"], s["data_bytes"], s["delay_us"])
+                   for s in sensor.start + sensor.stop]
+    require(len(sensor.start) == 1 and transitions == [
+        (addr, (value,), 0, 2, 1, 0) for addr, value in ((0x100, 1), (0x3160, 0), (0x3161, 0), (0x100, 0))
+    ], "unexpected .402 sensor stream transitions")
     # Preserve sequential bursts, including the 388-byte block. Every
     # transaction carries its own 16-bit big-endian start and byte count.
     out = bytearray()

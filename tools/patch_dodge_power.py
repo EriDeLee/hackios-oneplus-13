@@ -33,6 +33,11 @@ def patch_power(kdir: Path, source: Path) -> None:
     change(driver, "#include <sys/hakios.input.h>", "#include <sys/annibale_input.h>")
     change(driver, "struct hakios_battery_state b", "struct annibale_battery_state b")
     change(driver, "hakios_battery_report(&b);", "annibale_battery_report(&b);")
+    valid = "good = good && op13_bc_sample_valid(capacity, present, status, volt, (int32_t)curr, (int32_t)temp, usb);"
+    change(driver, valid, valid + """
+\t\textern void dodge_haptic_supply(bool ready);
+\t\tdodge_haptic_supply(good && usb && capacity >= 4200 && volt >= 3400000 &&
+\t\t    (int32_t)temp > 0 && (int32_t)temp < 4000);""")
     change(driver, " if (offset + size > SMEM_SIZE) {",
            " if (!smem || offset > SMEM_SIZE || size > SMEM_SIZE - offset) {")
     change(driver, " need(&aoss);\n need(&ipcc);",

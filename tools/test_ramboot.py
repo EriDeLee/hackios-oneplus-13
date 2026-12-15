@@ -192,6 +192,26 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "speaker profile missing"):
             self.build("adaptive-display", 16, "--battery-dsp", "--speakers")
 
+    def test_haptics_require_the_power_bridge_and_exact_oneplus_profile(self):
+        markers = [ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
+                   b"GPU recovery completed; submissions resumed", ramboot.DOUBLE_BUFFER_MARKER,
+                   ramboot.EXTENDED_MARKER, ramboot.BATTERY_MARKER]
+        self.kernel.write_bytes(b"\0".join(markers))
+        with self.assertRaisesRegex(ValueError, "haptic"):
+            self.build("adaptive-display", 16, "--haptic", "pulse")
+        args = ("adaptive-display", 16, "--battery-dsp")
+        with self.assertRaisesRegex(ValueError, "haptic"):
+            self.build(*args, "--haptic", "ios")
+        self.kernel.write_bytes(b"\0".join([*markers, *ramboot.HAPTIC_MARKERS]))
+        self.assertNotIn(b"dodge_haptic=", self.build(*args)[b"cmdline"])
+        for n, key in enumerate(("identify", "pulse", "ios"), 1):
+            cmd = self.build(*args, "--haptic", key)[b"cmdline"][:-1].decode()
+            self.assertIn(f"dodge_haptic={n}", cmd.split())
+        for bad in (cmd.replace("dodge_haptic=3", "dodge_haptic=4"), cmd.replace(ramboot.BATTERY_ARGS, ""),
+                    cmd + " haptic_amp=1", cmd + " hv_haptic=4", cmd + " haptic_vmax_mv=6000"):
+            with self.assertRaisesRegex(ValueError, "haptic"):
+                ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
+
     def test_camera_program_needs_a_matching_kernel_helper_and_ram_boot(self):
         self.kernel.write_bytes(b"\0".join((ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
                                           ramboot.DOUBLE_BUFFER_MARKER, b"dodge: no memory for signature blob",
@@ -217,7 +237,19 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertIn("dodge_camera_id=1 dodge_camera_mode=7 dodge_camera_rx=1", rx)
         with self.assertRaisesRegex(ValueError, "receiver kernel"):
             ramboot.encode_xnup_payload(self.kernel, self.root, rx.replace("dodge_camera_mode=7", ""),
-                                       memsize_hex="400000000")
+                                        memsize_hex="400000000")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0" + ramboot.BATTERY_MARKER)
+        with self.assertRaisesRegex(ValueError, "camera burst"):
+            self.build(*args, "--battery-dsp", "--camera-burst", "sensor")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: sensor burst v1 ")
+        for n, mode in enumerate(("supplies", "sensor"), 1):
+            cmd = self.build(*args, "--battery-dsp", "--camera-burst", mode)[b"cmdline"][:-1].decode()
+            self.assertIn("dodge_camera_id=1 dodge_camera_mode=7 dodge_camera_rx=1 dodge_burst=" + str(n), cmd)
+        for bad in (cmd.replace("dodge_burst=2", "dodge_burst=3"), cmd.replace("dodge_camera_rx=1", "")):
+            with self.assertRaisesRegex(ValueError, "camera burst"):
+                ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
+        with self.assertRaisesRegex(ValueError, "camera burst"):
+            self.build(*args, "--battery-dsp", "--camera-burst", "sensor", "--haptic", "pulse")
 
     def test_frame_source_protection_and_gpu_ceiling_are_independent(self):
         markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",
