@@ -1543,6 +1543,22 @@ the total `a scan for the kernel` time, not just the first pass. The
 lost link, timeout and native result. A native result still requires
 successful authorization and DHCP.
 
+On R119 ([kernel #99](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49456769934)),
+the first 5 GHz request visited 9 of 24 channels in 280 ms and reported
+4 access points. The next visited all 24 in 1,978 ms and the third used
+9 fresh visits in 281 ms. Both reported 9 access points across the cache.
+This speeds up the first list and warm refreshes; a full sweep still
+takes about two seconds. Times are driver request durations, not tap-to-UI
+latencies. Settings opened the Wi-Fi and Bluetooth panes. While Bluetooth
+discovery animated, USB showed the previous idle frame; the last frame
+on loader return confirmed the Bluetooth pane.
+
+On R34, R35, R38, R42 and R119 the first 2.4 GHz sweep ended with a
+driver abort after 142–160 ms. Firmware also reported a failed country
+update on each of those boots. An initial full-band 2.4 GHz list can
+now retry once after an early abort while disconnected, using the
+currently enabled channels. A pending connection request takes priority.
+
 ### Battery on the RAM profile
 
 For `.402` put the 54 `adsp` and `adsp_dtb` files (`.mdt` and `.bNN`)
