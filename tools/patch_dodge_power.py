@@ -92,6 +92,7 @@ dodge_dsp_retained(void)
 
 extern bool AnnibaleBatteryStart(void);
 extern bool AnnibaleSMCStart(void);
+#include "../adreno8/dodge_perf.h"
 void
 batt_dsp_adsp_init(void)
 {
@@ -100,7 +101,8 @@ batt_dsp_adsp_init(void)
  if (!platform_is_dodge() || !PE_parse_boot_argn("batt_dsp", &requested, sizeof(requested)) ||
      requested != 4 || mode != 0 || option("battery") || option("ufs") || option("adsp") ||
      !PE_parse_boot_argn("bootcpu", &cpu, sizeof(cpu)) || cpu != 5 ||
-     !PE_parse_boot_argn("cpus", &count, sizeof(count)) || count != 4 ||
+     !PE_parse_boot_argn("cpus", &count, sizeof(count)) ||
+     (count != 4 && !(count == 7 && dodge_perf_trial() == DODGE_SEVEN)) ||
      option("adreno8") != 23 || option("adreno8_keep") != 1 || option("adreno8_return") ||
      option("metal") != 1 || option("batt_dsp_wait") < 10 || option("batt_dsp_wait") > 60) return;
  uint64_t n = 0;
@@ -119,6 +121,7 @@ batt_dsp_adsp_init(void)
  }
  thread_deallocate(th);
  printf("dodge: .402 ADSP PMIC reader started\n");
+ if (count == 7) printf("dodge: seven-core PMIC reader v1\n");
 }
 '''
     driver.write_text(text, encoding="utf8", newline="\n")

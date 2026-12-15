@@ -26,7 +26,7 @@ static const uint32_t dc_link_rcg[] = { DC_TIMER5, CAMCC_IFE_LITE_CMD_RCGR, CAMC
 static const uint32_t dc_link_cbcr[] = { DC_TIMER5_GATE, DC_PHY5_GATE, CAMCC_IFE_LITE_CPHY_RX_CBCR };
 struct dc_link {
 	vm_offset_t phy;
-	uint32_t cmd[3], cfg[3], branch[3], irq, top_mask, level;
+	uint32_t cmd[3], cfg[3], branch[3], irq, top_mask, level, cold0, cold1;
 	unsigned roots, gates, step;
 	bool pll, crm, phy_owned, csid;
 };
@@ -123,8 +123,12 @@ dc_link_down(struct dc_link *l)
 		csid_wr(CAM980_RX_CFG0, 0);
 		csid_wr(CAM980_RX_CFG1, 0);
 		if (!cam_native_reset(true)) return false;
+		csid_wr(CAM980_RX_CFG0, l->cold0);
+		csid_wr(CAM980_RX_CFG1, l->cold1);
 		csid_wr(CAM980_TOP_MASK, l->top_mask);
-		if (reg_rd(csid_lite_base, CAM980_RX_CFG0) || reg_rd(csid_lite_base, CAM980_RX_CFG1) ||
+		if (reg_rd(csid_lite_base, CAM980_RX_CFG0) != l->cold0 ||
+		    reg_rd(csid_lite_base, CAM980_RX_CFG1) != l->cold1 || reg_rd(csid_lite_base, 0x208) ||
+		    reg_rd(csid_lite_base, CAM980_RX_MASK) ||
 		    reg_rd(csid_lite_base, CAM980_TOP_MASK) != l->top_mask || !cam_native_idle()) return false;
 		l->csid = false;
 	}
@@ -178,9 +182,39 @@ dc_packet_state(void)
 }
 
 static bool
+dc_csi_cold(struct dc_link *l, bool initial)
+{
+	uint32_t a = reg_rd(csid_lite_base, CAM980_RX_CFG0), b = reg_rd(csid_lite_base, CAM980_RX_CFG1);
+	uint32_t cap = reg_rd(csid_lite_base, 0x208);
+	uint32_t top = reg_rd(csid_lite_base, CAM980_TOP_MASK), rx = reg_rd(csid_lite_base, CAM980_RX_MASK);
+	uint32_t masks = top | rx | reg_rd(csid_lite_base, CAM980_BUF_MASK) |
+	    reg_rd(csid_lite_base, CAM980_PATH_MASK);
+	struct dc_packet snap = dc_packet_state();
+	bool idle = cam_native_idle();
+	printf("dodge: CSI cold v2 %u %u %#x %#x %#x %#x %#x %#x %u %#x %#x %#x %#x\n",
+	    (unsigned)initial, (unsigned)idle, a, b, cap, top, rx, masks, snap.count,
+	    snap.header, snap.ecc, snap.crc, snap.rx);
+	if (initial) {
+		printf("dodge: CSI RT gates %#x %#x cfg %#x votes %#x %#x %#x ack %#x irq %#x\n",
+		    reg_rd(camcc_base, CAMCC_CAMNOC_AXI_RT_CBCR), reg_rd(camcc_base, CAMCC_CAMNOC_RT_IFE_LITE_CBCR),
+		    reg_rd(camcc_base, CAMCC_CAMNOC_AXI_RT_CFG_RCGR), reg_rd(cam_crm_base, CAM_CRM_RT_SW),
+		    reg_rd(cam_crm_base, CAM_CRM_RT_SW + 4), reg_rd(cam_crm_base, CAM_CRM_RT_SW + 8),
+		    reg_rd(cam_crm_base, CAM_CRM_RT_IRQ), reg_rd(cam_crm_base, CAM_CRM_RT_IRQ + 8));
+	}
+	if (!idle || !dc_csi_unrouted(a, b, cap, masks, &snap)) return false;
+	if (initial) {
+		l->cold0 = a;
+		l->cold1 = b;
+		l->top_mask = top;
+	}
+	return a == l->cold0 && b == l->cold1 && top == l->top_mask;
+}
+
+static bool
 dc_link_packets(struct dc_link *l, const uint8_t *p, struct dc_burst_result *s)
 {
 	l->step = 14;
+	if (!dc_csi_cold(l, true)) return false;
 	reg_wr(l->phy, 0x1014, 0x2a);
 	reg_wr(l->phy, 0x1084, 0);
 	reg_wr(l->phy, 0x108c, 0x0e);
@@ -195,23 +229,29 @@ dc_link_packets(struct dc_link *l, const uint8_t *p, struct dc_burst_result *s)
 	delay_for_interval(100, NSEC_PER_USEC);
 	reg_wr(l->phy, 0x1000, 0x0e);
 	delay_for_interval(3048, NSEC_PER_USEC);
-	if (reg_rd(l->phy, 0x1014) != 0x2a || reg_rd(l->phy, 0x1000) != 0x0e ||
-	    !cam_native_idle() || reg_rd(csid_lite_base, CAM980_RX_CFG0) ||
-	    reg_rd(csid_lite_base, CAM980_RX_CFG1)) return false;
+	uint32_t lanes = reg_rd(l->phy, 0x1014), reset = reg_rd(l->phy, 0x1000);
+	printf("dodge: PHY5 programmed %#x reset %#x trio %#x %#x %#x\n", lanes, reset,
+	    reg_rd(l->phy, 0x358), reg_rd(l->phy, 0x758), reg_rd(l->phy, 0xb58));
+	if (lanes != 0x2a || reset != 0x0e || !dc_csi_cold(l, false)) return false;
 	l->step = 15;
-	l->top_mask = reg_rd(csid_lite_base, CAM980_TOP_MASK);
-	if (l->top_mask || reg_rd(csid_lite_base, CAM980_RX_MASK)) return false;
+	/* Like cam_ife_csid_ver2_internal_reset, cut off the input *before*
+	 * software reset, only once both samples agree on idle ownership. */
 	l->csid = true;
-	if (!cam_native_reset(true)) return false;
+	if (!cam_native_reset(true)) {
+		printf("dodge: CSI reset failed %#x\n", cam_capture.reset_status);
+		return false;
+	}
+	if (!cam_native_idle()) return false;
 	l->step = 16;
 	csid_wr(CAM980_RX_CLEAR, UINT32_MAX);
 	csid_wr(CAM980_IRQ_COMMAND, 1);
 	csid_wr(CAM980_RX_CFG0, DC_CSI_RX0);
 	csid_wr(CAM980_RX_CFG1, DC_CSI_RX1);
 	csid_wr(0x208, DC_CSI_CAPTURE);
-	if (reg_rd(csid_lite_base, CAM980_RX_CFG0) != DC_CSI_RX0 ||
-	    reg_rd(csid_lite_base, CAM980_RX_CFG1) != DC_CSI_RX1 ||
-	    reg_rd(csid_lite_base, 0x208) != DC_CSI_CAPTURE || !cam_native_idle()) return false;
+	uint32_t a = reg_rd(csid_lite_base, CAM980_RX_CFG0), b = reg_rd(csid_lite_base, CAM980_RX_CFG1);
+	uint32_t cap = reg_rd(csid_lite_base, 0x208);
+	printf("dodge: CSI configured %#x %#x capture %#x\n", a, b, cap);
+	if (a != DC_CSI_RX0 || b != DC_CSI_RX1 || cap != DC_CSI_CAPTURE || !cam_native_idle()) return false;
 	l->step = 17;
 	struct dc_packet before = dc_packet_state();
 	printf("dodge: CSI baseline %u %#x %#x %#x %#x\n", before.count, before.header,
@@ -219,6 +259,9 @@ dc_link_packets(struct dc_link *l, const uint8_t *p, struct dc_burst_result *s)
 	if (before.count || before.header || before.crc || before.ecc || before.rx == UINT32_MAX) return false;
 	bool sensor = dc_burst_run(s);
 	struct dc_packet after = dc_packet_state();
+	printf("dodge: CSI detail v1 cphy %#x unmapped %#x footer %#x trio %#x %#x %#x\n",
+	    reg_rd(csid_lite_base, 0x22c), reg_rd(csid_lite_base, 0x210), reg_rd(csid_lite_base, 0x228),
+	    reg_rd(l->phy, 0x358), reg_rd(l->phy, 0x758), reg_rd(l->phy, 0xb58));
 	bool match = sensor && dc_packets_match(&before, &after) && cam_native_idle();
 	printf("dodge: CSI packets v1 %u %u %#x %#x %#x %#x %u\n", (unsigned)sensor, after.count,
 	    after.header, after.ecc, after.crc, after.rx, (unsigned)match);

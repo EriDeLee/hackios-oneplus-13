@@ -382,6 +382,7 @@ def encode_xnup_payload(
         incompatible = ("adreno8_preempt", "adreno8_inflight", "adreno8_direct_ring", "adreno8_floor",
                         "adreno8_touch_ms", "adreno8_gmuclk", "adreno8_ifpc", "ax_rm", "ax_rt")
         if (not trial or window != EXTENDED_WINDOW or not required.issubset(args) or
+                (trial == "seven" and b"dodge: seven-core PMIC reader v1" not in kernel) or
                 (trial == "ab-floor" and b"dodge: partial v1 " not in kernel) or
                 any(a.partition("=")[0] in incompatible for a in args) or
                 not all(m in kernel for m in PERF_MARKERS)):

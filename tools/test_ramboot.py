@@ -390,6 +390,9 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matching kernel"):
             self.build(*args, "--perf-trial", "seven")
         self.kernel.write_bytes(b"\0".join((*markers, *ramboot.PERF_MARKERS)))
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "seven")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: seven-core PMIC reader v1")
         with self.assertRaisesRegex(ValueError, "Metal helper"):
             self.build(*args, "--perf-trial", "draw-slots")
         self.root.write_bytes(self.root.read_bytes() + b"\0dodge-draw-slots-v1")
