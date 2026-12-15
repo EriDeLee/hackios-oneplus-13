@@ -40,10 +40,9 @@ nir_bcsel(nir_builder *b, nir_def *condition, nir_def *yes, nir_def *no)
 #define nir_ult_imm(b,x,k) nir_imm_int(b, (x)->u < (k))
 #define nir_iand_imm(b,x,k) nir_imm_int(b, (x)->u & (k))
 #define nir_ior(b,x,y) nir_imm_int(b, (x)->u | (y)->u)
+#define nir_ixor(b,x,y) nir_imm_int(b, (x)->u ^ (y)->u)
 #define nir_ffma(b,x,y,z) nir_imm_float(b, fmaf((x)->f, (y)->f, (z)->f))
 #define nir_fmul(b,x,y) nir_imm_float(b, (x)->f * (y)->f)
-#define nir_fadd(b,x,y) nir_imm_float(b, (x)->f + (y)->f)
-#define nir_fsub(b,x,y) nir_imm_float(b, (x)->f - (y)->f)
 #define nir_fsqrt(b,x) nir_imm_float(b, sqrtf((x)->f))
 #ifndef M_PI
 #define M_PI 3.14159265358979323846

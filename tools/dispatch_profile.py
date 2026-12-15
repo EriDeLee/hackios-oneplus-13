@@ -16,6 +16,46 @@ CPU_CHANGE = re.compile(r"\btl: cf ([01]) (\d+) (\d+) at (\d+) t[01] w[01] o[01]
 GPU_VOTE = re.compile(r"AnnibaleGPU: GPU at (\d+) MHz, (\d+) speed changes since it started\s*$")
 SHAPE = re.compile(r": (\d+) buffers, (\d+) big, (\d+) words\s*$")
 PANEL = re.compile(r"dodge: grid control begin at (\d+) us (\d+) state 1 views 0 0\s*$")
+BUS_TRACE = re.compile(r"dodge: (activity|GBIF|bus) v1 (\d+(?: \d+)+)\s*$")
+
+
+def bus_samples(lines, start, end):
+    """Whole sampled windows only. Keep requested bandwidth and counters separate."""
+    events = {k: {} for k in ("activity", "GBIF", "bus")}
+    for line in lines:
+        if "dodge: " not in line or not (m := BUS_TRACE.search(line)):
+            continue
+        kind = m[1]
+        at, *data = map(int, m[2].split())
+        if not start <= at <= end or len(data) != (4 if kind == "bus" else 7):
+            continue
+        frames.unique(events[kind], at, tuple(data))
+    windows, votes = [], []
+    for at, (level, peak, word, same) in sorted(events["bus"].items()):
+        ab = word >> 16
+        if (not 1 <= level <= 14 or not 1 <= peak <= 11 or word & 255 != peak or
+                ((word >> 8) & 255) != bool(ab) or ab >= 65535 or same > 1 or same and not ab):
+            raise ValueError("invalid GMU bandwidth request")
+        votes.append({"at_us": at, "level": level, "peak_index": peak,
+                      "average_code": ab or None, "bandwidth_only": bool(same)})
+    prior = 0
+    for at, (us, span, active, samples, rejected, load, level) in sorted(events["activity"].items()):
+        # Both end and elapsed were independently truncated to microseconds.
+        if not us or us > at or at - us < prior - 1 or not 1 <= level <= 14 or active > span or (
+                bool(active) != bool(samples) or load > 1000 or load and (rejected or not samples)):
+            raise ValueError("invalid GPU activity interval")
+        prior = at
+        if at - us <= start:
+            continue
+        row = {"end_us": at, "duration_us": us, "level": level, "jobs": samples,
+               "rejected": rejected, "span_ticks": span, "active_ticks": active,
+               "load_permille": load if samples and not rejected else None}
+        if at in events["GBIF"]:
+            elapsed, r0, r1, w0, w1, s0, s1 = events["GBIF"][at]
+            if abs(elapsed - us) <= 1 and at - elapsed >= start:
+                row["gbif"] = {"read_beats": [r0, r1], "write_beats": [w0, w1], "starved": [s0, s1]}
+        windows.append(row)
+    return {"windows": windows, "acknowledged_requests": votes}
 
 
 def cpu_requests(lines, start, end):
@@ -213,6 +253,7 @@ def profile(lines, sequence, scene, post_us=None):
     first = touches[2] if len(touches) > 2 else touches[0]
     report = {"scene": scene, "sequence": sequence, "post_us": post_us, "clock": trace.clock,
               "scene_us_with_gaps": end - start, "cpu_requests": cpu_requests(lines, start, end),
+              "bus_with_gaps_and_tail": bus_samples(lines, start, end + post_us),
               "stable_shapes_with_gaps": stable_shapes(lines, trace, first.down, end + post_us),
               "groups": {k: summarize(trace, queued, stages, v) for k, v in groups.items()}}
     if scene.startswith("control-") or scene == "action-control":

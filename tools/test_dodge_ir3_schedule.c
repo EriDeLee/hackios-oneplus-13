@@ -29,6 +29,7 @@ struct ir3_shader_variant {
    unsigned type, branchstack, constlen, inputs_count, outputs_count, total_in;
    unsigned inputs[4], outputs[4];
    unsigned dodge_single_stalls, num_sampler_prefetch, num_uavs, pvtmem_size;
+   unsigned dodge_loop_ops, dodge_loop_nops, dodge_loop_ss, dodge_loop_sy;
    bool binning_pass, no_preamble, early_preamble, has_no_side_effects, has_no_ds_effects;
    bool fb_read, has_barrier, sample_shading, need_pixlod, need_full_quad, dodge_reschedule;
    struct { unsigned real_wavesize; } shader_options;
@@ -57,6 +58,17 @@ int main(void)
 {
    if (!dodge_schedule_candidate(&baseline)) return 1;
    struct ir3_shader_variant x = baseline;
+   x.info.loops = 1;
+   x.info.instrs_count = 2441;
+   x.info.nops_count = 1130;
+   x.info.instrs_per_cat[4] = 74;
+   x.info.instrs_per_cat[5] = 6;
+   if (!dodge_loop_probe(&x) || dodge_schedule_candidate(&x)) return __LINE__;
+   x.info.loops = 2;
+   if (dodge_loop_probe(&x)) return __LINE__;
+   x.info.loops = 1;
+   x.info.stp_count = 1;
+   if (dodge_loop_probe(&x)) return __LINE__;
 #define VETO(field, value) do { x = baseline; x.field = value; if (dodge_schedule_candidate(&x)) return __LINE__; } while (0)
    VETO(type, 0);
    VETO(info.subgroup_size, 128);

@@ -52,6 +52,16 @@ int main(void)
          if (dodge_pass_complete(&c)) return 4;
       }
    }
-   puts("A830 pass clock: 65536 complete passes and 24 incomplete or reversed traces checked");
+   /* The same GPU command position can end a tile and start another.
+    * A failed read must not acquire the same semantics. */
+   struct dodge_pass_clock same = {0}, lost = {0};
+   const uint64_t ns[] = {100, 100, 120, 120, 145, 145};
+   for (unsigned i = 0; i < 6; i++) {
+      dodge_pass_event(&same, events[i], ns[i]);
+      dodge_pass_event(&lost, events[i], i == 3 ? 0 : ns[i]);
+   }
+   if (!dodge_pass_complete(&same) || same.loads != 20 || same.stores != 25 ||
+       dodge_pass_complete(&lost) || lost.invalid != 6) return 5;
+   puts("A830 pass clock: 65536 complete passes, repeated positions and missing or reversed timestamps checked");
    return 0;
 }

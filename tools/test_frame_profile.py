@@ -30,6 +30,25 @@ def scene():
 
 
 class FrameTests(unittest.TestCase):
+    def test_bus_windows_ignore_straddling_counters_and_keep_votes_distinct(self):
+        a = "dodge: activity v1 1100001 100000 1920000 960000 7 0 500 14"
+        b = "dodge: GBIF v1 1100001 100001 100 200 45 50 60 70"
+        vote = f"dodge: bus v1 1100100 14 11 {0x7fff010b} 1"
+        lines = [a, b, b, vote, "dodge: activity v1 1200001 100000 19200 3000 2 1 0 13",
+                 "dodge: GBIF v1 1200001 200000 1 1 1 1 1 1", "dodge: bus v1 1200002 13 11 11 0"]
+        sample = dispatch_profile.bus_samples(lines, 1000000, 1300000)
+        first, second = sample["windows"]
+        self.assertEqual(first["gbif"]["read_beats"], [100, 200])
+        self.assertEqual(first["gbif"]["starved"], [60, 70])
+        self.assertNotIn("gbif", second)
+        self.assertIsNone(second["load_permille"])
+        self.assertEqual([v["average_code"] for v in sample["acknowledged_requests"]], [32767, None])
+        self.assertFalse(dispatch_profile.bus_samples(lines, 1030000, 1190000)["windows"])
+        for bad in (a.replace("960000", "2920000"), vote.replace("14 11", "14 10"),
+                    vote.replace(str(0x7fff010b), "11"), a.replace("7 0", "7 1")):
+            with self.assertRaises(ValueError):
+                dispatch_profile.bus_samples([bad], 1000000, 1300000)
+
     def test_panel_uses_only_the_first_submission_after_an_unambiguous_setup(self):
         lines = [s for s in scene() if not s.startswith(("tl: Q 5", "tl: R 5"))]
         lines += ["dodge: grid control begin at 1001000 us 6000 state 1 views 0 0",

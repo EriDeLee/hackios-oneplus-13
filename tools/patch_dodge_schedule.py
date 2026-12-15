@@ -13,7 +13,8 @@ def patch(ir3: Path, change):
     # two compiles share no scheduler state; IR3 clones the source NIR.
     change(variant, "   bool no_preamble;", """   bool no_preamble;
    bool dodge_reschedule;
-   unsigned dodge_single_stalls;""")
+   unsigned dodge_single_stalls;
+   unsigned dodge_loop_ops, dodge_loop_nops, dodge_loop_ss, dodge_loop_sy;""")
     # Mesa estimates the latency of every fragment as if it ran with
     # double threadsize. Keep its two existing cost tables intact.
     change(header, """soft_sy_delay(struct ir3_instruction *instr, struct ir3 *shader)
@@ -35,7 +36,16 @@ soft_sy_delay(struct ir3_instruction *instr, struct ir3 *shader)
     # Evaluate both binaries with BOTH estimates. This second accumulator
     # is not serialized and does not affect stats used by existing tools.
     change(stats, "   memset(info, 0, sizeof(*info));",
-           "   v->dodge_single_stalls = 0;\n   memset(info, 0, sizeof(*info));")
+           """   v->dodge_single_stalls = 0;
+   v->dodge_loop_ops = v->dodge_loop_nops = v->dodge_loop_ss = v->dodge_loop_sy = 0;
+   memset(info, 0, sizeof(*info));""")
+    change(stats, "            info->nops_count += nops_count;", """            info->nops_count += nops_count;
+            if (block->loop_depth) {
+               v->dodge_loop_ops += instrs_count;
+               v->dodge_loop_nops += nops_count;
+               if (instr->flags & IR3_INSTR_SS) v->dodge_loop_ss += bd->sfu_delay;
+               if (instr->flags & IR3_INSTR_SY) v->dodge_loop_sy += bd->single_delay;
+            }""")
     change(stats, "      unsigned mem_delay;", "      unsigned mem_delay, single_delay;")
     change(stats, "         bd->mem_delay = MAX2(bd->mem_delay, pbd->mem_delay);",
            """         bd->mem_delay = MAX2(bd->mem_delay, pbd->mem_delay);
@@ -69,17 +79,46 @@ soft_sy_delay(struct ir3_instruction *instr, struct ir3 *shader)
 static struct ir3_shader_variant *
 dodge_try_schedule(struct ir3_shader *shader, struct ir3_shader_variant *first, void *mem_ctx)
 {
-   if (shader->initial_variants_done || shader->nir->info.internal ||
-       ir3_shader_override_path || !dodge_schedule_candidate(first))
-      return first;
+   if (!shader->nir) return first;
+   bool fresh = !shader->initial_variants_done && !shader->nir->info.internal && !ir3_shader_override_path;
+   bool eligible = fresh && dodge_schedule_candidate(first);
+   if (!eligible && first->info.instrs_count < 1600) return first;
    const char *profile = getenv("ANNIBALE_PASS_TIMES");
    bool report = profile && profile[0] == '1' && !profile[1];
+   static unsigned probes;
+   bool shadow = !eligible && report && fresh && dodge_loop_probe(first) &&
+                 p_atomic_inc_return(&probes) <= 8;
+   if (!eligible && !shadow) {
+      if (report) {
+         /* Cache hits never enter this path. Diagnose why a long fragment
+          * did not enter the two-schedule comparison during training. */
+         static unsigned skipped;
+         if (p_atomic_inc_return(&skipped) <= 48)
+            printf("dodge: IR3 skip v1 %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+                   first->info.instrs_count, first->info.nops_count, first->info.preamble_instrs_count,
+                   (unsigned)shader->initial_variants_done, (unsigned)shader->nir->info.internal,
+                   (unsigned)first->has_no_side_effects, (unsigned)first->has_no_ds_effects,
+                   (unsigned)first->fs.uses_fbfetch_output, (unsigned)first->fb_read,
+                   (unsigned)first->info.loops, (unsigned)first->info.last_baryf,
+                   (unsigned)first->info.sy, (unsigned)first->info.systall);
+      }
+      return first;
+   }
    uint64_t began = report ? os_time_get_nano() : 0;
    struct ir3_shader_variant *next = alloc_variant(shader, &first->key, NULL, mem_ctx);
    if (!next) return first;
    next->dodge_reschedule = true;
    init_variant_inputs(shader, next);
    if (!compile_variant(shader, next)) {
+      ralloc_free(next);
+      return first;
+   }
+   if (shadow) {
+      printf("dodge: IR3 loop v1 %u %u %u %u %u %u %u %u %u %u %u %u %llu\n",
+             first->info.instrs_count, first->info.nops_count, next->info.instrs_count, next->info.nops_count,
+             first->dodge_loop_ops, first->dodge_loop_nops, first->dodge_loop_ss, first->dodge_loop_sy,
+             next->dodge_loop_ops, next->dodge_loop_nops, next->dodge_loop_ss, next->dodge_loop_sy,
+             (unsigned long long)((os_time_get_nano() - began) / 1000));
       ralloc_free(next);
       return first;
    }

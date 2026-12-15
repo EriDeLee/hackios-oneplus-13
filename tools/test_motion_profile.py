@@ -17,6 +17,29 @@ def tap():
 
 
 class MotionTests(unittest.TestCase):
+    def test_cpu_time_is_not_wall_time_or_an_inference_from_a_stack(self):
+        def sample(t, cpu, state=1, gesture=4, phase=2, began=1084000, cost=12):
+            return (f"say 29 SpringBoard: dodge: turn 38 at {t} cpu1 {gesture} {phase} "
+                    f"{began} {cost} {cpu} {state} libsystem_kernel.dylib+0x12")
+        def windows(*rows):
+            return motion(tap() + list(rows), 10, "action-settings")["actions"][0]["springboard_thread_windows"]
+        a = sample(1122000, 520000)
+        b = sample(1138000, 520300, 3)
+        c = sample(1154000, 536100)
+        result = windows(c, a, b, a)
+        self.assertEqual([w["cpu_us"] for w in result], [300, 15800])
+        self.assertEqual(result[0]["wall_us"], 16000)
+        self.assertEqual(result[0]["states"], ["runnable", "waiting"])
+        self.assertEqual(result[1]["phase"], "short_release")
+        self.assertNotIn("dylib", str(result))
+        for bad in (sample(1138000, 0, 0), sample(1138000, 519000), sample(1138000, 540000),
+                    sample(1138000, 520300, gesture=5), sample(1138000, 520300, phase=1),
+                    sample(1138000, 520300, began=1100000), sample(1138000, 520300, cost=1001),
+                    sample(1200000, 520300), sample(1970000, 520300)):
+            self.assertFalse(windows(a, bad))
+        with self.assertRaises(ValueError):
+            windows(a, sample(1122000, 5000))
+
     def test_main_thread_work_clipped_at_edges_and_bar_is_inclusive(self):
         a = "dodge: producer v1 1 4 990000 1004000 1019000 2 11000 5"
         b = "dodge: producer v1 2 1 1960000 1980000 2100000 0 0 0"

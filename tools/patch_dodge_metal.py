@@ -365,6 +365,46 @@ dodge_serial(const char *name)
            '\t\t\tif (sync && sample)\n\t\t\t\t[self thumbWork:work index:work_index after:NO];')
 
 
+def draw_scratch(driver: Path):
+    """Reduce repeated table initialization under the serial Metal commit lock."""
+    command = driver / "annibalemetal_commandbuffer.inc"
+    submit = driver / "annibalemetal_commandbuffer_submit.inc"
+    diag = driver / "annibalemetal_diag.inc"
+    slots = Path(__file__).resolve().parents[1] / "userland/dodge_draw_slots.h"
+    change(diag, "static bool dodge_poster_trace;", "static bool dodge_poster_trace, dodge_draw_reuse;")
+    change(diag, "\tsize_t self_length = strlen(self);", r'''	size_t self_length = strlen(self);
+	if (!strcmp(self, "backboardd")) {
+		char flags[1024] = {0};
+		size_t n = sizeof(flags) - 1;
+		if (!sysctlbyname("kern.bootargs", flags, &n, NULL, 0) &&
+		    dodge_has_flag(flags, "dodge_perf=9") && dodge_has_flag(flags, "dodge_direct=1") &&
+		    dodge_has_flag(flags, "dodge_timing=1") && dodge_has_flag(flags, "dodge_gestures=1")) {
+			dodge_draw_reuse = true;
+			rw_print("dodge: per-commit draw slots enabled\n");
+		}
+	}''')
+    change(command, "#define RW_TRACE_COMMITS 16", slots.read_text("utf-8") + "\n#define RW_TRACE_COMMITS 16")
+    change(submit, "\trw_audit_commit_begin(_work, commit_count);", """	struct dodge_draw_scratch dodge_scratch;
+	dodge_scratch.short_clear = false;
+	rw_audit_commit_begin(_work, commit_count);""")
+    change(submit, "[self runDraw:work why:why size:sizeof(why)]",
+           "[self runDraw:work why:why size:sizeof(why) scratch:&dodge_scratch]")
+    change(command, "- (BOOL)runDraw:(AnnibaleMetalWork *)work why:(char *)why size:(size_t)size",
+           "- (BOOL)runDraw:(AnnibaleMetalWork *)work why:(char *)why size:(size_t)size scratch:(struct dodge_draw_scratch *)scratch")
+    text = command.read_text("utf-8")
+    begin = text.index("\tstruct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS] =")
+    end = text.index("\t/* Pairs with the `rd out`", begin)
+    declarations = text[begin:end]
+    fields = ("vertex_buffers", "fragment_buffers", "vertex_streams", "fragment_textures", "vertex_textures",
+              "fragment_samplers", "vertex_samplers", "vertex_table", "fragment_table")
+    if declarations.count("[RW_MAX_BUFFERS] =") != len(fields) or any(
+            declarations.count(f"{key}[RW_MAX_BUFFERS] =") != 1 for key in fields):
+        raise RuntimeError("unexpected draw slot layout")
+    change(command, declarations, """	dodge_clean_slots(scratch, dodge_draw_reuse, work->vertexBufferCount, work->count,
+	    work->textureCount, work->samplerCount, work->vertexTextureCount, work->vertexSamplerCount);
+""" + "".join(f"\t__typeof__(scratch->slots.{key}[0]) *{key} = scratch->slots.{key};\n" for key in fields) + "\n")
+
+
 def fold_initial_clear(air: Path):
     """Use a full attachment clear instead of a separate A830 blit and idle."""
     private = air / "air_metal_resource_private.h"
@@ -1162,32 +1202,87 @@ def motion_profile(rate: Path):
     # touch_lat=1 switches to the copy path. Keep it off for a direct trial.
     # Require the existing test and motion options together and stop sampling
     # when the gesture window expires. Leave stock timing-only runs alone.
-    change(rate, "static unsigned xfm_active_touches;",
-           "static atomic_uint xfm_active_touches;\nstatic int dodge_motion_profile;")
+    change(rate, "static unsigned xfm_active_touches;", """static atomic_uint xfm_active_touches;
+static int dodge_motion_profile;
+static _Atomic(uint64_t) dodge_down_us, dodge_lift_us;""")
+    change(rate, "        if (!xfm_active_touches)\n            atomic_fetch_add_explicit(&xfm_gesture, 1, memory_order_relaxed);",
+           """        if (!xfm_active_touches) {
+            if (dodge_motion_profile) {
+                atomic_store(&dodge_lift_us, 0);
+                atomic_store(&dodge_down_us, dl_micros());
+            }
+            atomic_fetch_add_explicit(&xfm_gesture, 1, memory_order_relaxed);
+        }""")
+    change(rate, "    if (active_before && !xfm_active_touches) xfm_schedule_settle_flush();",
+           """    if (active_before && !xfm_active_touches) {
+        if (dodge_motion_profile) atomic_store(&dodge_lift_us, dl_micros());
+        xfm_schedule_settle_flush();
+    }""")
     change(rate, "static volatile uint64_t turn_began;", "static _Atomic(uint64_t) turn_began;")
     change(rate, """    if (!sb26_boot_arg_present("touch_lat=1")) {
         return;
     }""", """    dodge_motion_profile = xfm_log && sb26_boot_arg_present("dodge_timing=1") &&
         sb26_boot_arg_present("dodge_gestures=1");
     if (!dodge_motion_profile && !sb26_boot_arg_present("touch_lat=1")) return;""")
-    change(rate, """    uint64_t said_turn = 0, next_ms = 25;""",
+    change(rate, "    uint64_t said_turn = 0, next_ms = 25;",
            """    uint64_t said_turn = 0, next_ms = 25;
-    unsigned samples = 0;""")
+    /* Long swipes must not exhaust the tap-release budget before a launch. */
+    unsigned remaining[] = {160, 96, 64}, gesture = 0, used = 0;""")
     change(rate, """        usleep(5000);
         uint64_t began = turn_began;""", """        usleep(5000);
+        unsigned phase = 0;
         if (dodge_motion_profile) {
-            if (samples >= 160 || dl_micros() >= 1200000000ull) return NULL;
-            if (!atomic_load_explicit(&xfm_active_touches, memory_order_relaxed)) continue;
+            uint64_t now = dl_micros();
+            if (!(remaining[0] || remaining[1] || remaining[2]) || now >= 1200000000ull) return NULL;
+            unsigned current = atomic_load(&xfm_gesture);
+            if (!current) continue;
+            if (current != gesture) {
+                gesture = current;
+                used = 0;
+            }
+            if (!atomic_load(&xfm_active_touches)) {
+                uint64_t lift = atomic_load(&dodge_lift_us), down = atomic_load(&dodge_down_us);
+                if (!lift || !down || lift < down || now < lift || now - lift >= 900000 || used >= 24) continue;
+                phase = lift - down <= 160000 ? 2 : 1;
+            }
+            if (!remaining[phase]) continue;
         }
         uint64_t began = turn_began;""")
     change(rate, "            stall_say(main_thread, ms);", """            if (dodge_motion_profile) {
-                if (turn_began != began) continue;
-                samples++;
+                if (turn_began != began || atomic_load(&xfm_gesture) != gesture) continue;
+                remaining[phase]--;
+                if (phase) used++;
             }
-            stall_say(main_thread, ms);""")
+            stall_say(main_thread, ms, began, gesture, phase);""")
+    change(rate, "stall_say(thread_t thread, uint64_t ms)",
+           "stall_say(thread_t thread, uint64_t ms, uint64_t began, unsigned gesture, unsigned phase)")
+    change(rate, "    if (thread_suspend(thread) != KERN_SUCCESS) {", """    unsigned long long sampled = 0, read_us = 0, cpu_us = 0;
+    unsigned run_state = 0;
+    if (dodge_motion_profile) {
+        /* Capture the state BEFORE suspending. TH_RUN also includes a thread
+         * waiting to be scheduled. Only the counter delta measures CPU time. */
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+        sampled = dl_micros();
+        if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &n) == KERN_SUCCESS &&
+            n == THREAD_BASIC_INFO_COUNT && info.run_state >= 1 && info.run_state <= 5) {
+            cpu_us = ((uint64_t)info.user_time.seconds + info.system_time.seconds) * 1000000ull +
+                info.user_time.microseconds + info.system_time.microseconds;
+            run_state = (unsigned)info.run_state;
+        }
+        read_us = dl_micros() - sampled;
+        if (turn_began != began || atomic_load(&xfm_gesture) != gesture ||
+            (!!atomic_load(&xfm_active_touches) != (phase == 0))) return;
+    }
+    if (thread_suspend(thread) != KERN_SUCCESS) {""")
+    change(rate, "    thread_resume(thread);", """    int same_turn = !dodge_motion_profile || turn_began == began;
+    thread_resume(thread);
+    if (!same_turn) return;""")
     change(rate, '    at = snprintf(line, sizeof(line), "tl: t %llu", (unsigned long long)ms);',
            '''    at = dodge_motion_profile ?
-        snprintf(line, sizeof(line), "dodge: turn %llu at %llu", (unsigned long long)ms, dl_micros()) :
+        snprintf(line, sizeof(line), "dodge: turn %llu at %llu cpu1 %u %u %llu %llu %llu %u",
+            (unsigned long long)ms, sampled, gesture, phase,
+            (unsigned long long)(began * timebase.numer / timebase.denom / 1000), read_us, cpu_us, run_state) :
         snprintf(line, sizeof(line), "tl: t %llu", (unsigned long long)ms);''')
     change(rate, '    fprintf(stderr, "sb26: stall_watch: main loop observer installed for touch_lat=1\\n");',
            '''    fprintf(stderr, "sb26: stall_watch: main loop observer installed for %s\\n",
@@ -1269,6 +1364,7 @@ def patch(driver: Path) -> None:
     index_render_cache(driver)
     scene_prewarm(driver)
     compact_work(driver)
+    draw_scratch(driver)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ PREFIX = re.compile(r"\[([\w.]+) (\d+)\] (dodge: |annibaledrm\[\2\]: )")
 SCHEDULE = re.compile(
     r"IR3 schedule ([01]) instructions (\d+)/(\d+) nops (\d+)/(\d+) ss (\d+)/(\d+) "
     r"sy (\d+)/(\d+) single (\d+)/(\d+) cost (\d+) us")
+LOOP = re.compile(r"IR3 loop v1 ((?:\d+ ){12}\d+)")
 MESH = re.compile(r"AIR mesh 512 u16 (\d+) indices (\d+) total (\d+) peak (\d+) us")
 STAGE = re.compile(
     r"poster stage (\d+) (\d+)x(\d+) count (\d+) instructions (\d+) nops (\d+) preamble (\d+) "
@@ -94,6 +95,7 @@ def cold_stats(samples):
 
 def report(lines):
     schedule, drm = defaultdict(Counter), defaultdict(dict)
+    loop_trials = []
     mesh, bind, layout = Counter(), Counter(), Counter()
     samples, queries, trims, retries = {}, {}, {}, Counter()
     partial = Counter()
@@ -110,6 +112,17 @@ def report(lines):
                 partial["tally"] += 1
         elif m := SCHEDULE.fullmatch(body):
             schedule_row(schedule[client], m)
+        elif m := LOOP.fullmatch(body):
+            values = list(map(int, m[1].split()))
+            row = {"client": client, "extra_compile_us": values[-1]}
+            for i, name in enumerate(("original", "diagnostic_only")):
+                total, nops = values[2 * i:2 * i + 2]
+                body_ops, padding, ss, sy = values[4 + 4 * i:8 + 4 * i]
+                if not padding <= body_ops <= total or not padding <= nops <= total:
+                    raise ValueError("invalid single-loop program counts")
+                row[name] = {"instructions": total, "nops": nops, "loop_instructions": body_ops,
+                             "loop_nops": padding, "loop_ss_estimate": ss, "loop_single_sy_estimate": sy}
+            loop_trials.append(row)
         elif m := MESH.fullmatch(body):
             u16, indices, total, peak = map(int, m.groups())
             if (client != POSTER or u16 > 512 or indices < 4096 * 512 or
@@ -151,7 +164,7 @@ def report(lines):
                     cold > idle or idle > seen * 7168 or (count and (seen <= count or idle <= kib))):
                 raise ValueError("inconsistent cold image report")
             unique(trims, (pid, seq), (pages, seen, idle, cold, count, kib, us))
-        elif body.startswith(("IR3 schedule ", "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
+        elif body.startswith(("IR3 schedule ", "IR3 loop v1 ", "AIR mesh ", "poster stage ", "AIR stages ", "AIR native 8192 ",
                               "Metal memory queries ", "surface close retries ", "cold images v1 ")):
             partial["driver"] += 1
     if mesh:
@@ -165,6 +178,7 @@ def report(lines):
         "scope": "logged records only; CPU call durations can overlap",
         "driver_calls": dict(drm),
         "ir3_comparisons": dict(schedule),
+        "ir3_loop_trials": loop_trials,
         "poster_mesh": dict(mesh) or None,
         "poster_stage_shapes": [dict(zip(STAGE_KEYS, shape, strict=True), **counts)
                                 for shape, counts in sorted(groups.items())],

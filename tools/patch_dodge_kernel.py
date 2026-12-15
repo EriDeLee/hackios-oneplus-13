@@ -29,6 +29,7 @@ from __future__ import annotations
 import shutil
 import sys
 from pathlib import Path
+import patch_dodge_perf
 from patch_dodge_radio import patch_radio
 from patch_dodge_power import patch_power
 from patch_dodge_sound import patch_sound
@@ -46,7 +47,7 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
     # Apply after the K90 zalloc change. The file/GPU drivers are overlaid
     # from xnu/files after the Apple patches, so edit those sources directly.
     patches = kdir / "xnu26" / "patches"
-    names = ("dodge-ramboot-memory.patch", "dodge-process-exits.patch")
+    names = ("dodge-ramboot-memory.patch", "dodge-process-exits.patch", "dodge-ui-placement.patch")
     for name in names:
         source = repo_root / "kernel" / "patches" / name
         (patches / name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
@@ -2557,6 +2558,7 @@ annibale_camera_init(void)
 \t\treturn;
 \t}""")
     patch_interactive_clocks(xfiles / "bsd")
+    patch_dodge_perf.patch(xfiles, repo_root, replace_once)
     patch_radio(kdir, repo_root)
     if len(sys.argv) >= 4:
         patch_power(kdir, Path(sys.argv[3]))

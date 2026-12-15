@@ -314,6 +314,48 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertEqual(profiled.replace(b" xfm_log=1", b""), timed)
         self.assertNotIn(b"touch_lat=", profiled)
 
+    def test_isolated_performance_trials_and_battery_constraint(self):
+        markers = (ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
+                   ramboot.DOUBLE_BUFFER_MARKER, ramboot.FRAME_SOURCE_MARKER, *ramboot.ADAPTIVE_REFRESH_MARKERS,
+                   *ramboot.DIRECT_MARKERS, b"dodge: no memory for signature blob", b"GPU recovery completed; submissions resumed",
+                   ramboot.BATTERY_MARKER, b"dodge: shown ", b"dodge_timing")
+        self.kernel.write_bytes(b"\0".join(markers))
+        self.root.write_bytes(b"org.hakios.dodge.gestures.plist")
+        args = ("adaptive-display", 16, "--adaptive-refresh", "--direct-display",
+                "--gesture-test", "--gesture-timing", "--gpu-max-mhz", "1100")
+        with self.assertRaisesRegex(ValueError, "battery-dsp"):
+            self.build(*args, "--perf-trial", "seven")
+        args += ("--battery-dsp",)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "seven")
+        self.kernel.write_bytes(b"\0".join((*markers, *ramboot.PERF_MARKERS)))
+        with self.assertRaisesRegex(ValueError, "Metal helper"):
+            self.build(*args, "--perf-trial", "draw-slots")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-draw-slots-v1")
+        base = self.build(*args)[b"cmdline"]
+        self.assertNotIn(b"dodge_perf", base)
+        self.assertIn(b" cpus=4 ", base)
+        self.assertIn(b" cpufreq_mhz=2500 ", base)
+        for i, key in enumerate(("foreground", "seven", "poster-room", "ab-probe", "ab-load",
+                                 "ceiling", "placement", "cpu-observe", "draw-slots"), 1):
+            with self.subTest(trial=key):
+                cmd = self.build(*args, "--perf-trial", key)[b"cmdline"]
+                expected = base.replace(b" cpus=4 ", b" cpus=7 ") if i == 2 else base
+                if i in (1, 6):
+                    expected = expected.replace(b"cpufreq_mhz=2500", b"cpufreq_mhz=3100")
+                self.assertEqual(cmd.replace(f" dodge_perf={i} ".encode(), b" "), expected)
+        diag = self.build(*args, "--motion-profile", "--perf-trial", "ab-probe")[b"cmdline"]
+        self.assertIn(b"gpu_tl=1 gpu_log=1", diag)
+        self.assertNotIn(b"gpu_tl=", cmd)
+        original = base[:-1].decode()
+        seven = original.replace(" cpus=4 ", " cpus=7 ")
+        for bad in (seven, seven + " dodge_perf=3", original + " dodge_perf=2", original + " dodge_perf=10",
+                    original + " dodge_perf=1", original + " dodge_perf=4 dodge_perf=5",
+                    original + " dodge_perf=4 adreno8_preempt=1", original + " dodge_perf=3 adreno8_inflight=3",
+                    original.replace("dodge_timing=1", "dodge_timing=0") + " dodge_perf=5"):
+            with self.subTest(cmd=bad), self.assertRaises(ValueError):
+                ramboot.encode_xnup_payload(self.kernel, self.root, bad, memsize_hex="400000000")
+
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((
             ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

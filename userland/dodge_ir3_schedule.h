@@ -5,6 +5,21 @@
 #ifndef DODGE_IR3_SCHEDULE_H
 #define DODGE_IR3_SCHEDULE_H
 
+/* R122: the three long poster shapes each contain one loop. A whole-
+ * program score cannot bound the cost paid on each iteration. This gate
+ * permits a diagnostic comparison only, never adoption or cache storage. */
+static inline bool
+dodge_loop_probe(const struct ir3_shader_variant *v)
+{
+   const struct ir3_info *i = &v->info;
+   return v->type == MESA_SHADER_FRAGMENT && v->compiler->gen == 8 && v->compiler->dev_id &&
+          v->compiler->dev_id->chip_id == 0x44050001ull && !v->disasm_info.write_disasm &&
+          !v->binning_pass && !v->binning && !v->pvtmem_size && !i->ldp_count && !i->stp_count &&
+          i->loops == 1 && i->subgroup_size == 64 && !i->double_threadsize && i->last_baryf &&
+          i->instrs_count >= 1600 && i->instrs_count <= 2700 && i->nops_count >= 700 &&
+          i->instrs_per_cat[4] >= 60 && i->instrs_per_cat[5] >= 3 && i->instrs_per_cat[5] <= 6;
+}
+
 static inline bool
 dodge_schedule_candidate(const struct ir3_shader_variant *v)
 {

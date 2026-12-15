@@ -1804,6 +1804,11 @@ def build_helper_vtree(
         raise ValueError("userland-graphics lacks the 23G90 widget renderer target")
     v_put_host_file(root, f"lib/{METAL_BUNDLE}/{METAL_PLUGIN}", metal_bundle / METAL_PLUGIN, mode=0o755)
     v_put_host_file(root, f"lib/{METAL_BUNDLE}/Info.plist", metal_bundle / "Info.plist", mode=0o644)
+    # The executable data can be compressed in APFS. Publish the capability
+    # as a directory entry only when both Metal entry points implement it.
+    if gesture_test and all(p.is_file() and b"dodge: per-commit draw slots enabled" in p.read_bytes()
+                            for p in (metal_bundle / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib")):
+        v_put_bytes(root, "share/dodge-draw-slots-v1", b"1\n", mode=0o444)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
     # QuartzCore caches its format. The driver cannot import compressed '&BGA'.

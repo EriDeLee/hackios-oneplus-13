@@ -1,0 +1,33 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5547,6 +5547,29 @@ thread_setrun(
+ 
+ 			pset_lock(starting_pset);
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++			/* Only a hint for unbound user UI work. Never displace a
++			 * running thread, override an avoided core or bypass choose_processor. */
++			extern uint64_t dodge_idle_prime, dodge_hint_until;
++			extern uint32_t dodge_hint_changes;
++			uint64_t idle_prime = __atomic_load_n(&dodge_idle_prime, __ATOMIC_ACQUIRE);
++			if (__improbable(idle_prime != 0) && retry == 0 &&
++			    thread->sched_pri < BASEPRI_RTQUEUES && get_threadtask(thread) != kernel_task &&
++			    thread_get_perfcontrol_class(thread) == PERFCONTROL_CLASS_UI &&
++			    mach_absolute_time() < __atomic_load_n(&dodge_hint_until, __ATOMIC_RELAXED)) {
++				idle_prime &= starting_pset->cpu_state_map[PROCESSOR_IDLE] &
++				    starting_pset->recommended_bitmask & ~starting_pset->perfcontrol_cpu_migration_bitmask &
++				    ~starting_pset->pending_AST_URGENT_cpu_mask;
++				if (starting_pset->perfcontrol_cpu_preferred_bitmask) {
++					idle_prime &= starting_pset->perfcontrol_cpu_preferred_bitmask;
++				}
++				if (idle_prime && (!processor_hint || !bit_test(idle_prime, processor_hint->cpu_id))) {
++					processor_hint = processor_array[lsb_first(idle_prime)];
++					__atomic_fetch_add(&dodge_hint_changes, 1u, __ATOMIC_RELAXED);
++				}
++			}
++#endif
++
+ 			processor = SCHED(choose_processor)(starting_pset, processor_hint, thread, &options);
+ 			if (processor != PROCESSOR_NULL) {
+ 				pset = processor->processor_set;

@@ -6,6 +6,13 @@ def patch(fd: Path, change):
     drm = fd.parents[2] / "freedreno/drm"
     roles = Path(__file__).resolve().parents[1] / "userland/dodge_surface_roles.h"
     patch_pass_clock(fd.parents[2] / "util/perf", roles.with_name("dodge_pass_clock.h"), change)
+    # Mesa 26 u_trace_appendv can alias a timestamp view. Use that path only
+    # when the producer itself observed an unchanged command pointer. A zero
+    # returned by read_ts (including failed CPU prep) is still missing data.
+    same = "   if (ring->cur == batch->last_timestamp_cmd) {"
+    change(fd / "freedreno_context.c", same, same + """
+      if (ut->dodge_tag && ut->last_timestamp.buffer_index != UINT32_MAX)
+         return false;""")
     public = drm / "freedreno_drmif.h"
     change(public, "   bool dodge_charged;", "   uint32_t dodge_surface;\n   bool dodge_charged;")
     change(public, "void fd_device_del(struct fd_device *dev);",
@@ -170,6 +177,7 @@ def patch_pass_clock(perf: Path, clock: Path, change):
     trace = perf / "u_trace.c"
     source = trace.read_text("utf-8")
     if ("memset(ut, 0, sizeof(struct u_trace));" not in source or
+            "event->timestamp = ut->last_timestamp;\n      release_last_device_memory(" not in source or
             "memcpy(dst, src, sizeof(struct u_trace));\n   u_trace_init(src, dst->utctx);" not in source):
         raise RuntimeError("unexpected Mesa trace lifetime")
     change(perf / "u_trace.h", "struct u_trace {\n   struct u_trace_context *utctx;",
@@ -187,8 +195,12 @@ def patch_pass_clock(perf: Path, clock: Path, change):
          printf("dodge: poster range v1 %u %llu %llu %llu\n", ut->dodge_tag,
                 (unsigned long long)(dodge_clock.end - dodge_clock.start),
                 (unsigned long long)dodge_clock.loads, (unsigned long long)dodge_clock.stores);
-      else
+      else {
          printf("dodge: poster range v1 %u incomplete\n", ut->dodge_tag);
+         printf("dodge: pass rejection v1 %u %u %u %u %u\n", ut->dodge_tag,
+                dodge_clock.invalid, (unsigned)!!dodge_clock.start, (unsigned)!!dodge_clock.end,
+                dodge_clock.child);
+      }
    }
    utctx->batch_nr++;
    utctx->last_time_ns = 0;""")

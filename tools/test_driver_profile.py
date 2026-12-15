@@ -13,6 +13,16 @@ TALLY = "[backboardd 33] annibaledrm[33]: calls in 4002 ms, selector:calls/us 0x
 
 
 class DriverTests(unittest.TestCase):
+    def test_loop_observation_is_not_a_selected_schedule(self):
+        line = WP + "IR3 loop v1 2441 1130 2430 1119 800 460 33 80 820 480 33 85 500"
+        result = report([line])
+        self.assertFalse(result["ir3_comparisons"])
+        trial, = result["ir3_loop_trials"]
+        self.assertEqual(trial["original"]["loop_nops"], 460)
+        self.assertEqual(trial["diagnostic_only"]["loop_nops"], 480)
+        with self.assertRaises(ValueError):
+            report([line.replace("820 480", "820 900")])
+
     def test_compare_rejections_cost_cpu_too(self):
         rejected = TAKE.replace("schedule 1", "schedule 0").replace("70/69", "70/99").replace("321", "800")
         stats = report([TAKE, rejected])["ir3_comparisons"][POSTER]

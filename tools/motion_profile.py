@@ -13,6 +13,45 @@ from poster_profile import poster_passes
 
 
 PRODUCER = re.compile(r"dodge: producer v1 ((?:\d+ ){7}\d+)\s*$")
+TURN_CPU = re.compile(r"dodge: turn (\d+) at (\d+) cpu1 ((?:\d+ ){5}\d+)(?:\s|$)")
+RUN_STATES = ("unavailable", "runnable", "stopped", "waiting", "uninterruptible", "halted")
+
+
+def cpu_samples(lines):
+    """Only numeric Mach observations. Never export the symbolized stack."""
+    samples = {}
+    for line in lines:
+        if " cpu1 " not in line or not (m := TURN_CPU.search(line)):
+            continue
+        ms, at = int(m[1]), int(m[2])
+        gesture, phase, began, cost, cpu, state = map(int, m[3].split())
+        if (not 25 <= ms < 2000 or not gesture or phase > 2 or not 0 < began <= at or
+                state >= len(RUN_STATES) or not state and cpu):
+            raise ValueError("invalid SpringBoard thread observation")
+        frames.unique(samples, at, (gesture, phase, began, cost, cpu, state))
+    return sorted(samples.items())
+
+
+def thread_windows(samples, span):
+    """Only subtract adjacent samples of the same turn, gesture and phase.
+
+    Thread time is accounted at scheduler boundaries. A counter catch-up
+    larger than the observed wall interval is not a precise wait estimate.
+    """
+    result = []
+    for (start, a), (end, b) in pairwise(samples):
+        if start < span.down or end + b[3] > span.up or a[:3] != b[:3]:
+            continue
+        if not a[5] or not b[5] or max(a[3], b[3]) > 1000 or end - start > 50000:
+            continue
+        cpu = b[4] - a[4]
+        if not 0 <= cpu <= end + b[3] - start + 2:
+            continue
+        result.append({"start_us": start, "turn_us": a[2], "wall_us": end - start, "cpu_us": cpu,
+                       "read_uncertainty_us": max(a[3], b[3]) + 2,
+                       "phase": ("contact", "release", "short_release")[a[1]],
+                       "states": [RUN_STATES[a[5]], RUN_STATES[b[5]]]})
+    return result
 
 
 def producer_samples(lines):
@@ -101,6 +140,7 @@ def motion(lines, sequence, scene, post_us=None):
     rows = {r["end_us"]: r for r in timing.slow_frames(lines, spans, 12000)}
     first = {r["contact"]: r for r in timing.first_stages(lines, spans)}
     samples = producer_samples(lines)
+    cpu = cpu_samples(lines)
     actions = []
     for i, (touch, post, span) in enumerate(zip(touches, posts, spans), 1):
         moving = touch.frames
@@ -112,6 +152,7 @@ def motion(lines, sequence, scene, post_us=None):
             "touch": segment(touch.down, stop or touch.up, moving, None, rows, trace),
             "post": segment(touch.up, span.up, post, touch.frames[-1] if touch.frames else None, rows, trace),
             "sampled_main_turns": sampled_turns(samples, span),
+            "springboard_thread_windows": thread_windows(cpu, span),
         }
         if stop is not None:
             entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],

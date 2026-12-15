@@ -81,6 +81,11 @@ RADIO_ARGS = ("dodge_radio=1 pcie=10 pcie_power=1 pcie_aop_pdc=1 pcie_sleep_cloc
               "wifi_station=1 wifi_quiet=1 pcie_bt_en=1 bt=4 bt_baud=3000000")
 BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
 BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
+PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
+               "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9}
+PERF_MARKERS = (b"dodge: performance trial ", b"dodge: placement v1 ", b"dodge: foreground v1 ",
+                b"dodge: poster admission ", b"dodge: GMU AB v1 ", b"dodge: activity v1 ", b"dodge: bus v1 ",
+                b"dodge: GBIF v1 ")
 ADAPTIVE_REFRESH_MARKERS = (b"dodge: AA569 120 Hz confirmed", b"dodge: LTPO demand transfers verified",
                             b"dodge: refresh handoff sync", b"dodge: frame source changed",
                             b"dodge: starting AA569 display after platform services")
@@ -124,7 +129,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     battery_dsp: bool = False, boot_utc: int | None = None, speakers: bool = False,
                     gesture_test: bool = False, gesture_timing: bool = False, motion_profile: bool = False,
                     camera_mode_check: bool = False,
-                    camera_receiver_check: bool = False) -> str:
+                    camera_receiver_check: bool = False, perf_trial: str | None = None) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -139,6 +144,9 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         raise ValueError("--gesture-test requires the native direct display test profile")
     if (gesture_timing or motion_profile) and not gesture_test:
         raise ValueError("gesture timing and motion profiling require --gesture-test")
+    if perf_trial is not None and (perf_trial not in PERF_TRIALS or not battery_dsp or
+                                   not (gesture_timing or motion_profile) or gpu_mhz != 1100):
+        raise ValueError("performance trial requires --battery-dsp, gesture timing and --gpu-max-mhz 1100")
     camera_mode_check = camera_mode_check or camera_receiver_check
     if (radio_mac is not None or camera_id or camera_mode_check or battery_dsp or boot_utc is not None) and (
             window != EXTENDED_WINDOW or not display_buffering):
@@ -153,6 +161,8 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     if protect_frame_source and display_buffering != "double":
         raise ValueError("--protect-frame-source requires --display-buffering double")
     cmdline = BASE_CMDLINE.format(speed=GPU_LEVELS[gpu_mhz] if adaptive else 1)
+    if perf_trial == "seven":
+        cmdline = cmdline.replace(" cpus=4 ", " cpus=7 ")
     cmdline += " adreno8_pause=0 adreno8_watch=0"
     # On dodge only the SMMU table walker advertises dma-coherent. Use the
     # driver's explicit synchronization path for the recovery experiment.
@@ -204,7 +214,12 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
         cmdline += " vm_compression_limit=131072"
     if adaptive:
         # The frequency ceiling does not override the thermal and idle policy.
-        cmdline += " cpufreq=1 cpufreq_mhz=2500"
+        cpu_mhz = 3100 if perf_trial in ("foreground", "ceiling") else 2500
+        cmdline += f" cpufreq=1 cpufreq_mhz={cpu_mhz}"
+    if perf_trial:
+        cmdline += f" dodge_perf={PERF_TRIALS[perf_trial]}"
+        if motion_profile:
+            cmdline += " gpu_tl=1 gpu_log=1"
     if rebalance:
         cmdline += " dodge_kmem=1"
     if display == "native-4x":
@@ -339,13 +354,28 @@ def encode_xnup_payload(
     flips = [arg for arg in args if arg.startswith("fb_flip=")]
     refresh = [arg for arg in args if arg.startswith("dodge_adaptive_refresh=")]
     direct = [arg for arg in args if arg.startswith("dodge_direct=")]
+    trials = [a for a in args if a.partition("=")[0] == "dodge_perf"]
+    cpu_count = "cpus=4"
+    if trials:
+        trial = next((key for key, val in PERF_TRIALS.items() if trials == [f"dodge_perf={val}"]), None)
+        if trial == "seven":
+            cpu_count = "cpus=7"
+        ceiling = "cpufreq_mhz=3100" if trial in ("foreground", "ceiling") else "cpufreq_mhz=2500"
+        required = {"dodge_gestures=1", "dodge_timing=1", "dodge_direct=1", "cpufreq=1",
+                    "adreno8_speed=14", "batt_dsp=4", "gpu_recover=1", cpu_count, ceiling}
+        incompatible = ("adreno8_preempt", "adreno8_inflight", "adreno8_direct_ring", "adreno8_floor",
+                        "adreno8_touch_ms", "adreno8_gmuclk", "adreno8_ifpc", "ax_rm", "ax_rt")
+        if (not trial or window != EXTENDED_WINDOW or not required.issubset(args) or
+                any(a.partition("=")[0] in incompatible for a in args) or
+                not all(m in kernel for m in PERF_MARKERS)):
+            raise ValueError("performance trial needs its matching kernel and isolated timed native RAM profile")
     if any(a.startswith("dodge_sound=") for a in args) and (
             "dodge_sound=1" not in args or "batt_dsp=4" not in args or
             b"OnePlus LPASS read-only PCM" not in kernel or b"OnePlus 13 stereo ready" not in kernel):
         raise ValueError("OnePlus stereo requires the PJZ110 speaker kernel and PMIC transport")
     if any(a.startswith(("batt_dsp=", "batt_dsp_wait=")) for a in args):
         if (window != EXTENDED_WINDOW or BATTERY_MARKER not in kernel or
-                not {*BATTERY_ARGS.split(), "rootdev=md0", "bootcpu=5", "cpus=4", "adreno8=23",
+                not {*BATTERY_ARGS.split(), "rootdev=md0", "bootcpu=5", cpu_count, "adreno8=23",
                      "adreno8_keep=1", "adreno8_return=0", "metal=1"}.issubset(args) or
                 any(a.startswith(("ufs=", "adsp=", "battery=", "root_apfs=")) for a in args)):
             raise ValueError("battery DSP requires the .402 PMIC kernel and the 16 GiB RAM profile")
@@ -390,6 +420,8 @@ def encode_xnup_payload(
             if DOUBLE_BUFFER_MARKER not in kernel:
                 raise ValueError("kernel lacks OnePlus 13 display buffering support")
     helper = root_apfs_path.read_bytes()
+    if trials == ["dodge_perf=9"] and b"dodge-draw-slots-v1" not in helper:
+        raise ValueError("draw-slots requires the matching Metal helper")
     if any(a.startswith("dodge_camera_rx=") for a in args) and (
             "dodge_camera_rx=1" not in args or "dodge_camera_mode=7" not in args or
             b"dodge: camera receiver verified " not in kernel):
@@ -694,7 +726,9 @@ def main() -> int:
         parser.add_argument("--gesture-timing", action="store_true",
                             help="Time confirmed transfers during a direct-display gesture test")
         parser.add_argument("--motion-profile", action="store_true",
-                            help="Also sample home-screen motion and slow main-loop turns (includes --gesture-timing)")
+                             help="Also sample home-screen motion and slow main-loop turns (includes --gesture-timing)")
+        parser.add_argument("--perf-trial", choices=PERF_TRIALS,
+                            help="One isolated CPU, GPU queue, bandwidth or Metal trial (timed native RAM profile only)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -709,7 +743,7 @@ def main() -> int:
             ap.error("--display requires --profile; use fbwidth/fbheight/fbpitch with a custom --cmdline")
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
              args.radio_mac is not None or args.camera_id or args.camera_mode_check or args.camera_receiver_check or
-             args.battery_dsp or args.speakers or
+             args.battery_dsp or args.speakers or args.perf_trial or
              args.gesture_test or args.gesture_timing or args.motion_profile or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
@@ -730,7 +764,7 @@ def main() -> int:
                 radio_mac=args.radio_mac, camera_id=args.camera_id, camera_mode_check=args.camera_mode_check,
                 camera_receiver_check=args.camera_receiver_check,
                 battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
-                gesture_timing=args.gesture_timing, motion_profile=args.motion_profile,
+                gesture_timing=args.gesture_timing, motion_profile=args.motion_profile, perf_trial=args.perf_trial,
             )
 
     if args.cmd == "build-payload":

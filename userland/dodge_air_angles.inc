@@ -26,16 +26,20 @@ dodge_fast_angle(nir_builder *b, nir_def *x, bool cosine)
    for (unsigned i = 0; i < ARRAY_SIZE(coefficients); i++)
       p = nir_ffma(b, p, t, nir_imm_float(b, coefficients[i]));
    nir_def *r = nir_ffma(b, nir_fmul(b, u, t), p, u);
-   nir_def *twice = nir_fadd(b, r, r);
    nir_def *half_pi = nir_imm_float(b, M_PI * 0.5);
    nir_def *sign = nir_iand_imm(b, x, 0x80000000u);
    nir_def *result;
    if (cosine) {
-      nir_def *outer = nir_bcsel(b, nir_ilt_imm(b, x, 0),
-                                 nir_fsub(b, nir_imm_float(b, M_PI), twice), twice);
-      result = nir_bcsel(b, edge, outer, nir_fsub(b, half_pi, nir_ior(b, sign, r)));
+      /* x below -1/2: pi-2r; center: pi/2-signed(r); above 1/2: 2r.
+       * The offset and multiplier are independent of the polynomial.
+       * Scaling by +/-1 or +/-2 is exact over the reduced interval. */
+      nir_def *base = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_imm_float(b, M_PI),
+                                nir_imm_float(b, 0.0));
+      nir_def *scale = nir_bcsel(b, edge, nir_imm_float(b, 2.0), nir_imm_float(b, -1.0));
+      result = nir_ffma(b, r, nir_ixor(b, scale, sign), nir_bcsel(b, edge, base, half_pi));
    } else {
-      result = nir_ior(b, sign, nir_bcsel(b, edge, nir_fsub(b, half_pi, twice), r));
+      nir_def *outer = nir_ffma(b, r, nir_imm_float(b, -2.0), half_pi);
+      result = nir_ior(b, sign, nir_bcsel(b, edge, outer, r));
    }
    /* The sign bit preserves asin(-0). Classify out-of-domain values,
     * infinities and NaNs before returning to the caller's math mode. */
