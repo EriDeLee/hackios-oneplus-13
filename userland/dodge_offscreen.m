@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "dodge_offscreen.h"
 
 static BOOL
@@ -61,15 +62,40 @@ texture(id<MTLDevice> device, unsigned width, unsigned height)
 	return [device newTextureWithDescriptor:desc];
 }
 
-int
-main(void)
+/* After the small warm-up, two private roots must consume at least the
+ * native payload. A view of a root must not charge a second copy. */
+static BOOL
+allocations(id<MTLDevice> device)
 {
 	@autoreleasepool {
+		uint64_t before = device.currentAllocatedSize;
+		id<MTLTexture> a = texture(device, 1440, 3168);
+		id<MTLTexture> b = texture(device, 1440, 3168);
+		if (!a || !b) return NO;
+		uint64_t live = device.currentAllocatedSize, payload = 1440ull * 3168 * 4;
+		uint64_t total = a.allocatedSize + b.allocatedSize;
+		id<MTLTexture> view = [a newTextureViewWithPixelFormat:a.pixelFormat];
+		uint64_t withView = device.currentAllocatedSize;
+		printf("a830: E0 memory before %llu roots %llu live %llu view %llu\n",
+		    (unsigned long long)before, (unsigned long long)total,
+		    (unsigned long long)live, (unsigned long long)withView);
+		return view && a.allocatedSize >= payload && b.allocatedSize >= payload &&
+		    live >= before && live - before >= 2 * payload &&
+		    withView >= total && (withView <= live || withView - live < payload);
+	}
+}
+
+int
+main(int argc, const char *argv[])
+{
+	@autoreleasepool {
+		if (argc > 2 || (argc == 2 && strcmp(argv[1], "--memory"))) return 1;
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (!device || ![device isKindOfClass:NSClassFromString(@"AnnibaleMetalDevice")]) return 2;
 		id<MTLCommandQueue> queue = [device newCommandQueue];
 		id<MTLTexture> patch = texture(device, DODGE_PATCH, DODGE_PATCH);
 		if (!queue || !patch) return 3;
+		if (argc == 2 && !allocations(device)) return 7;
 		for (unsigned i = 0; i < sizeof(dodge_images) / sizeof(dodge_images[0]); i++) {
 			@autoreleasepool {
 				struct dodge_image_case image = dodge_images[i];

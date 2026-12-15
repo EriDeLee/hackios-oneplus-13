@@ -3,8 +3,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import patch_dodge_variants, patch_dodge_views
+    from . import patch_dodge_memory, patch_dodge_variants, patch_dodge_views
 else:
+    import patch_dodge_memory
     import patch_dodge_variants
     import patch_dodge_views
 
@@ -831,6 +832,7 @@ def patch_air(air: Path):
     bind_faces(air)
     lower_fragment_angles(air)
     fold_initial_clear(air)
+    patch_dodge_memory.patch_air(air, change)
     bind = air / "air_metal_bind.inc"
     draw = air / "air_metal_render_draw.inc"
     compute = air / "air_metal_dispatch.inc"
@@ -1069,6 +1071,7 @@ def patch_freedreno(fd: Path):
     if "pctx->flush(pctx, NULL, 0);\n      return;" not in sampler:
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
     track_tile_inputs(fd)
+    patch_dodge_memory.patch_freedreno(fd, change)
     patch_dodge_views.patch(fd, change)
     graphics_pressure(fd.parents[2] / "freedreno/ir3")
     # R55's expanded sysmem path increased GPU wait on the Today turn.
@@ -1138,6 +1141,7 @@ def motion_profile(rate: Path):
 
 
 def patch(driver: Path) -> None:
+    patch_dodge_memory.patch_driver(driver, change)
     encode_faces(driver)
     compact_stitching(driver)
     patch_dodge_variants.patch(driver, change)
