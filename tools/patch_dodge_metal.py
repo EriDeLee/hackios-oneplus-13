@@ -3,11 +3,12 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_memory,
+    from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_import, patch_dodge_memory,
                    patch_dodge_schedule, patch_dodge_variants, patch_dodge_views)
 else:
     import patch_dodge_access
     import patch_dodge_bindings
+    import patch_dodge_import
     import patch_dodge_memory
     import patch_dodge_schedule
     import patch_dodge_variants
@@ -1121,6 +1122,7 @@ def patch_freedreno(fd: Path):
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
     track_tile_inputs(fd)
     patch_dodge_memory.patch_freedreno(fd, change)
+    patch_dodge_import.patch(fd, change)
     patch_dodge_views.patch(fd, change)
     graphics_pressure(fd.parents[2] / "freedreno/ir3")
     patch_dodge_schedule.patch(fd.parents[2] / "freedreno/ir3", change)
