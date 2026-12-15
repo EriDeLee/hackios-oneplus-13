@@ -529,6 +529,10 @@ The iOS session continues after the helper exits.
 
 ### Metal and in-contact frame timing
 
+The [A830 Metal performance plan (中文)](docs/a830-performance-plan.zh-CN.md)
+sets out the 110 FPS 1% Low target, the measured bottlenecks and the
+validation steps for a dedicated Adreno 830 command path.
+
 Build `macos-only` for the Metal front end, AIR and kernel together. On
 R39 both compositor processes use an interactive completion worker.
 The driver drains completions in FIFO batches, reuses binding lookups
