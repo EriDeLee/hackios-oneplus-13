@@ -51,14 +51,15 @@ struct dc_packet {
 	uint32_t count, ecc, crc, header, rx;
 };
 
-/* CSID-lite 980 uses the lite 880 RX block. Lane order, lane count
- * and ECC settings are not a running input. Never reset a receiver
- * with a PHY selected, TPG enabled, capture armed or traffic seen. */
+/* R153: cold 980-lite has lane order 3210, ECC on, no PHY or TPG
+ * selected and only TOP.RESET_DONE unmasked. No RX or writer interrupt
+ * may be armed, not even bit 0 shared numerically with TOP.RESET_DONE. */
 static bool
-dc_csi_unrouted(uint32_t cfg0, uint32_t cfg1, uint32_t cap, uint32_t masks,
+dc_csi_unrouted(uint32_t cfg0, uint32_t cfg1, uint32_t cap, uint32_t top, uint32_t masks,
     const struct dc_packet *p)
 {
-	return !(cfg0 & ~0x000ffff3u) && !(cfg1 & ~0x45u) && !cap && !masks &&
+	bool cold = cfg0 == 0x32103u && cfg1 == 1 && top == 1;
+	return (cold || (!cfg0 && !cfg1 && !top)) && !cap && !masks &&
 	    !p->count && !p->ecc && !p->crc && !p->header && !p->rx;
 }
 

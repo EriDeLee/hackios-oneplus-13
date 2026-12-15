@@ -204,7 +204,7 @@ tap(unsigned x, unsigned y)
  * Store actual input times, not the requested duration, on the same
  * absolute clock as the kernel's direct transfer completions. */
 static bool
-timed_path(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms, unsigned hold)
+timed_path(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms, unsigned hold, bool brake)
 {
 	int x = (int)x0, y = (int)y0;
 	uint64_t start = mach_absolute_time();
@@ -222,8 +222,12 @@ timed_path(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms, unsi
 		/* Never replay a burst of obsolete moves after being descheduled. */
 		uint64_t at = elapsed > t ? elapsed : t;
 		if (at > total) at = total;
-		x = (int)x0 + (int)(((int64_t)x1 - x0) * (int64_t)at / (int64_t)total);
-		y = (int)y0 + (int)(((int64_t)y1 - y0) * (int64_t)at / (int64_t)total);
+		/* R143's linear stroke stopped sending MOVE at full velocity.
+		 * For the separate switcher trials decelerate while still in
+		 * contact. Hold timing begins only at the true endpoint. */
+		uint64_t progress = brake ? at * (2 * total - at) / total : at;
+		x = (int)x0 + (int)(((int64_t)x1 - x0) * (int64_t)progress / (int64_t)total);
+		y = (int)y0 + (int)(((int64_t)y1 - y0) * (int64_t)progress / (int64_t)total);
 		if (!send_one(ANNIBALE_TOUCH_MOVE, 0, x, y)) { ok = false; break; }
 		if (at == total) break;
 		t = (at / 8000 + 1) * 8000;
@@ -252,7 +256,7 @@ timed_path(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms, unsi
 static bool
 timed_swipe(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms)
 {
-	return timed_path(x0, y0, x1, y1, ms, 0);
+	return timed_path(x0, y0, x1, y1, ms, 0, false);
 }
 
 /* Long runs only: honor a host stop between contacts, never strand a

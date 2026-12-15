@@ -162,6 +162,11 @@ class MotionTests(unittest.TestCase):
             timing.capture(lines, 1, "action-switcher")
         with self.assertRaisesRegex(ValueError, "hold"):
             timing.capture([s.replace("1340000", "1350000") for s in lines], 1, "action-switcher-hold")
+        eased = [s.replace("action-id 16", "action-id 17") for s in lines]
+        with self.assertRaises(ValueError):
+            timing.capture(eased, 1, "action-switcher-hold")
+        a, = motion(eased, 1, "action-switcher-ease")["actions"]
+        self.assertEqual([a[k]["transfers"] for k in ("touch", "hold", "post")], [1, 1, 1])
         lines[1:3] = ["dodge-test: action-id 15"]
         lines[3] = "dodge-test: up-us 1750000"
         touch, = timing.capture(lines, 1, "action-icon-menu")

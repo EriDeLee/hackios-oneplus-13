@@ -26,16 +26,21 @@ action(const char *name, unsigned long long sequence, uint64_t deadline)
 		 * No motion samples while stationary, no menu command selected. */
 		{"action-icon-menu", 15, 136, 582, 0, 0, 750, 0},
 		{"action-switcher-hold", 16, 32768, 65100, 32768, 41800, 340, 650},
+		{"action-switcher-ease", 17, 32768, 65100, 32768, 41800, 340, 650},
+		{"action-switcher-short", 18, 32768, 65100, 32768, 49700, 480, 650},
+		{"action-today", 19, 11000, 38000, 54500, 38000, 360, 0},
+		{"action-leave-today", 20, 54500, 38000, 11000, 38000, 360, 0},
+		{"action-groups-back", 21, 32768, 27000, 32768, 34000, 420, 0},
 	};
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		if (strcmp(name, paths[i].name)) continue;
 		uint64_t now = mach_absolute_time();
-		if (now >= deadline || deadline - now < 2000000000ull * tb.denom / tb.numer ||
+		if (now >= deadline || deadline - now < 2300000000ull * tb.denom / tb.numer ||
 		    !still_requested(sequence)) return false;
 		note("action-id", paths[i].id);
 		if (paths[i].to_x) {
 			if (!timed_path(paths[i].x, paths[i].y, paths[i].to_x, paths[i].to_y,
-			    paths[i].ms, paths[i].hold)) return false;
+			    paths[i].ms, paths[i].hold, paths[i].id == 17 || paths[i].id == 18)) return false;
 		} else {
 			uint64_t start = mach_absolute_time();
 			if (!press(paths[i].x, paths[i].y, paths[i].ms)) return false;

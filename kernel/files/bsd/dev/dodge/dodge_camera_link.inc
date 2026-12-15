@@ -187,11 +187,11 @@ dc_csi_cold(struct dc_link *l, bool initial)
 	uint32_t a = reg_rd(csid_lite_base, CAM980_RX_CFG0), b = reg_rd(csid_lite_base, CAM980_RX_CFG1);
 	uint32_t cap = reg_rd(csid_lite_base, 0x208);
 	uint32_t top = reg_rd(csid_lite_base, CAM980_TOP_MASK), rx = reg_rd(csid_lite_base, CAM980_RX_MASK);
-	uint32_t masks = top | rx | reg_rd(csid_lite_base, CAM980_BUF_MASK) |
+	uint32_t masks = rx | reg_rd(csid_lite_base, CAM980_BUF_MASK) |
 	    reg_rd(csid_lite_base, CAM980_PATH_MASK);
 	struct dc_packet snap = dc_packet_state();
 	bool idle = cam_native_idle();
-	printf("dodge: CSI cold v2 %u %u %#x %#x %#x %#x %#x %#x %u %#x %#x %#x %#x\n",
+	printf("dodge: CSI cold v3 %u %u %#x %#x %#x %#x %#x %#x %u %#x %#x %#x %#x\n",
 	    (unsigned)initial, (unsigned)idle, a, b, cap, top, rx, masks, snap.count,
 	    snap.header, snap.ecc, snap.crc, snap.rx);
 	if (initial) {
@@ -201,7 +201,7 @@ dc_csi_cold(struct dc_link *l, bool initial)
 		    reg_rd(cam_crm_base, CAM_CRM_RT_SW + 4), reg_rd(cam_crm_base, CAM_CRM_RT_SW + 8),
 		    reg_rd(cam_crm_base, CAM_CRM_RT_IRQ), reg_rd(cam_crm_base, CAM_CRM_RT_IRQ + 8));
 	}
-	if (!idle || !dc_csi_unrouted(a, b, cap, masks, &snap)) return false;
+	if (!idle || !dc_csi_unrouted(a, b, cap, top, masks, &snap)) return false;
 	if (initial) {
 		l->cold0 = a;
 		l->cold1 = b;

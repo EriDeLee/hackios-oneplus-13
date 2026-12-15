@@ -1854,8 +1854,10 @@ PATH_TO_STOCK_CAMERA_KO` as well as `--main-camera-module` when building
 the helper. Only the two verified mode-7 register tables (1,728 bytes)
 are staged from this module. `--camera-burst link` checks the receive
 clock path and PHY5 reference generator. `--camera-burst packets` also
-checks fresh VC0 RAW10 headers, word count and receive errors. Neither
-experiment enables an image writer.
+checks fresh VC0 RAW10 headers, word count and receive errors. The
+separate `--camera-burst fabric` trial checks the idle IFE-lite
+interconnect and its 200 MHz clock request without starting the sensor.
+These experiments leave the image writer disabled.
 
 `--haptic identify` checks the PMIH010X channels, `--haptic pulse`
 requests a bounded two-period drive and `--haptic ios` accepts the iOS

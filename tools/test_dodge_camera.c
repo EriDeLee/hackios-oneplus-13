@@ -134,13 +134,15 @@ int
 main(void)
 {
 	struct dc_packet empty = {0}, packet = { .count = 1488, .header = 0x2b09b0 };
-	CHECK(dc_csi_unrouted(0, 0, 0, 0, &empty));
-	CHECK(dc_csi_unrouted(0x32103, 1, 0, 0, &empty));
-	CHECK(!dc_csi_unrouted(DC_CSI_RX0, DC_CSI_RX1, 0, 0, &empty));
-	CHECK(!dc_csi_unrouted(1u << 27, 0, 0, 0, &empty));
-	CHECK(!dc_csi_unrouted(0, 0, DC_CSI_CAPTURE, 0, &empty));
-	CHECK(!dc_csi_unrouted(0, 0, 0, 1, &empty));
-	CHECK(!dc_csi_unrouted(0, 0, 0, 0, &packet));
+	CHECK(dc_csi_unrouted(0, 0, 0, 0, 0, &empty));
+	CHECK(dc_csi_unrouted(0x32103, 1, 0, 1, 0, &empty));
+	CHECK(!dc_csi_unrouted(0x32103, 1, 0, 1, 1, &empty));
+	CHECK(!dc_csi_unrouted(0x32103, 1, 0, 3, 0, &empty));
+	CHECK(!dc_csi_unrouted(DC_CSI_RX0, DC_CSI_RX1, 0, 0, 0, &empty));
+	CHECK(!dc_csi_unrouted(1u << 27, 0, 0, 0, 0, &empty));
+	CHECK(!dc_csi_unrouted(0, 0, DC_CSI_CAPTURE, 0, 0, &empty));
+	CHECK(!dc_csi_unrouted(0, 0, 0, 0, 1, &empty));
+	CHECK(!dc_csi_unrouted(0, 0, 0, 0, 0, &packet));
 	CHECK(dc_packets_match(&empty, &packet));
 	for (unsigned fail = 0; fail < 8; ++fail) {
 		struct dc_packet old = empty, v = packet;

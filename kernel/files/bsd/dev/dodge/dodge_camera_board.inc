@@ -7,6 +7,7 @@
 #include "dodge_camera_burst.inc"
 #include "dodge_camera_rail.h"
 #include "dodge_camera_link.inc"
+#include "dodge_camera_fabric.inc"
 
 /* The four AO clock enables at the end of cam_cc_sun_probe in the
  * original .402 vendor_boot. No resets or PLL programming are needed. */
@@ -474,19 +475,25 @@ dc_burst_probe(struct dodge_cam_board *b)
 		 * confirmed twice in R143/R145. No vote or down-transition here. */
 		if (initial[0] != DC_PHY_POWERED || initial[1] != DC_PHY_POWERED || !b->phy_program) return;
 		struct dc_link link = {0};
+		struct dc_fabric fabric = {0};
 		struct dc_phy_state state;
 		bool ready = dc_link_up(&link);
 		bool packets = false;
-		if (ready && b->burst == 4 && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
+		bool bus = false;
+		if (ready && b->burst >= 4 && dc_phy_observe(b, 0, &state) == DC_PHY_POWERED &&
 		    dc_phy_observe(b, 1, &state) == DC_PHY_POWERED) {
-			packets = dc_link_packets(&link, b->phy_program, &b->observed);
+			if (b->burst == 4) packets = dc_link_packets(&link, b->phy_program, &b->observed);
+			if (b->burst == 5 && dc_csi_cold(&link, true))
+				bus = dc_rt_up(&fabric) && dc_csi_cold(&link, false);
 		}
 		if (b->observed.attempted && !b->observed.stopped) {
 			if (!dc_gpio(b, 0, 0x44, 0)) b->rx.blocked = true;
 			dc_burst_wait(1000);
 		}
-		if (!b->rx.blocked && !dc_link_down(&link)) b->rx.blocked = true;
-		b->burst_ok = ready && !b->rx.blocked && (b->burst == 3 || packets);
+		if (!b->rx.blocked && (!dc_rt_down(&fabric) || !dc_link_down(&link))) b->rx.blocked = true;
+		if (b->burst == 5) printf("dodge: CSI fabric v1 %u %u %u %u %u %u\n", fabric.stage,
+		    (unsigned)bus, fabric.gates, (unsigned)fabric.voted, fabric.gcc, (unsigned)b->rx.blocked);
+		b->burst_ok = ready && !b->rx.blocked && (b->burst == 3 || packets || bus);
 		printf("dodge: PHY5 link v1 %u %u %u %u %u %u %u %u %u %u\n",
 		    b->burst, link.step, link.level, (unsigned)ready, (unsigned)packets, link.gates, link.roots,
 		    (unsigned)link.crm, (unsigned)b->rx.blocked, (unsigned)b->burst_ok);
@@ -566,7 +573,7 @@ dodge_camera_identify(void)
 		uint32_t rx = 0;
 		board.rx.requested = PE_parse_boot_argn("dodge_camera_rx", &rx, sizeof(rx)) && rx == 1;
 		if (PE_parse_boot_argn("dodge_burst", &board.burst, sizeof(board.burst)) &&
-		    (!board.rx.requested || board.burst < 1 || board.burst > 4)) return;
+		    (!board.rx.requested || board.burst < 1 || board.burst > 5)) return;
 		if (board.burst >= 3 && !(board.phy_program = dc_phy_program())) {
 			printf("dodge: invalid PHY5 program before power\n");
 			return;

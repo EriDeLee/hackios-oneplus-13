@@ -20,8 +20,10 @@ ACTIONS = {"action-settings": (1, 70), "action-home": (2, 240), "action-switcher
            "action-list-down": (7, 380), "action-list-up": (8, 380), "action-library": (9, 350),
            "action-groups-down": (10, 400), "action-groups-up": (11, 400), "action-control": (12, 450),
            "action-notices": (13, 450), "action-dismiss": (14, 250),
-           "action-icon-menu": (15, 750), "action-switcher-hold": (16, 990)}
-HOLDS_US = {3: (280000, 280000), 16: (340000, 650000)}
+           "action-icon-menu": (15, 750), "action-switcher-hold": (16, 990),
+           "action-switcher-ease": (17, 990), "action-switcher-short": (18, 1130),
+           "action-today": (19, 360), "action-leave-today": (20, 360), "action-groups-back": (21, 420)}
+HOLDS_US = {3: (280000, 280000), 16: (340000, 650000), 17: (340000, 650000), 18: (480000, 650000)}
 ACTION = re.compile(r"\bdodge-test: (action-id|drag-stop-us|observed-us) (\d+)\s*$")
 CONTACT = re.compile(r"\bdodge-test: (down|up)-us (\d+)\s*$")
 LATE = re.compile(r"\bdodge-test: touch-worst-us (\d+)\s*$")
