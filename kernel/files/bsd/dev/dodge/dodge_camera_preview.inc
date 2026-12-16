@@ -24,11 +24,29 @@ dodge_camera_supply(bool ready)
 	__atomic_store_n(&dc_lease, ready ? dc_us() + 8000000 : 0, __ATOMIC_RELEASE);
 }
 
-static bool
-dc_live(uint64_t now)
+enum { DC_PREVIEW_FRAMES = 1440, DC_PREVIEW_US = 60000000, DC_PREVIEW_IDLE_US = 2000000 };
+
+/* A pending timer cannot intervene while capture or read holds cam_lock.
+ * Recheck at each ownership change, including after the writer wait. */
+static uint64_t
+dc_remaining(uint64_t now)
 {
-	return now < __atomic_load_n(&dc_lease, __ATOMIC_ACQUIRE) && now >= dc_opened &&
-	    now - dc_opened < 60000000 && dc_session.frames < 1440;
+	uint64_t limit = __atomic_load_n(&dc_lease, __ATOMIC_ACQUIRE);
+	if (now < dc_opened || now >= limit || now - dc_opened >= DC_PREVIEW_US) return 0;
+	uint64_t left = DC_PREVIEW_US - (now - dc_opened);
+	if (limit - now < left) left = limit - now;
+	if (dc_last_call) {
+		if (now < dc_last_call || now - dc_last_call >= DC_PREVIEW_IDLE_US) return 0;
+		uint64_t idle = DC_PREVIEW_IDLE_US - (now - dc_last_call);
+		if (idle < left) left = idle;
+	}
+	return left;
+}
+
+static bool
+dc_preview_live(void)
+{
+	return dc_remaining(dc_us()) != 0;
 }
 
 static void
@@ -37,27 +55,27 @@ dc_stop_preview(void)
 	thread_call_cancel(dc_expiry);
 	if (!dc_session.powered) return;
 	bool ok = dc_video_end(&dc_session);
+	if (!ok) dc_session.failed = true;
 	printf("dodge: preview stopped v1 %u %u %u %u\n", dc_session.frames, (unsigned)ok,
 	    (unsigned)dc_session.failed, (unsigned)dc_board_held);
 }
 
-static void
+static bool
 dc_timer(void)
 {
-	uint64_t deadline;
-	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+	uint64_t deadline, left = dc_remaining(dc_us());
+	if (!left) return false;
+	unsigned ms = left < 500000 ? (unsigned)((left + 999) / 1000) : 500;
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(dc_expiry, deadline);
+	return true;
 }
 
 static void
 dc_expire(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
 {
 	lck_mtx_lock(cam_lock);
-	if (dc_session.powered) {
-		uint64_t now = dc_us();
-		if (!dc_live(now) || now < dc_last_call || now - dc_last_call > 2000000) dc_stop_preview();
-		else dc_timer();
-	}
+	if (dc_session.powered && !dc_timer()) dc_stop_preview();
 	lck_mtx_unlock(cam_lock);
 }
 
@@ -88,6 +106,7 @@ static int
 dc_capture(struct annibale_camera_capture *out)
 {
 	struct dc_video *v = &dc_session;
+	if (v->running && !dc_preview_live()) goto fail;
 	if (v->readable) return EBUSY;
 	if (!v->running) {
 		if (dc_spent) return ENXIO;
@@ -95,11 +114,14 @@ dc_capture(struct annibale_camera_capture *out)
 		if (now >= __atomic_load_n(&dc_lease, __ATOMIC_ACQUIRE)) return EAGAIN;
 		dc_spent = true;
 		dc_opened = now;
+		dc_last_call = 0;
 		if (!dc_video_begin(v, dc_session_sensor, dc_session_phy)) goto fail;
 	}
-	if (!dc_live(dc_us()) || !dc_video_take(v, true)) goto fail;
+	if (!dc_preview_live() || v->frames >= DC_PREVIEW_FRAMES ||
+	    !dc_video_take(v, v->frames + 1 < DC_PREVIEW_FRAMES, dc_preview_live) ||
+	    !dc_preview_live()) goto fail;
 	dc_last_call = dc_us();
-	dc_timer();
+	if (!dc_timer()) goto fail;
 	bzero(out, sizeof(*out));
 	out->state = ANNIBALE_CAM_CAPTURE_STREAMING;
 	out->flags = ANNIBALE_CAM_CAPTURE_BUF_DONE | ANNIBALE_CAM_CAPTURE_ADDR_MATCH;
@@ -152,7 +174,11 @@ dc_read_frame(dev_t dev __unused, struct uio *uio, int flags __unused)
 	lck_mtx_lock(cam_lock);
 	if (!dc_owner || dc_owner != proc_selfpid() || !v->running || !v->readable ||
 	    v->ready > 1 || v->ready == v->queued) err = EAGAIN;
-	else if (uio_resid(uio) != (user_ssize_t)(sizeof(frame) + DC_RAW_BYTES)) err = EINVAL;
+	else if (!dc_preview_live()) {
+		v->failed = true;
+		dc_stop_preview();
+		err = EIO;
+	} else if (uio_resid(uio) != (user_ssize_t)(sizeof(frame) + DC_RAW_BYTES)) err = EINVAL;
 	else {
 		bzero(&frame, sizeof(frame));
 		memcpy(frame.magic, ANNIBALE_CAMERA_MAGIC, sizeof(frame.magic));
@@ -172,11 +198,15 @@ dc_read_frame(dev_t dev __unused, struct uio *uio, int flags __unused)
 		frame.gain = frame.gain_unity = frame.gain_max = 1;
 		frame.frame_lines = frame.frame_lines_min = frame.frame_lines_max = 2380;
 		err = uiomove((caddr_t)&frame, sizeof(frame), uio);
+		if (!err && !dc_preview_live()) err = EIO;
 		if (!err) err = uiomove((caddr_t)(cam_region_vbase + v->ready * DC_RAW_SLOT), DC_RAW_BYTES, uio);
-		if (!dc_video_return(v) || err) {
+		if (!dc_video_return(v) || err || !dc_preview_live()) {
 			v->failed = true;
 			dc_stop_preview();
 			if (!err) err = EIO;
+		} else if (v->frames == DC_PREVIEW_FRAMES) {
+			dc_stop_preview();
+			if (v->failed) err = EIO;
 		}
 	}
 	lck_mtx_unlock(cam_lock);
@@ -203,5 +233,9 @@ dc_publish(const uint8_t *sensor, const uint8_t *phy)
 	dc_session_phy = phy;
 	int major = cdevsw_add(-1, &dc_cdev);
 	if (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
-	    0444, "annibale-camera")) printf("dodge: camera preview ready v1 1984 1488 2480 24\n");
+	    0444, "annibale-camera")) {
+		printf("dodge: preview limits v2 %u %u %u\n", (unsigned)DC_PREVIEW_FRAMES,
+		    (unsigned)DC_PREVIEW_US, (unsigned)DC_PREVIEW_IDLE_US);
+		printf("dodge: camera preview ready v1 1984 1488 2480 24\n");
+	}
 }

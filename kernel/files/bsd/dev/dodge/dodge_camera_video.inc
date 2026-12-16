@@ -52,7 +52,7 @@ dc_video_begin(struct dc_video *v, const uint8_t *sensor, const uint8_t *phy)
 }
 
 static bool
-dc_video_take(struct dc_video *v, bool more)
+dc_video_take(struct dc_video *v, bool more, bool (*permitted)(void))
 {
 	if (!v->running || v->readable || v->failed || v->queued > 1 || !v->dma.translated) return false;
 	struct dc_writer *w = &v->writer;
@@ -60,7 +60,7 @@ dc_video_take(struct dc_video *v, bool more)
 	uint32_t wanted = DC_RAW_WM + slot * (DC_RAW_SLOT >> 8);
 	if (!dc_writer_wait(w, wanted)) return false;
 	uint64_t stamp = mach_absolute_time();
-	if (stamp <= v->stamp) return false;
+	if (stamp <= v->stamp || (permitted && !permitted())) return false;
 	struct dc_packet p = dc_packet_state();
 	if (p.crc || p.ecc || (p.rx & 0x019fb800u) ||
 	    (p.header & 0x7ffffffu) != (DC_CSI_RAW10 << 16 | DC_CSI_ROW_BYTES) ||
@@ -73,7 +73,8 @@ dc_video_take(struct dc_video *v, bool more)
 		csid_wr(CAM980_BUF_CLEAR, CAM980_RDI0_DONE);
 		csid_wr(CAM980_IRQ_COMMAND, 1);
 		if (!cam_poll(csid_lite_base, CAM980_BUF_STATUS, CAM980_RDI0_DONE, 0, 5000) ||
-		    reg_rd(csid_lite_base, CAM980_WM_CONSUMED) != wanted || reg_rd(csid_lite_base, CAM980_WM_FIFO))
+		    reg_rd(csid_lite_base, CAM980_WM_CONSUMED) != wanted || reg_rd(csid_lite_base, CAM980_WM_FIFO) ||
+		    (permitted && !permitted()))
 			return false;
 		csid_wr(CAM980_WM_ADDRESS, DC_RAW_WM + next * (DC_RAW_SLOT >> 8));
 		csid_wr(CAM980_RUP_AUP, CAM980_RUP_AUP_RDI0);

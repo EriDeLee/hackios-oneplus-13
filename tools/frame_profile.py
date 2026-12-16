@@ -25,6 +25,7 @@ MAP = re.compile(r"dodge: map v([12]) ((?:\d+ ){6}\d+)(?: (\d+))?\s*$")
 MAP_PHASES = ("before_relock_us", "relock_us", "reserve_handle_us", "map_pages_us", "publish_finish_us")
 WIRE = re.compile(r"dodge: wire v1 ((?:\d+ ){5}\d+)\s*$")
 WIRE_PHASES = ("lookup_and_reap_us", "descriptor_and_retry_us", "ownership_us", "prepare_us", "after_prepare_us")
+PAGING = re.compile(r"dodge: paging v1 ((?:\d+ ){10}\d+)\s*$")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
@@ -158,7 +159,7 @@ def clock_offset(anchors, samples):
 class Timeline:
     def __init__(self, lines, touches):
         queued, retired, self.refs, self.sources = {}, {}, {}, {}
-        self.scratch, self.roles, self.mapping, self.wiring = {}, {}, {}, {}
+        self.scratch, self.roles, self.mapping, self.wiring, self.paging = {}, {}, {}, {}, {}
         anchors, samples = set(), set()
         for line in lines:
             if "tl: Q " in line and (m := QUEUE.search(line)):
@@ -206,13 +207,20 @@ class Timeline:
                 if not 0 < fence < 1 << 27 or not marks[0] or marks != sorted(marks):
                     raise ValueError("invalid wiring timestamps")
                 unique(self.wiring, fence, marks)
+            elif "dodge: paging v1 " in line and (m := PAGING.search(line)):
+                fence, start, end, cpu, calls, waited, before, after, reserve, low, goal = map(int, m[1].split())
+                if (not 0 < fence < 1 << 27 or not 0 < start <= end or
+                        not 0 < low < goal <= 1 << 20 or max(before, after, reserve) > 1 << 20 or
+                        not calls and waited or waited > end - start + 1):
+                    raise ValueError("invalid paging observation")
+                unique(self.paging, fence, (start, end, cpu, calls, waited, before, after, reserve, low, goal))
             elif "GPU recovery completed" in line or "dodge: GPU terminal" in line:
                 raise ValueError("GPU recovery or loss in capture")
 
         self.jobs = []
         self.clock = None
         if not (queued or retired or anchors or samples or self.refs or self.sources or
-                self.scratch or self.roles or self.mapping or self.wiring):
+                self.scratch or self.roles or self.mapping or self.wiring or self.paging):
             return
         offset, self.clock = clock_offset(anchors, samples)
         down, up = touches[0].down, touches[-1].up
@@ -250,6 +258,9 @@ class Timeline:
                 if (fence not in self.mapping or self.mapping[fence][1] is None or
                         wire[0] != self.mapping[fence][0][0] or wire[-1] > self.mapping[fence][0][1]):
                     raise ValueError("wiring timestamps outside the matching allocation")
+            if fence in self.paging and (fence not in self.wiring or
+                                         self.paging[fence][:2] != tuple(self.wiring[fence][-2:])):
+                raise ValueError("paging observation outside the matching prepare")
             if self.jobs and (self.jobs[-1].end > job.start or self.jobs[-1].queued > job.queued):
                 raise ValueError("overlapping or unordered GPU jobs")
             self.jobs.append(job)
@@ -273,6 +284,26 @@ class Timeline:
         """Partition before_relock_us only; never add these times to their parent."""
         marks = [*self.wiring[fence], self.mapping[fence][0][1]]
         return {key: b - a for key, (a, b) in zip(WIRE_PHASES, pairwise(marks), strict=True)}
+
+    def prepare_observation(self, fence):
+        """Thread CPU and blocking vm_page_wait intervals can overlap; neither is additive."""
+        start, end, cpu, calls, waited, before, after, reserve, low, goal = self.paging[fence]
+        return {"prepare_us": end - start, "thread_us": cpu if cpu <= end - start + 1 else None,
+                "page_wait_calls": calls, "page_wait_us": waited, "free_before": before, "free_after": after,
+                "reserved_pages": reserve, "wake_pages": low, "target_pages": goal}
+
+    def preparations(self, span):
+        """Return whole calls inside the window, only for a validated first-use submission."""
+        items = []
+        for job in self.jobs:
+            if job.fence not in self.wiring:
+                continue
+            start, end = self.wiring[job.fence][-2:]
+            if span.down <= start <= end <= span.up:
+                items.append({"fence": job.fence, "capacity_bytes": self.scratch[job.fence][2],
+                              "begin_us": start, "end_us": end, "prepare_us": end - start,
+                              "paging": self.prepare_observation(job.fence) if job.fence in self.paging else None})
+        return sorted(items, key=lambda r: r["begin_us"])
 
     def history(self, job):
         """Last uses of the same surface objects, not a read/write dependency graph."""
@@ -362,6 +393,7 @@ class Timeline:
         allocations = Counter()
         mapped = Counter()
         wired = Counter()
+        paging = Counter()
         for touch in touches:
             for job, us in self.intersect(touch.down, touch.up):
                 work[job.client] += us
@@ -383,6 +415,16 @@ class Timeline:
                     if job.fence in self.wiring:
                         wired.update(self.wire_phases(job.fence))
                         wired["samples"] += 1
+                    if job.fence in self.paging:
+                        obs = self.prepare_observation(job.fence)
+                        paging["samples"] += 1
+                        paging["below_wake_before"] += obs["free_before"] < obs["wake_pages"]
+                        paging["with_page_wait"] += bool(obs["page_wait_calls"])
+                        for key in ("prepare_us", "page_wait_calls", "page_wait_us"):
+                            paging[key] += obs[key]
+                        if obs["thread_us"] is not None:
+                            paging["thread_samples"] += 1
+                            paging["thread_us"] += obs["thread_us"]
                     segments = self.mapping[job.fence][1]
                     if segments:
                         mapped["segmented_samples"] += 1
@@ -414,6 +456,8 @@ class Timeline:
             allocations["longest_per_submit_phases"] = dict(mapped)
         if wired:
             allocations["inside_before_relock"] = dict(wired)
+        if paging:
+            allocations["inside_prepare"] = dict(paging)
         return {
             "clock": self.clock,
             "paired": sum(touches[0].down <= j.queued <= touches[-1].up for j in self.jobs),
@@ -460,6 +504,8 @@ class Timeline:
                     info["source"]["first_use"]["phases"] = self.map_phases(fence)
                     if fence in self.wiring:
                         info["source"]["first_use"]["inside_before_relock"] = self.wire_phases(fence)
+                    if fence in self.paging:
+                        info["source"]["first_use"]["inside_prepare"] = self.prepare_observation(fence)
                     segments = self.mapping[fence][1]
                     if segments:
                         info["source"]["first_use"]["physical_segments"] = segments

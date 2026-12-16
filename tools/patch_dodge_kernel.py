@@ -47,7 +47,8 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
     # Apply after the K90 zalloc change. The file/GPU drivers are overlaid
     # from xnu/files after the Apple patches, so edit those sources directly.
     patches = kdir / "xnu26" / "patches"
-    names = ("dodge-ramboot-memory.patch", "dodge-process-exits.patch", "dodge-ui-placement.patch")
+    names = ("dodge-ramboot-memory.patch", "dodge-process-exits.patch", "dodge-ui-placement.patch",
+             "dodge-page-lead.patch")
     for name in names:
         source = repo_root / "kernel" / "patches" / name
         (patches / name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
@@ -55,6 +56,12 @@ def patch_ramboot_memory(kdir: Path, repo_root: Path) -> None:
     replace_once(patches / "series", last, last + "".join(n + "\n" for n in names))
 
     bsd = kdir / "xnu" / "files" / "bsd"
+    vm = bsd.parent / "osfmk/vm"
+    vm.mkdir(parents=True, exist_ok=True)
+    for name in ("dodge_wire.h", "dodge_wire.inc"):
+        shutil.copy2(repo_root / "kernel/files/osfmk/vm" / name, vm / name)
+    shutil.copy2(vm / "dodge_wire.h", bsd.parent / "iokit/Kernel/dodge_wire.h")
+    shutil.copy2(repo_root / "kernel/files/bsd/dev/adreno8/dodge_perf.h", vm / "dodge_perf.h")
     replace_once(
         bsd / "miscfs" / "ramfs" / "ramfs.c",
         """\treturn kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags, VM_KERN_MEMORY_FILE) == KERN_SUCCESS ?
@@ -555,6 +562,7 @@ dodgeTargetReport(void)
 \tgpuGarbageFlush(&garbage);
 \tbool timeWire = gpu_log && fDodgeDisplayClient && size >= DODGE_LARGE_TARGET;
 \tuint64_t cleared = timeWire ? mach_absolute_time() : 0, created = 0, charged = 0, pinned = 0;
+\tdodge_paging paging = {};
 \t/*
 \t * Memory of the buffer's own""",
     )
@@ -589,12 +597,17 @@ dodgeTargetReport(void)
 \t\tif (memory != NULL) {
 \t\t\tif (timeWire) created = mach_absolute_time();
 \t\t\towned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+\t\t\tunsigned slot = timeWire ? dodge_wire_enter(&paging) : 0;
 \t\t\tif (timeWire) charged = mach_absolute_time();
+\t\t\tuint64_t startCPU = slot ? thread_get_runtime_self() : 0;
 \t\t\twired = memory->prepare();
+\t\t\tif (slot) paging.cpu = thread_get_runtime_self() - startCPU;
 \t\t\tif (timeWire) pinned = mach_absolute_time();
+\t\t\tif (slot) dodge_wire_leave(slot, &paging);
 \t\t}
 \t\tif (size == requested || wired == kIOReturnSuccess) break;
 \t\tOSSafeReleaseNULL(memory);
+\t\tpaging = {};
 \t\tsize = requested;
 \t}""",
     )
@@ -637,11 +650,13 @@ def patch_frame_trace(xfiles: Path) -> None:
     # Attribute the slowest matching allocation to intervals in the same
     # call. Optional stack storage avoids a shared timestamp across unlocks
     # in reclaimSpace. Neither imports nor the reuse path collect marks.
-    replace_once(cpp, "struct gpu_garbage;", """struct gpu_garbage;
+    replace_once(cpp, "struct gpu_garbage;", """#include "dodge_wire.h"
+struct gpu_garbage;
 struct dodge_map_clock {
 \tuint64_t allocated, locked, reserved, filled;
 \tuint32_t segments;
 \tuint64_t cleared, created, charged, pinned;
+\tdodge_paging paging;
 };""")
     signature = "uint32_t * handle, IOReturn * error,\n"
     replace_once(cpp, signature + "\t    struct gpu_garbage * garbage = NULL);",
@@ -685,7 +700,7 @@ struct dodge_map_clock {
     replace_once(memory, "\tgGPUStat.locking += mach_absolute_time() - allocated;",
                  """\tuint64_t locked = mach_absolute_time();
 \tgGPUStat.locking += locked - allocated;
-\tdodge_map_clock marks = {allocated, locked, 0, 0, 0, cleared, created, charged, pinned};
+\tdodge_map_clock marks = {allocated, locked, 0, 0, 0, cleared, created, charged, pinned, paging};
 \tbool bySegment = fDodgeDisplayClient && requested >= DODGE_LARGE_TARGET;""")
     replace_once(memory, "\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);",
                  """\tb = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage,
@@ -777,6 +792,17 @@ static uint32_t dodgeNextAllocation;
 \t\t\t\t\t    (unsigned long long)(begin_ns / 1000), (unsigned long long)(ns[0] / 1000),
 \t\t\t\t\t    (unsigned long long)(ns[1] / 1000), (unsigned long long)(ns[2] / 1000),
 \t\t\t\t\t    (unsigned long long)(ns[3] / 1000));
+\t\t\t\t\tconst dodge_paging &p = marks.paging;
+\t\t\t\t\tif (p.target && p.minimum && p.minimum < p.target) {
+\t\t\t\t\t\tuint64_t cpu, waited;
+\t\t\t\t\t\tabsolutetime_to_nanoseconds(p.cpu, &cpu);
+\t\t\t\t\t\tabsolutetime_to_nanoseconds(p.waited, &waited);
+\t\t\t\t\t\tannibale_tl("dodge: paging v1 %u %llu %llu %llu %u %llu %u %u %u %u %u\\n",
+\t\t\t\t\t\t    request->fence, (unsigned long long)(ns[2] / 1000),
+\t\t\t\t\t\t    (unsigned long long)(ns[3] / 1000), (unsigned long long)(cpu / 1000),
+\t\t\t\t\t\t    p.calls, (unsigned long long)(waited / 1000), p.before, p.after,
+\t\t\t\t\t\t    p.reserved, p.minimum, p.target);
+\t\t\t\t\t}
 \t\t\t\t}
 \t\t\t}
 \t\t}""")

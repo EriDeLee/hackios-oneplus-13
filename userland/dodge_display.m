@@ -61,10 +61,11 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProfilePocket, ProfileMetrics, ProfileBarItems, ProfileChildren,
     ProfileClockLayout, ProfileClockFrames, ProfileClockAdaptive, ProfileClockCompact,
     ProfileClockSubtitle, ProfileClockWidth, ProfileClockMax, ProfileClockAlpha, ProfileClockRect,
-    ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady, Count };
+    ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady,
+    HomeProvider, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
-static bool profile_grids;
+static bool profile_grids, warm_switcher;
 static unsigned shift = 10;
 
 static void
@@ -275,6 +276,15 @@ image_added(const struct mach_header *header, intptr_t slide)
 	install(LeafImage, "SBLeafIcon", false, image, signature, (IMP)leaf_image);
 }
 
+static bool
+display_arg(const char *args, const char *token)
+{
+	size_t n = strlen(token);
+	for (const char *p = args; (p = strstr(p, token)); p += n)
+		if ((p == args || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return true;
+	return false;
+}
+
 __attribute__((constructor)) static void
 dodge_display_start(void)
 {
@@ -284,18 +294,17 @@ dodge_display_start(void)
 	size_t size = sizeof(args);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0)) return;
 	args[sizeof(args) - 1] = 0;
-	const char *key = "dodge_ui_scale=4";
-	const char *arg = strstr(args, key);
-	if (!arg || (arg != args && arg[-1] != ' ') ||
-	    (arg[strlen(key)] && arg[strlen(key)] != ' ')) return;
+	if (!display_arg(args, "dodge_ui_scale=4")) return;
 	springboard = !strcmp(name, "SpringBoard");
-	profile_grids = springboard && strstr(args, "xfm_log=1") &&
-	    strstr(args, "dodge_timing=1") && strstr(args, "dodge_gestures=1");
+	bool timed = display_arg(args, "dodge_timing=1") && display_arg(args, "dodge_gestures=1");
+	profile_grids = springboard && timed && display_arg(args, "xfm_log=1");
+	/* Userland-only A/B. The plain timed group has no PaperBoard hooks. */
+	warm_switcher = springboard && timed && display_arg(args, "dodge_perf=15") &&
+	    display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
-	if ((springboard || preferences) && strstr(args, "dodge_timing=1") &&
-	    strstr(args, "dodge_gestures=1") && strstr(args, "xfm_log=1") &&
-	    strstr(args, "gpu_tl=1") && strstr(args, "gpu_log=1")) {
+	if ((springboard || preferences) && timed && display_arg(args, "xfm_log=1") &&
+	    display_arg(args, "gpu_tl=1") && display_arg(args, "gpu_log=1")) {
 		turn_role = springboard ? 1 : 2;
 		dispatch_async(dispatch_get_main_queue(), ^{ install_turn_observers(); });
 	}

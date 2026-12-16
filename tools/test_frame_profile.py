@@ -271,6 +271,30 @@ class FrameTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wiring"):
                 profile(lines + [bad], 7, "glide")
 
+    def test_paging_is_same_thread_inside_exact_prepare_not_unclaimed_wall_time(self):
+        lines = scene() + ["dodge: scratch 4 2 0 37748736 994000 1000000",
+                           "dodge: map v2 4 994000 997000 997000 998300 999900 1000000 132"]
+        wire = "dodge: wire v1 4 994000 994113 994200 994217 996997"
+        observation = "dodge: paging v1 4 994217 996997 1001 3 1920 1122 870 200 1500 2000"
+        stats = profile(lines + [wire, observation, observation], 7, "glide")
+        use = stats["tail"][0]["gpu"]["source"]["first_use"]["inside_prepare"]
+        self.assertEqual((use["prepare_us"], use["thread_us"], use["page_wait_us"]), (2780, 1001, 1920))
+        self.assertEqual(stats["gpu"]["first_use"]["inside_prepare"],
+                         dict(samples=1, below_wake_before=1, with_page_wait=1, prepare_us=2780,
+                              page_wait_calls=3, page_wait_us=1920, thread_samples=1, thread_us=1001))
+        touch = Touch(994217, 996997, ())
+        coverage = [Touch(1000000, 1050000, ())]
+        tr = Timeline(lines + [wire, observation.replace("1001", "4000")], coverage)
+        self.assertIsNone(tr.preparations(touch)[0]["paging"]["thread_us"])
+        self.assertFalse(tr.preparations(Touch(touch.down + 1, touch.up, ())))
+        self.assertIsNone(Timeline(lines + [wire], coverage).preparations(touch)[0]["paging"])
+        with self.assertRaisesRegex(ValueError, "paging"):
+            profile(lines + [observation], 7, "glide")
+        for a, b in (("994217", "994216"), ("996997", "996998"), ("3 1920", "0 1920"),
+                     ("1920", "2782"), ("1500", "2000"), ("1122", "4294967295")):
+            with self.assertRaisesRegex(ValueError, "paging"):
+                profile(lines + [wire, observation.replace(a, b)], 7, "glide")
+
     def test_turns_use_gap_start_and_independent_job_start(self):
         # Two cycles, one complete Today-side reversal. Both endpoints
         # resemble this reversal modulo one second, but neither is a turn.

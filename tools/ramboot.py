@@ -83,7 +83,8 @@ BATTERY_ARGS = "batt_dsp=4 batt_dsp_wait=20"
 BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
-               "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13, "native-fit": 14}
+               "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13, "native-fit": 14,
+               "switcher-cache": 15, "page-lead": 16}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
 CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7,
                 "video": 8, "preview": 9}
@@ -392,6 +393,8 @@ def encode_xnup_payload(
                                                b"dodge: wire v1 " not in kernel)) or
                 (trial == "idle-big" and b"dodge: frequency inversion v1 " not in kernel) or
                 (trial == "native-fit" and b"dodge: native fit v1 " not in kernel) or
+                (trial == "page-lead" and not all(s in kernel for s in
+                                                  (b"dodge: page lead v1 ", b"dodge: paging v1 ", b"dodge: wire v1 "))) or
                 any(a.partition("=")[0] in incompatible for a in args) or
                 not all(m in kernel for m in PERF_MARKERS)):
             raise ValueError("performance trial needs its matching kernel and isolated timed native RAM profile")
@@ -454,6 +457,8 @@ def encode_xnup_payload(
         raise ValueError("haptic trial needs its PJZ110 kernel, battery telemetry and isolated profile")
     if trials == ["dodge_perf=9"] and b"dodge-draw-slots-v1" not in helper:
         raise ValueError("draw-slots requires the matching Metal helper")
+    if trials == ["dodge_perf=15"] and b"dodge-switcher-cache-v1" not in helper:
+        raise ValueError("switcher-cache requires the matching SpringBoard display helper")
     burst = [a for a in args if a.partition("=")[0] == "dodge_burst"]
     if burst and (len(burst) != 1 or burst[0] not in {f"dodge_burst={v}" for v in CAMERA_BURST.values()} or
                   trials or haptics not in ([], ["dodge_haptic=1"]) or "batt_dsp=4" not in args or
@@ -483,7 +488,7 @@ def encode_xnup_payload(
             b"dodge: PHY5 inputs v1 ", b"dodge: sensor reset v1 ")):
         raise ValueError("camera video requires the two-slot mode-7 kernel")
     if burst_mode == 9 and ("cam=5" not in args or b"dodge: camera preview ready v1 " not in kernel or
-                            b"dodge-camera-media-v1" not in helper or
+                            b"dodge: preview limits v2 " not in kernel or b"dodge-camera-media-v2" not in helper or
                             any(a.partition("=")[0] in ("cam_pattern", "cam_hw", "cam_probe", "cam_bcm",
                                                         "cam_keep_stream", "cam_pdaf", "cam_rt_mhz", "cam_wm_prefetch")
                                 for a in args)):
@@ -838,7 +843,7 @@ def main() -> int:
         parser.add_argument("--motion-profile", action="store_true",
                              help="Also sample home-screen motion and slow main-loop turns (includes --gesture-timing)")
         parser.add_argument("--perf-trial", choices=PERF_TRIALS,
-                            help="One isolated CPU, GPU queue, bandwidth or Metal trial (timed native RAM profile only)")
+                             help="One isolated CPU, GPU, memory or UI trial (timed native RAM profile only)")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 

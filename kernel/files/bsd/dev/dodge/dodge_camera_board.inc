@@ -653,7 +653,7 @@ dodge_camera_identify(void)
 		struct dc_video *v = &dc_session;
 		bool captured = dc_video_begin(v, board.program, board.phy_program);
 		for (unsigned i = 0; captured && i < 8; ++i)
-			captured = dc_video_take(v, i < 7) && dc_video_return(v);
+			captured = dc_video_take(v, i < 7, NULL) && dc_video_return(v);
 		bool end = dc_video_end(v);
 		printf("dodge: video check v1 %u %llu %u %u %u\n", v->frames,
 		    (unsigned long long)(v->stamp - v->first), (unsigned)captured, (unsigned)end,

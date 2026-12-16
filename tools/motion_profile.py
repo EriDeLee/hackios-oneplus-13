@@ -20,6 +20,7 @@ ICON_COMMIT = re.compile(r"annibalemetal\[iconservicesagent (\d+)\]: tl: cb (\d+
                          r"refresh (\d+) flush (\d+) at (\d+)\s*$")
 COMPOSITOR_GAP = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: compositor gap v1 ((?:\d+ ){8}\d+)\s*$")
 RECORDING = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: record v1 ((?:\d+ ){21}\d+)\s*$")
+BACKDROP = re.compile(r"\bsay (\d+) SpringBoard: dodge: backdrop v1 ((?:\d+ ){8}\d+)\s*$")
 RECORD_CALLS = ("texture", "surface", "buffer", "pipeline", "encoder", "draw", "release", "purge", "upload")
 COMMIT_PHASES = ("before_request", "acquire_slot", "record", "enter_commit", "replay", "flush")
 RUN_STATES = ("unavailable", "runnable", "stopped", "waiting", "uninterruptible", "halted")
@@ -138,33 +139,88 @@ def compositor_gaps(lines, recordings=None):
     return ordered
 
 
+def commit_ticks(gaps, left, right):
+    """Intersect disjoint commit phases with a time span, not necessarily the displayed buffer."""
+    phases = Counter()
+    deferred_ticks = 0
+    for previous, deferred, marks in gaps:
+        lo, hi = max(previous, left), min(marks[-1], right)
+        if lo >= hi:
+            continue
+        if deferred:
+            # Shared-event wait and deferral can straddle the second
+            # call to commit. Never label that time as recording.
+            deferred_ticks += hi - lo
+            continue
+        for phase, mark in zip(COMMIT_PHASES, marks, strict=True):
+            stop = min(hi, max(lo, mark))
+            phases[phase] += stop - lo
+            lo = stop
+    if not phases and not deferred_ticks:
+        return None
+    return {"interval_us": round((right - left) / 24, 3),
+            "observed_us": {k: round(v / 24, 3) for k, v in phases.items()},
+            "deferred_us": round(deferred_ticks / 24, 3),
+            "unobserved_us": round((right - left - sum(phases.values()) - deferred_ticks) / 24, 3)}
+
+
+def commit_window(gaps, left, right):
+    return commit_ticks(gaps, 24 * left, 24 * right)
+
+
 def commit_overlap(gaps, touch):
-    """Observed portions only. A long gap need not belong to the displayed buffer."""
     result = []
     for left, right in pairwise(touch.frames):
-        if right - left < 25000:
-            continue
-        phases = Counter()
-        deferred_ticks = 0
-        for previous, deferred, marks in gaps:
-            lo, hi = max(previous, 24 * left), min(marks[-1], 24 * right)
-            if lo >= hi:
-                continue
-            if deferred:
-                # Shared-event wait and deferral can straddle the second
-                # call to commit. Never label that time as recording.
-                deferred_ticks += hi - lo
-                continue
-            for phase, mark in zip(COMMIT_PHASES, marks, strict=True):
-                stop = min(hi, max(lo, mark))
-                phases[phase] += stop - lo
-                lo = stop
-        if phases or deferred_ticks:
-            result.append({"begin_relative_us": left - touch.down, "interval_us": right - left,
-                           "observed_us": {k: round(v / 24, 3) for k, v in phases.items()},
-                           "deferred_us": round(deferred_ticks / 24, 3),
-                           "unobserved_us": round(right - left - (sum(phases.values()) + deferred_ticks) / 24, 3)})
+        if right - left >= 25000 and (row := commit_window(gaps, left, right)):
+            result.append({"begin_relative_us": left - touch.down, **row})
     return result
+
+
+def backdrop_samples(lines):
+    """Main-thread lookups only. A render is included inside the lookup, never additive."""
+    samples = {}
+    producers = set()
+    for line in lines:
+        if "dodge: producer v1 1 " in line and (m := re.search(r"\bsay (\d+) SpringBoard: dodge: producer v1 1 ", line)):
+            producers.add(int(m[1]))
+        if "dodge: backdrop v1 " not in line or not (m := BACKDROP.search(line)):
+            continue
+        pid = int(m[1])
+        seq, warm, style, start, end, count, render, valid, same = map(int, m[2].split())
+        if (not pid or not 1 <= seq <= 128 or warm > 1 or style > 30 or not 0 < start < end or
+                render > end - start or (not count and render) or valid > 1 or same > 1 or
+                ((warm or same) and style != 14) or (same and (warm or not valid or seq == 1))):
+            raise ValueError("invalid backdrop sample")
+        frames.unique(samples, (pid, seq), (start, end, warm, style, count, render, valid, same))
+    ordered = [v for _, v in sorted(samples.items())]
+    if ((samples and len(producers | {pid for pid, seq in samples}) > 1) or sum(v[2] for v in ordered) > 1 or
+            any(a[1] > b[0] for a, b in pairwise(ordered))):
+        raise ValueError("overlapping or restarted backdrop sampling")
+    warmup = next((v for v in ordered if v[2]), None)
+    if warmup and any(v[7] and (not warmup[6] or v[0] < warmup[1]) for v in ordered):
+        raise ValueError("backdrop comparison contradicts recorded warmup")
+    return [{"begin_ticks": a, "end_ticks": b, "warmup": bool(warm), "style": style,
+             "lookup_us": round((b - a) / 24, 3), "renders": count,
+             "render_inside_lookup_us": round(render / 24, 3), "image": bool(valid),
+             "same_image_as_warmup": bool(same), "warmup_recorded": warmup is not None}
+            for a, b, warm, style, count, render, valid, same in ordered]
+
+
+def backdrop_window(sample, turns, gaps, touch):
+    """Concurrent observations on two processes, not extra time spent by the lookup."""
+    a, b = sample["begin_ticks"], sample["end_ticks"]
+    overlaps = []
+    for turn in turns:
+        if turn["client"] != "SpringBoard":
+            continue
+        lo, hi = max(a, 24 * turn["woke_us"]), min(b, 24 * turn["done_us"])
+        if hi <= lo:
+            continue
+        cut = max(lo, min(hi, 24 * turn["before_ca_us"]))
+        overlaps.append({"sequence": turn["sequence"], "pre_ca_us": round((cut - lo) / 24, 3),
+                         "ca_band_us": round((hi - cut) / 24, 3)})
+    return {**sample, "begin_from_lift_us": round((a - 24 * touch.up) / 24, 3),
+            "main_turn_overlap": overlaps, "compositor_overlap": commit_ticks(gaps, a, b)}
 
 
 def icon_commits(lines):
@@ -257,6 +313,7 @@ def motion(lines, sequence, scene, post_us=None):
     cpu = cpu_samples(lines)
     recordings = []
     gaps = compositor_gaps(lines, recordings)
+    backdrops = backdrop_samples(lines)
     commits = icon_commits(lines)
     icons = list(icon_intervals(*icon_records(lines)))
     actions = []
@@ -279,6 +336,16 @@ def motion(lines, sequence, scene, post_us=None):
         if recordings:
             entry["recordings"] = [r for r in recordings if 24 * span.down <= r["begin_ticks"] and
                                    r["end_ticks"] <= 24 * span.up]
+        if trace.wiring:
+            entry["preparations"] = trace.preparations(span)
+        if backdrops:
+            entry["backdrop"] = [backdrop_window(r, entry["sampled_main_turns"], gaps, touch)
+                                 for r in backdrops if 24 * span.down <= r["begin_ticks"] and
+                                 r["end_ticks"] <= 24 * span.up]
+        if i in first and not first[i]["in_flight"] and first[i]["before_swap_us"]:
+            edge = commit_window(gaps, touch.down, touch.down + first[i]["before_swap_us"])
+            if edge:
+                entry["before_first_swap"] = edge
         if stop is not None:
             entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],
                                     moving[-1] if moving else None, rows, trace)
@@ -300,6 +367,8 @@ def motion(lines, sequence, scene, post_us=None):
     ready = [name for name in ("SpringBoard", "Preferences")
              if any(f"dodge-display: {name} main loop timing ready" in line for line in lines)]
     return {"request": scene, "sequence": sequence, "post_us": post_us, "observer_markers": ready,
+            "backdrop_warmup_before_scene": [r for r in backdrops if r["warmup"] and
+                                               r["end_ticks"] <= 24 * touches[0].down],
             "poster_passes": poster_passes(lines, trace, touches, post_us, stop),
             "access": frames.access_stats(lines, spans), "actions": actions}
 

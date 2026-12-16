@@ -1831,6 +1831,10 @@ def build_helper_vtree(
     if gesture_test and all(p.is_file() and b"dodge: per-commit draw slots enabled" in p.read_bytes()
                             for p in (metal_bundle / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib")):
         v_put_bytes(root, "share/dodge-draw-slots-v1", b"1\n", mode=0o444)
+    if gesture_test and with_audio:
+        display = v_lookup(root, f"lib/{DISPLAY_COMPAT_LIB}").source.read_all()
+        if all(s in display for s in (b"dodge_perf=15\0", b"Switcher Home cache requested", b"dodge: backdrop v1 ")):
+            v_put_bytes(root, "share/dodge-switcher-cache-v1", b"1\n", mode=0o444)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
     # QuartzCore caches its format. The driver cannot import compressed '&BGA'.
@@ -1846,8 +1850,12 @@ def build_helper_vtree(
         media = userland_dist / CAMERA_BRIDGE_LIB
         if not media.is_file() or b"/dev/annibale-camera\0" not in media.read_bytes():
             raise ValueError("camera bridge requires the 23G90 media library")
-        if camera_phy_module and b"dodge: media mode7 v1 " in media.read_bytes():
-            v_put_bytes(root, "share/dodge-camera-media-v1", b"1\n", mode=0o444)
+        if camera_phy_module:
+            bridge = v_lookup(root, f"lib/{CAMERA_BRIDGE_LIB}").source.read_all()
+            for version in ("v2", "v1"):
+                if f"dodge: media mode7 {version} ".encode() in bridge:
+                    v_put_bytes(root, f"share/dodge-camera-media-{version}", b"1\n", mode=0o444)
+                    break
         inject_lines.insert(-1, f"{HELPER_LIB_DIR}/{CAMERA_BRIDGE_LIB} cameracaptured mediaserverd deferredmediad")
     config = ("\n".join(inject_lines) + "\n").encode("utf-8")
     if len(config) >= 4096:

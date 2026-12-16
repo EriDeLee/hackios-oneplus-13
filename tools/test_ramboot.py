@@ -311,6 +311,12 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "camera preview"):
             self.build(*direct, "preview")
         self.root.write_bytes(self.root.read_bytes() + b"\0dodge-camera-media-v1")
+        with self.assertRaisesRegex(ValueError, "camera preview"):
+            self.build(*direct, "preview")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: preview limits v2 ")
+        with self.assertRaisesRegex(ValueError, "camera preview"):
+            self.build(*direct, "preview")
+        self.root.write_bytes(self.root.read_bytes().replace(b"dodge-camera-media-v1", b"dodge-camera-media-v2"))
         preview = self.build(*direct, "preview")[b"cmdline"][:-1].decode()
         self.assertEqual(preview, video.replace("dodge_burst=8", "dodge_burst=9 cam=5"))
         for bad in (preview.replace(" cam=5", ""), preview.replace("cam=5", "cam=1"), video + " cam=5",
@@ -499,6 +505,18 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: native fit v1 ")
         fit = self.build(*args, "--perf-trial", "native-fit")[b"cmdline"]
         self.assertEqual(fit.replace(b" dodge_perf=14 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "SpringBoard display helper"):
+            self.build(*args, "--perf-trial", "switcher-cache")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-switcher-cache-v1")
+        warm = self.build(*args, "--perf-trial", "switcher-cache")[b"cmdline"]
+        self.assertEqual(warm.replace(b" dodge_perf=15 ", b" "), base)
+        measured = self.build(*args, "--motion-profile", "--perf-trial", "switcher-cache")[b"cmdline"]
+        self.assertEqual(measured.replace(b" dodge_perf=15 ", b" dodge_perf=4 "), diag)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "page-lead")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: page lead v1 \0dodge: paging v1 ")
+        lead = self.build(*args, "--perf-trial", "page-lead")[b"cmdline"]
+        self.assertEqual(lead.replace(b" dodge_perf=16 ", b" "), base)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

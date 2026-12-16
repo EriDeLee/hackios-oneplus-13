@@ -17,6 +17,57 @@ def tap():
 
 
 class MotionTests(unittest.TestCase):
+    def test_backdrop_request_keeps_nested_render_and_prior_warmup_separate(self):
+        def stamp(n, warm, start, end, count, render, valid, same):
+            return (f"say 29 SpringBoard: dodge: backdrop v1 {n} {warm} 14 {start*24} {end*24} "
+                    f"{count} {render*24} {valid} {same}")
+        initial = stamp(1, 1, 400000, 625000, 1, 221000, 1, 0)
+        held = stamp(2, 0, 1010000, 1012000, 0, 0, 1, 1)
+        cold = stamp(3, 0, 1180000, 1420000, 1, 231000, 1, 0)
+        spill = stamp(4, 0, 1940000, 1980000, 1, 39000, 1, 0)
+        def parse(*lines):
+            return motion(tap() + list(lines), 10, "action-settings")
+        r = parse(cold, initial, held, held, spill)
+        self.assertEqual(r["backdrop_warmup_before_scene"][0]["lookup_us"], 225000)
+        a, b = r["actions"][0]["backdrop"]
+        self.assertTrue(a["same_image_as_warmup"])
+        self.assertEqual((b["lookup_us"], b["render_inside_lookup_us"]), (240000, 231000))
+        self.assertFalse(parse(held)["actions"][0]["backdrop"][0]["warmup_recorded"])
+        self.assertNotIn("backdrop", parse()["actions"][0])
+        for bad in (stamp(3, 0, 1011000, 1100000, 0, 0, 0, 0), stamp(3, 0, 1460000, 1560000, 1, 100001, 1, 0),
+                    stamp(3, 1, 1460000, 1560000, 0, 0, 1, 0), stamp(3, 0, 1460000, 1560000, 0, 0, 0, 1),
+                    cold.replace("29 SpringBoard", "30 SpringBoard")):
+            with self.assertRaisesRegex(ValueError, "backdrop"):
+                parse(initial, held, bad)
+        for bad in (stamp(1, 1, 400000, 625000, 0, 0, 0, 0),
+                    stamp(3, 1, 1180000, 1420000, 1, 231000, 1, 0),
+                    "say 28 SpringBoard: dodge: producer v1 1 1 1010000 1010010 1020000 0 0 0"):
+            with self.assertRaisesRegex(ValueError, "backdrop"):
+                parse(bad, held)
+
+    def test_backdrop_overlap_keeps_partial_ticks_and_other_clients_separate(self):
+        rows = ["say 29 SpringBoard: dodge: producer v1 1 2 1100000 1110000 1140000 0 0 0",
+                "say 30 Preferences: dodge: producer v1 2 2 1100000 1120000 1170000 0 0 0",
+                "say 29 SpringBoard: dodge: backdrop v1 1 0 14 26400012 27360024 0 0 1 0",
+                "annibalemetal[backboardd 33]: dodge: compositor gap v1 6 0 " + " ".join(
+                    str(t * 24) for t in (1090000, 1130000, 1130000, 1135000, 1135000, 1136000, 1137000))]
+        row, = motion(tap() + rows, 10, "action-settings")["actions"][0]["backdrop"]
+        self.assertEqual(row["begin_from_lift_us"], 30000.5)
+        self.assertEqual(row["main_turn_overlap"], [dict(sequence=2, pre_ca_us=9999.5, ca_band_us=30000)])
+        self.assertEqual(row["compositor_overlap"]["observed_us"]["before_request"], 29999.5)
+        self.assertEqual(row["compositor_overlap"]["unobserved_us"], 3001)
+
+    def test_first_swap_only_counts_the_matched_pre_request_interval(self):
+        gap = "annibalemetal[backboardd 33]: dodge: compositor gap v1 7 0 " + " ".join(
+            str(t * 24) for t in (995000, 1002000, 1002500, 1003000, 1006000, 1010000, 1015000))
+        self.assertNotIn("before_first_swap", motion(tap() + [gap], 10, "action-settings")["actions"][0])
+        lines = [l.replace("996000 997000 999000 1000000", "1004000 1004001 1004002 1004003") for l in tap()]
+        phase = motion(lines + [gap], 10, "action-settings")["actions"][0]["before_first_swap"]
+        self.assertEqual(phase["interval_us"], 4000)
+        self.assertEqual(phase["observed_us"]["before_request"], 2000)
+        self.assertEqual(phase["observed_us"]["enter_commit"], 1000)
+        self.assertEqual(phase["unobserved_us"], 0)
+
     def test_compositor_recording_can_begin_before_previous_commit_finishes(self):
         def stamp(i, deferred, *marks):
             ticks = " ".join(str(24 * n) for n in marks)

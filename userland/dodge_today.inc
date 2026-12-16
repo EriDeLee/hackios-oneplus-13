@@ -918,6 +918,8 @@ static unsigned home_generation;
 static bool launch_attempted;
 static NSHashTable *home_managers;
 static unsigned visibility_generation;
+static bool today_method(Class cls, SEL sel, const char *encoding);
+#include "dodge_switcher.inc"
 
 /* The panel is created hidden before Home. Let its existing tree finish
  * any pending layout during the same one-time idle opportunity as Home.
@@ -1012,6 +1014,7 @@ prime_home(id<DodgeHomeManager> manager, id root)
 	}
 	prime_home_pair(root, false);
 	prime_hidden_panel();
+	if (warm_switcher) schedule_switcher_cache();
 	id<DodgeToday> today = [manager leadingTodayViewController];
 	if (![today isKindOfClass:objc_lookUpClass("SBHTodayViewController")] ||
 	    [today location] != 1 || [today isEditing] || ![today listModel]) {
@@ -1274,6 +1277,7 @@ home_pages(id<DodgeHomePages> folder, SEL cmd)
 static void
 install_today(void)
 {
+	if (warm_switcher || profile_grids) install_switcher_cache();
 	install_control_bar();
 	if (!original[ControlLoaded]) {
 		Class panel = objc_lookUpClass("CCUIMainViewController");

@@ -1,0 +1,70 @@
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -4391,4 +4391,9 @@
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "dodge_perf.h"
++static unsigned dodge_page_trial;
++#endif
++
+ void
+ vm_page_free_reserve(
+ 	int pages)
+ {
+@@ -4430,2 +4435,6 @@ vm_page_free_reserve(
+ 	vm_page_throttle_limit = vm_page_free_target - (vm_page_free_target / 2);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	(void)dodge_page_lead(dodge_page_trial, max_mem, sane_size, PAGE_SIZE,
++	    &vm_page_free_min, &vm_page_free_target);
++#endif
+ }
+@@ -5845,3 +5854,9 @@
+ 	vm_pageout_state.vm_page_free_count_init = vm_page_free_count;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	uint32_t page_arm = 0;
++	if (PE_parse_boot_argn("dodge_perf", &page_arm, sizeof(page_arm)) && page_arm == DODGE_PAGE_LEAD) {
++		dodge_page_trial = dodge_perf_trial();
++	}
++#endif
+ 
+ 	vm_pageout_state.vm_pageout_considered_page_last = 0;
+@@ -5886,4 +5901,10 @@
+ 		vm_page_free_reserve(0);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (dodge_page_trial == DODGE_PAGE_LEAD) {
++		printf("dodge: page lead v1 %u %u %u %u\n", vm_page_free_reserved,
++		    vm_page_free_min, vm_page_free_target, vm_page_throttle_limit);
++	}
++#endif
+ 
+ 	bzero(&vm_pageout_queue_external, sizeof(struct vm_pageout_queue));
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -5495,3 +5495,7 @@
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "dodge_wire.inc"
++#endif
++
+ boolean_t
+ vm_page_wait(int interruptible)
+ {
+@@ -5508,3 +5512,7 @@ vm_page_wait(int interruptible)
+ 	bool          need_wakeup   = false;
+ 	event_t       wait_event    = NULL;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	struct dodge_watcher *watch = dodge_wire_waiter(cur_thread);
++	uint64_t watch_start = watch ? mach_absolute_time() : 0;
++#endif
+ #if HAS_MTE
+@@ -5715,3 +5723,9 @@ out:
+ #endif /* HAS_MTE */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (watch && wait_result != THREAD_NOT_WAITING) {
++		watch->waited += mach_absolute_time() - watch_start;
++		watch->calls++;
++	}
++#endif
+ 	return (wait_result == THREAD_AWAKENED) || (wait_result == THREAD_NOT_WAITING);
+ }
