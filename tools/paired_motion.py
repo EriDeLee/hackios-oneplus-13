@@ -39,6 +39,29 @@ def section(rows):
     return result
 
 
+def opening_order(rows):
+    """Keep a first-use penalty on the second reveal out of the later baseline."""
+    result = {}
+    for name, subset in (("first", rows[:1]), ("second", rows[1:2]), ("later", rows[2:])):
+        if not subset:
+            continue
+        entry = {"contacts": len(subset)}
+        for key in ("across_lift", "longest_from_320ms"):
+            pairs = [(a.get("pull_end", {}).get(key, {}), b.get("pull_end", {}).get(key, {}))
+                     for a, b in subset]
+            summary = {field: paired(pairs, lambda r: r.get(field))
+                       for field in ("interval_us", "begin_relative_us", "after_lift_us")}
+            summary["before_swap_us"] = paired(pairs, lambda r: r.get("stages", {}).get("before_swap_us"))
+            summary["record_before_swap_us"] = paired(
+                pairs, lambda r: r.get("before_swap_commits", {}).get("observed_us", {}).get("record"))
+            for i, side in enumerate(("before", "after")):
+                observed = [p[i]["interval_us"] for p in pairs if p[i]]
+                summary[side + "_at_least_50ms"] = sum(t >= 50000 for t in observed)
+            entry[key] = summary
+        result[name] = entry
+    return result
+
+
 def compare(before, after):
     if before["request"] != after["request"] or before["post_us"] != after["post_us"]:
         raise ValueError("different requests or post-release windows")
@@ -81,7 +104,10 @@ def compare(before, after):
                 for name in clients
             }
         summaries[key] = summary
-    return {"request": before["request"], "post_us": before["post_us"], "groups": summaries}
+    result = {"request": before["request"], "post_us": before["post_us"], "groups": summaries}
+    if "pull_first" in groups:
+        result["pull_order"] = opening_order(groups["pull_first"] + groups.get("pull_repeat", []))
+    return result
 
 
 if __name__ == "__main__":

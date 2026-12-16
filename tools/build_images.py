@@ -1721,6 +1721,7 @@ def build_helper_vtree(
     camera_phy_module: Path | None = None,
     ir3_paired_seed: Path | None = None,
     compositor_air_logs: list[Path] | None = None,
+    warm_air_dir: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1745,6 +1746,28 @@ def build_helper_vtree(
     for dylib in sorted(userland_dist.glob("*.dylib")):
         v_put_host_file(root, f"lib/{dylib.name}", dylib, mode=0o755)
 
+    metal_bundle = userland_dist / METAL_BUNDLE
+    if not (metal_bundle / METAL_PLUGIN).is_file():
+        raise FileNotFoundError(f"missing upstream Metal plugin {METAL_BUNDLE} in {userland_dist}")
+    plugin = (metal_bundle / METAL_PLUGIN).read_bytes()
+    metal_file = userland_dist / "libannibalemetal.dylib"
+    metal = metal_file.read_bytes() if metal_file.is_file() else b""
+    clients = (metal, plugin)
+    # All capability and UUID checks refer to these same bytes, including
+    # when only the AIR library comes from an earlier validated build.
+    if warm_air_dir is not None:
+        if not gesture_test or not ir3_seed or ir3_paired_seed or offscreen_reference:
+            raise ValueError("warm AIR requires a dedicated gesture test and one matching IR3 seed")
+        air = ir3_cache.warm_runtime(warm_air_dir, clients)
+        print(f"[helper] original warm AIR library {ir3_cache.air_uuid(air)}", flush=True)
+    else:
+        library = userland_dist / "libannibaleair.dylib"
+        air = library.read_bytes() if library.is_file() else b""
+    if air:
+        v_put_bytes(root, "lib/libannibaleair.dylib", air, mode=0o755)
+    if metal:
+        v_put_bytes(root, "lib/libannibalemetal.dylib", metal, mode=0o755)
+
     if display_audio_dir is not None and not include_on_demand_jobs:
         raise ValueError("display/audio requires on-demand jobs")
     if profile_gpu_passes and not gesture_test:
@@ -1755,10 +1778,8 @@ def build_helper_vtree(
     if icon_expiry is not None:
         if not gesture_test or icon_expiry not in ("observe", "idle") or (icon_expiry == "observe" and not profile_gpu_passes):
             raise ValueError("icon expiry requires a gesture helper; observe also requires GPU pass diagnostics")
-        for entry in (userland_dist / METAL_BUNDLE / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib",
-                      userland_dist / "libannibaleair.dylib"):
-            if b"rwa_dodge_icon_expire" not in entry.read_bytes():
-                raise ValueError("icon expiry requires matching AIR and Metal libraries")
+        if not all(b"rwa_dodge_icon_expire" in data for data in (*clients, air)):
+            raise ValueError("icon expiry requires matching AIR and Metal libraries")
     if offscreen_reference is not None:
         if not gesture_test or not include_on_demand_jobs or collect_ir3 or collect_ui_pipelines or record_air_variants:
             raise ValueError("use the offscreen reference in a dedicated gesture test, outside cache collection")
@@ -1772,7 +1793,7 @@ def build_helper_vtree(
             raise ValueError("expected the arm64e A830 E0/E1 reference executable")
         if offscreen_pair:
             if (not all(tag in executable for tag in (b"--wait-pair", b"a830-pair v1 case ", b"rwa_dodge_pair_v1")) or
-                    b"rwa_dodge_pair_v1" not in (userland_dist / "libannibaleair.dylib").read_bytes() or
+                    b"rwa_dodge_pair_v1" not in air or
                     b"dodge-offscreen\0" not in (userland_dist / METAL_COMPAT_LIB).read_bytes()):
                 raise ValueError("A830 pair requires matching comparison, AIR and Metal registration artifacts")
         # Staging alone never enables the one-shot mailbox.
@@ -1784,17 +1805,15 @@ def build_helper_vtree(
     if compositor_air_logs:
         if not gesture_test or not ir3_seed or offscreen_reference or camera_phy_module:
             raise ValueError("compositor replay requires a dedicated gesture helper and a warm IR3 seed")
-        for entry in (userland_dist / METAL_BUNDLE / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib"):
-            metal = entry.read_bytes()
-            if not all(tag in metal for tag in (b"dodge_perf=20\0", b"dodge: front key v1 ",
-                                                 b"dodge: compositor AIR ready ", b"dodge: compositor AIR hits ")):
+        for client in clients:
+            if not all(tag in client for tag in (b"dodge_perf=20\0", b"dodge: front key v1 ",
+                                                  b"dodge: compositor AIR ready ", b"dodge: compositor AIR hits ")):
                 raise ValueError("compositor replay requires both matching Metal libraries")
     if collect_ir3 or ir3_seed:
         if not include_on_demand_jobs or not pipeline_cache or collect_ui_pipelines or record_air_variants:
             raise ValueError("IR3 requires an existing UI seed and a separate collection boot")
         if collect_ir3 and (not gesture_test or ir3_seed):
             raise ValueError("IR3 collection requires a separate finite gesture test")
-        air = (userland_dist / "libannibaleair.dylib").read_bytes()
         if any(name.encode() not in air for name in (*ir3_cache.ENV, "foz_cache", "annibale-ir3cache")):
             raise ValueError("this AIR library lacks the Mesa read-only shader cache")
         image_uuid = ir3_cache.air_uuid(air)
@@ -1803,7 +1822,7 @@ def build_helper_vtree(
             raise ValueError("AIR variants require a UI pipeline cache and on-demand jobs")
         if record_air_variants and (not gesture_test or air_variant_logs):
             raise ValueError("record AIR variants in a separate gesture-test boot")
-        if b"DODGE_AIR_INDEX" not in (userland_dist / "libannibalemetal.dylib").read_bytes():
+        if b"DODGE_AIR_INDEX" not in metal:
             raise ValueError("AIR variants require a matching Metal build")
     audio = display_audio_dir or userland_dist
     with_audio = include_on_demand_jobs and (display_audio_dir is not None or (audio / AUDIO_DRIVER).exists())
@@ -1829,20 +1848,16 @@ def build_helper_vtree(
             raise ValueError("Bluetooth audio requires the on-demand audio service and HAL")
         stage_radio(root, radio_firmware, userland_dist)
 
-    metal_bundle = userland_dist / METAL_BUNDLE
-    if not (metal_bundle / METAL_PLUGIN).is_file():
-        raise FileNotFoundError(f"missing upstream Metal plugin {METAL_BUNDLE} in {userland_dist}")
     for lib in (METAL_COMPAT_LIB, DISPLAY_COMPAT_LIB):
         if v_lookup(root, f"lib/{lib}") is None:
             raise FileNotFoundError(f"missing 23G90 display library: {lib}; rebuild userland-graphics")
     if b"WidgetRenderer_Default\0" not in (userland_dist / METAL_COMPAT_LIB).read_bytes():
         raise ValueError("userland-graphics lacks the 23G90 widget renderer target")
-    v_put_host_file(root, f"lib/{METAL_BUNDLE}/{METAL_PLUGIN}", metal_bundle / METAL_PLUGIN, mode=0o755)
+    v_put_bytes(root, f"lib/{METAL_BUNDLE}/{METAL_PLUGIN}", plugin, mode=0o755)
     v_put_host_file(root, f"lib/{METAL_BUNDLE}/Info.plist", metal_bundle / "Info.plist", mode=0o644)
     # The executable data can be compressed in APFS. Publish the capability
     # as a directory entry only when both Metal entry points implement it.
-    if gesture_test and all(p.is_file() and b"dodge: per-commit draw slots enabled" in p.read_bytes()
-                            for p in (metal_bundle / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib")):
+    if gesture_test and all(b"dodge: per-commit draw slots enabled" in data for data in clients):
         v_put_bytes(root, "share/dodge-draw-slots-v1", b"1\n", mode=0o444)
     if gesture_test and with_audio:
         display = v_lookup(root, f"lib/{DISPLAY_COMPAT_LIB}").source.read_all()
@@ -1851,14 +1866,11 @@ def build_helper_vtree(
         if all(s in display for s in (b"dodge_perf=17\0", b"Cover date pattern reused", b"dodge: date v1 ")):
             v_put_bytes(root, "share/dodge-clock-pattern-v1", b"1\n", mode=0o444)
     if gesture_test:
-        library = v_lookup(root, "lib/libannibaleair.dylib")
-        air_data = library.source.read_all() if library else b""
-        if b"dodge: AIR poster five v1" in air_data:
+        if b"dodge: AIR poster five v1" in air:
             v_put_bytes(root, "share/dodge-poster-five-v1", b"1\n", mode=0o444)
-        if (all(s in air_data for s in (b"dodge: AIR late FP16 v1", b"dodge_perf=19\0",
-                                        b"rwa_dodge_private_v1\0", b"dodge: AIR fp16 v1 ")) and
-                all(p.is_file() and b"rwa_dodge_private_v1\0" in p.read_bytes()
-                    for p in (metal_bundle / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib"))):
+        if (all(s in air for s in (b"dodge: AIR late FP16 v1", b"dodge_perf=19\0",
+                                   b"rwa_dodge_private_v1\0", b"dodge: AIR fp16 v1 ")) and
+                all(b"rwa_dodge_private_v1\0" in data for data in clients)):
             v_put_bytes(root, "share/dodge-late-fp16-v1", b"1\n", mode=0o444)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
@@ -2281,6 +2293,8 @@ def main() -> int:
     ir3.add_argument("--ir3-seed", type=Path, help="Private dodge.ir3 from a previous boot with this AIR library")
     ap.add_argument("--ir3-paired-seed", type=Path,
                     help="Merge a second same-build training run into --ir3-seed for matched A/B replay")
+    ap.add_argument("--warm-air-dir", type=Path,
+                    help="Use the checked #134 AIR runtime with #138/#140 Metal and the original R142 cache")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--offscreen-reference", type=Path,
                     help="Stage the standalone dodge-offscreen E0/E1 executable in a diagnostic gesture helper")
@@ -2319,6 +2333,9 @@ def main() -> int:
         ap.error("IR3 cache options require a helper and a four-client --pipeline-cache")
     if args.ir3_paired_seed and not args.ir3_seed:
         ap.error("--ir3-paired-seed requires --ir3-seed")
+    if args.warm_air_dir and (not args.ir3_seed or not args.gesture_test or
+                             args.ir3_paired_seed or args.offscreen_reference):
+        ap.error("--warm-air-dir needs --gesture-test and one matching --ir3-seed")
     if args.compositor_air_logs and (not args.ir3_seed or not args.gesture_test or
                                      args.offscreen_reference or args.camera_phy_module):
         ap.error("--compositor-air-log needs --ir3-seed and a dedicated --gesture-test helper")
@@ -2366,6 +2383,7 @@ def main() -> int:
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
                 compositor_air_logs=args.compositor_air_logs,
+                warm_air_dir=args.warm_air_dir,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed, ir3_paired_seed=args.ir3_paired_seed,
                 offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry, offscreen_pair=args.offscreen_pair,
             )

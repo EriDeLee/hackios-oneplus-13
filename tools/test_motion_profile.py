@@ -35,11 +35,15 @@ class MotionTests(unittest.TestCase):
         trace = Timeline(lines, spans)
         rows = {r["end_us"]: r for r in timing.slow_frames(lines, spans)}
         gaps = [(24 * 1371000, 0, [24 * a for a in (1372000, 1373000, 1457000, 1458000, 1465000, 1466000)])]
-        s = pull_end(t, post, rows, trace, gaps)
+        calls = [{"functions": {"intervals_ticks": [(24 * lo, 24 * hi)]}}
+                 for lo, hi in [(1371000, 1402000), (1390000, 1412000), (1465000, 1479000), (1480000, 1489000)]]
+        s = pull_end(t, post, rows, trace, gaps, calls)
         pair = s["longest_from_320ms"]
         self.assertEqual(pair, s["across_lift"])
         self.assertEqual((pair["interval_us"], pair["after_lift_us"]), (108000, 40000))
         self.assertEqual(pair["before_swap_commits"]["observed_us"]["record"], 75000)
+        self.assertEqual(pair["before_swap_functions"], {"calls_intersecting": 3, "observed_union_us": 35000})
+        self.assertNotIn("before_swap_functions", pull_end(t, post, rows, trace, gaps)["across_lift"])
         self.assertEqual(sum(pair["before_swap_wall_us"].values()), 88000)
         tail = pair["compositor_ending_at_source"]
         self.assertEqual([j["fence"] for j in tail], [3, 5, 6])

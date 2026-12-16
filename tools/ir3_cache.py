@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
 import re
 import struct
 import uuid
@@ -17,6 +20,30 @@ HEX = re.compile(rb"[0-9a-f]{64}")
 ENV = {"MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ": "true", "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS": "dodge"}
 CLIENTS = {"com.apple.SpringBoard", "com.apple.backboardd", "com.apple.iconservices.iconservicesagent",
            "com.apple.cameracaptured"}
+
+# The two checked clients have the same 72 required entry points as the
+# R142 runtime. Their only extra lookup (rwa_dodge_private_v1) is optional.
+# Pin the reviewed binaries, not a user-supplied build number or UUID.
+WARM_AIR = "15a74951e837576a8f56caa365df8cd5ce2610cf5d8f4b2a9084d02ac4c7b940"
+WARM_METAL = {
+    ("f929743cd3735e159b8cfadc78999b377c3a4c61b63f399f2ed7dc565cdeb53f",
+     "51611c7dc3de0b83cc9217cdbd93e40b28f078d22da4787c41cf9fdd55e98367"),
+    ("19e000c099c596c3964eb7903aeb32e77dd7065ec8e9e1fade7e28b4459f1ffc",
+     "eece1c4595663b010f07badf9c96f1b5e339bc2c10d5182ce25d4740e3fa9584"),
+}
+
+
+def warm_runtime(directory: Path, clients: tuple[bytes, bytes]) -> bytes:
+    """Select the original signed library. Never transplant an IR3 packet across UUIDs."""
+    if tuple(hashlib.sha256(b).hexdigest() for b in clients) not in WARM_METAL:
+        raise ValueError("unverified Metal pair for the warm A830 runtime")
+    image = (directory / "libannibaleair.dylib").read_bytes()
+    record = json.loads((directory / "air-build-record.json").read_bytes())
+    if (hashlib.sha256(image).hexdigest() != WARM_AIR or not isinstance(record, dict) or
+            record.get("library_sha256") != WARM_AIR or record.get("library_bytes") != len(image) or
+            record.get("signed") != "adhoc"):
+        raise ValueError("expected the original signed R142 AIR runtime and build record")
+    return image
 
 
 def air_uuid(image: bytes) -> str:

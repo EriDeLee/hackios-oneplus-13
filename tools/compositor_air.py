@@ -34,7 +34,8 @@ class Costs:
         return dict(native_calls=self.calls, native_us=round(self.ticks / 24, 3),
                     keyed_calls=self.candidates, keyed_us=round(self.candidate_ticks / 24, 3),
                     indexed_hits=self.hits, captured=len(self.samples),
-                    captured_us=round(sum(end - start for start, end, *_ in self.samples) / 24, 3))
+                    captured_us=round(sum(end - start for start, end, *_ in self.samples) / 24, 3),
+                    intervals_ticks=[(start, end) for start, end, *_ in self.samples])
 
 
 def observations(lines):

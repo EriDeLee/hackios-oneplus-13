@@ -1494,12 +1494,15 @@ The first Control Center pull can stall across release. In
 `motion_profile.py`, see `pull_end.across_lift` and the second pull's
 `pull_end.longest_from_320ms`. `before_swap_commits` covers only the
 part before the next display request. The last three compositor command
-sizes are context ending at the confirmed source fence.
+sizes are context ending at the confirmed source fence. `paired_motion.py`
+keeps the first, second and remaining openings separate in `pull_order`.
 
 1. For a separate diagnostic run, enable `--profile-gpu-passes` in the
    helper and `--motion-profile` at boot. Include the first two openings.
    `recordings[].functions` reports synchronous native function calls on
    the recording thread. `keyed_us` is included in `native_us`.
+   `before_swap_functions` counts the union of captured call intervals
+   before the display request; a missing record leaves that cost unknown.
 2. Use `--compositor-air-log LOG` for each private snapshot from that run,
    with the four-client `--pipeline-cache`, matching `--ir3-seed` and
    `--gesture-test`. Only successful calls lasting at least 1 ms after
@@ -1530,6 +1533,13 @@ GPU, record boundaries, CRCs, decompressed sizes and index collisions.
 It constructs a read-only Mesa Fossilize pair for backboardd, SpringBoard,
 iconservicesagent and cameracaptured. Mesa still checks each requested
 key and uses its usual writable cache on a miss.
+
+For camera v3 or compositor diagnostics with the R142 cache, use
+`--userland-dist GRAPHICS_140 --warm-air-dir GRAPHICS_134 --ir3-seed R142_IR3`
+with the usual gesture helper and four-client packet. The builder checks
+both Metal binaries as a pair (#138 or #140) and selects the original
+signed AIR library from #134. The cache still has to match that library.
+Use #140's own AIR and fresh training for `late-fp16` or `poster-five`.
 
 For `poster-five`, train the baseline and trial separately with the same
 new AIR library. Use `--ir3-seed BASE --ir3-paired-seed TRIAL` to package
@@ -1938,6 +1948,13 @@ The capture daemon can request one live session of up to 60 seconds or
 sensor. Each frame needs a fresh completion at the expected address,
 a checked payload and a valid power reading. Initial focus and sensor
 exposure stay fixed.
+
+Check each saved log with `python tools/camera_profile.py LOG frame`,
+then `video`, then `preview` on the same kernel. For rolling snapshots,
+use `--next LATER_LOG` only where the direct-transfer batches overlap.
+`frame --historical` reads the two older captures without the new
+PHY5 input and reset checks. A preview report separates checked RAW
+samples from the last confirmed callback count.
 
 `--haptic identify` checks the PMIH010X channels, `--haptic pulse`
 requests a bounded two-period drive and `--haptic ios` accepts the iOS

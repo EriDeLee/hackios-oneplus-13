@@ -1,5 +1,9 @@
 """Exercise the Adreno handoff and the lookup used by Mesa 26.2.5."""
+import hashlib
+import json
+from pathlib import Path
 import struct
+import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
@@ -23,6 +27,33 @@ def packet(*items):
 
 
 class Ir3Tests(unittest.TestCase):
+    def test_warm_runtime_checks_both_clients_and_full_image_even_with_the_same_uuid(self):
+        image = struct.pack("<8I", 0xfeedfacf, 0x100000c, 0x80000002, 6, 1, 24, 0, 0)
+        image += struct.pack("<II", 0x1b, 24) + uuid.UUID(IMAGE).bytes + b"original"
+        clients = (b"library", b"bundle")
+        digest = hashlib.sha256(image).hexdigest()
+        allow = {tuple(hashlib.sha256(x).hexdigest() for x in clients)}
+        with tempfile.TemporaryDirectory() as temp, patch.object(ir3_cache, "WARM_AIR", digest), \
+                patch.object(ir3_cache, "WARM_METAL", allow):
+            folder = Path(temp)
+            library = folder / "libannibaleair.dylib"
+            library.write_bytes(image)
+            record = folder / "air-build-record.json"
+            proof = {"signed": "adhoc", "library_bytes": len(image), "library_sha256": digest}
+            record.write_text(json.dumps(proof))
+            self.assertEqual(ir3_cache.warm_runtime(folder, clients), image)
+            for bad in ((clients[0], b"wrong"), (b"wrong", clients[1]), clients[::-1]):
+                with self.assertRaisesRegex(ValueError, "Metal pair"):
+                    ir3_cache.warm_runtime(folder, bad)
+            record.write_text(json.dumps(proof | {"library_bytes": len(image) + 1}))
+            with self.assertRaisesRegex(ValueError, "build record"):
+                ir3_cache.warm_runtime(folder, clients)
+            record.write_text(json.dumps(proof))
+            library.write_bytes(image[:-1] + b"s")
+            self.assertEqual(ir3_cache.air_uuid(library.read_bytes()), IMAGE)
+            with self.assertRaisesRegex(ValueError, "signed"):
+                ir3_cache.warm_runtime(folder, clients)
+
     def test_matched_replay_preserves_both_variants_and_one_copy_of_each_shared_record(self):
         shared = item(b"c" * 64, b"same")
         baseline = item(b"a" * 64, b"six")

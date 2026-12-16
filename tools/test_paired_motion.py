@@ -48,7 +48,27 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(g["pull_repeat"]["touch"]["after_totals"]["empty"], 1)
         self.assertEqual(g["pull_repeat"]["post"]["after_totals"]["empty"], 2)
         self.assertEqual(g["dismiss_repeat"]["touch"]["after_totals"]["empty"], 0)
+        order = compare(a, b)["pull_order"]
+        self.assertEqual(order["second"]["across_lift"]["interval_us"]["missing_after"], 1)
+        self.assertEqual(order["later"]["contacts"], 2)
         wrong = copy.deepcopy(b)
         wrong["actions"][2]["direction"] = "dismiss"
         with self.assertRaises(ValueError):
             compare(b, wrong)
+
+    def test_separate_second_pull_even_if_it_ends_after_lift(self):
+        def report(edge):
+            lines = ["dodge-test: begin 7"]
+            for i in range(8):
+                down = 1000000 + 950000 * i
+                gap = edge if i == 2 else 20000
+                lines.extend([f"dodge-test: down-us {down}", f"dodge-test: up-us {down + 450000}",
+                              f"dodge: shown {i+1} 1 5 5 {down-1} 5001 375000 {gap} 20000"])
+            lines.extend(["dodge-test: complete 7", "dodge: shown 9 6 6 1 9000000"])
+            return motion(lines, 7, "control-eight")
+        order = compare(report(60000), report(100000))["pull_order"]
+        pair = order["second"]["longest_from_320ms"]
+        self.assertEqual(pair["interval_us"]["median_change"], 40000)
+        self.assertEqual(pair["after_lift_us"]["after"], 30000)
+        self.assertEqual(order["later"]["longest_from_320ms"]["interval_us"]["median_change"], 0)
+        self.assertEqual(pair["record_before_swap_us"]["pairs"], 0)

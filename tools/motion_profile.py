@@ -222,7 +222,28 @@ def commit_overlap(gaps, touch):
     return result
 
 
-def pull_gap(touch, left, right, rows, trace, gaps):
+def function_overlap(recordings, left, right):
+    """Union of identified native calls, clipped to the pre-swap interval.
+
+    Concurrent recordings can overlap. A missing digest (including a
+    sub-millisecond call) contributes no known interval, not a zero cost.
+    """
+    spans = []
+    for r in recordings:
+        for a, b in r.get("functions", {}).get("intervals_ticks", ()):
+            lo, hi = max(a, left * 24), min(b, right * 24)
+            if lo < hi:
+                spans.append((lo, hi))
+    if not spans:
+        return None
+    ticks = cursor = 0
+    for lo, hi in sorted(spans):
+        ticks += max(0, hi - max(cursor, lo))
+        cursor = max(cursor, hi)
+    return {"calls_intersecting": len(spans), "observed_union_us": round(ticks / 24, 3)}
+
+
+def pull_gap(touch, left, right, rows, trace, gaps, recordings):
     """Keep the entire pair, even when the finger lifts before the next transfer."""
     row = {"begin_relative_us": left - touch.down, "end_relative_us": right - touch.down,
            "interval_us": right - left, "after_lift_us": max(0, right - touch.up)}
@@ -237,6 +258,8 @@ def pull_gap(touch, left, right, rows, trace, gaps):
     if cut > left:
         if observed := commit_window(gaps, left, cut):
             row["before_swap_commits"] = observed
+        if functions := function_overlap(recordings, left, cut):
+            row["before_swap_functions"] = functions
         if trace.jobs and trace.clock["mode"] == "bracketed":
             row["before_swap_wall_us"] = dict(partition(trace, left, cut))
     if trace.jobs and trace.describe(r, phases)["source"]:
@@ -244,15 +267,15 @@ def pull_gap(touch, left, right, rows, trace, gaps):
     return row
 
 
-def pull_end(touch, post, rows, trace, gaps):
+def pull_end(touch, post, rows, trace, gaps, recordings=()):
     """Select by time and duration before examining GPU or driver coverage."""
     result = {}
     if touch.frames and post:
-        result["across_lift"] = pull_gap(touch, touch.frames[-1], post[0], rows, trace, gaps)
+        result["across_lift"] = pull_gap(touch, touch.frames[-1], post[0], rows, trace, gaps, recordings)
     pairs = [(a, b) for a, b in pairwise(touch.frames + post[:1]) if a >= touch.down + 320000]
     if pairs:
         left, right = max(pairs, key=lambda p: p[1] - p[0])
-        result["longest_from_320ms"] = pull_gap(touch, left, right, rows, trace, gaps)
+        result["longest_from_320ms"] = pull_gap(touch, left, right, rows, trace, gaps, recordings)
         result["pairs_from_320ms"] = len(pairs)
     return result
 
@@ -434,7 +457,7 @@ def motion(lines, sequence, scene, post_us=None):
             entry["direction"] = "pull" if i % 2 else "dismiss"
             entry["first_in_direction"] = i <= 2
             if i % 2:
-                entry["pull_end"] = pull_end(touch, post, rows, trace, gaps)
+                entry["pull_end"] = pull_end(touch, post, rows, trace, gaps, recordings)
         if trace.jobs:
             # Only a GPU submission, not proof of a new app frame on screen.
             submitted = {}
