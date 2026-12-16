@@ -1,6 +1,7 @@
 """Exercise the Adreno handoff and the lookup used by Mesa 26.2.5."""
 import struct
 import unittest
+from unittest.mock import patch
 import uuid
 import zlib
 
@@ -22,6 +23,34 @@ def packet(*items):
 
 
 class Ir3Tests(unittest.TestCase):
+    def test_matched_replay_preserves_both_variants_and_one_copy_of_each_shared_record(self):
+        shared = item(b"c" * 64, b"same")
+        baseline = item(b"a" * 64, b"six")
+        candidate = item(b"b" * 64, b"five")
+        left, right = packet(shared, baseline), packet(candidate, shared)
+        both = ir3_cache.archive(packet(shared, candidate, baseline), IMAGE)
+        self.assertEqual(ir3_cache.archive(left, IMAGE, paired=right), both)
+        self.assertEqual(ir3_cache.archive(right, IMAGE, paired=left), both)
+        self.assertEqual(both.count, 3)
+        for bad in (right[:-1], right.replace(IMAGE.encode(), (IMAGE[:-1] + "2").encode()),
+                    packet(item(b"c" * 64, b"different"), candidate),
+                    packet(item(b"c" * 40 + b"e" * 24, b"same"), candidate),
+                    packet(item(b"c" * 16 + b"e" * 48, b"same"), candidate),
+                    packet(item(b"b" * 64, b"five", driver=b"e" * 64)),
+                    packet(candidate), packet(shared), left):
+            with self.assertRaises(ValueError):
+                ir3_cache.archive(left, IMAGE, paired=bad)
+
+    def test_pair_cannot_double_the_export_bounds(self):
+        def group(first, end):
+            return packet(*(item(f"{i:016x}".encode() + b"0" * 48, b"program") for i in range(first, end)))
+        left, right = group(0, 2049), group(2048, 4097)
+        with self.assertRaisesRegex(ValueError, "combined IR3"):
+            ir3_cache.archive(left, IMAGE, paired=right)
+        with patch.object(ir3_cache, "MAX_BYTES", len(group(0, 3)) - 1):
+            with self.assertRaisesRegex(ValueError, "combined IR3"):
+                ir3_cache.archive(group(0, 2), IMAGE, paired=group(1, 3))
+
     def test_mesa_lookup_uses_header_offset_and_complemented_crc(self):
         original = {b"f" * 64: b"vertex" * 4096, b"0" * 64: b"fragment" * 53}
         records = [item(k, v) for k, v in original.items()]

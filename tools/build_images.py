@@ -1718,6 +1718,7 @@ def build_helper_vtree(
     icon_expiry: str | None = None,
     offscreen_pair: bool = False,
     camera_phy_module: Path | None = None,
+    ir3_paired_seed: Path | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1776,6 +1777,8 @@ def build_helper_vtree(
         v_put_bytes(root, "bin/dodge-offscreen", executable, mode=0o755)
     if collect_ui_pipelines and not gesture_test:
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
+    if ir3_paired_seed and not ir3_seed:
+        raise ValueError("paired IR3 training requires a first --ir3-seed")
     if collect_ir3 or ir3_seed:
         if not include_on_demand_jobs or not pipeline_cache or collect_ui_pipelines or record_air_variants:
             raise ValueError("IR3 requires an existing UI seed and a separate collection boot")
@@ -1902,9 +1905,11 @@ def build_helper_vtree(
             print(f"[helper] seed {len(variants)} native SpringBoard AIR functions", flush=True)
         if ir3_seed:
             if (ir3_seed.stat().st_size > ir3_cache.MAX_BYTES or
+                    (ir3_paired_seed and ir3_paired_seed.stat().st_size > ir3_cache.MAX_BYTES) or
                     b"\t/private/var/db/annibale-ir3cache\n" not in skeleton):
                 raise ValueError("invalid IR3 seed or missing Mesa cache directory")
-            archive = ir3_cache.archive(ir3_seed.read_bytes(), image_uuid)
+            archive = ir3_cache.archive(ir3_seed.read_bytes(), image_uuid,
+                                        paired=ir3_paired_seed.read_bytes() if ir3_paired_seed else None)
             skeleton += ir3_cache.skeleton(archive)
             v_put_bytes(root, "share/dodge.foz", archive.data, mode=0o600)
             v_put_bytes(root, "share/dodge_idx.foz", archive.index, mode=0o600)
@@ -2251,6 +2256,8 @@ def main() -> int:
     ir3.add_argument("--collect-ir3", action="store_true",
                      help="Use the cache outbox for completed Adreno shaders in a diagnostic gesture boot")
     ir3.add_argument("--ir3-seed", type=Path, help="Private dodge.ir3 from a previous boot with this AIR library")
+    ap.add_argument("--ir3-paired-seed", type=Path,
+                    help="Merge a second same-build training run into --ir3-seed for matched A/B replay")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
     ap.add_argument("--offscreen-reference", type=Path,
                     help="Stage the standalone dodge-offscreen E0/E1 executable in a diagnostic gesture helper")
@@ -2287,6 +2294,8 @@ def main() -> int:
         ap.error("--collect-ui-pipelines requires --gesture-test")
     if (args.collect_ir3 or args.ir3_seed) and (not args.pipeline_cache or args.target == "system"):
         ap.error("IR3 cache options require a helper and a four-client --pipeline-cache")
+    if args.ir3_paired_seed and not args.ir3_seed:
+        ap.error("--ir3-paired-seed requires --ir3-seed")
     if (args.record_air_variants or args.air_variant_logs) and not args.pipeline_cache:
         ap.error("AIR variants require --pipeline-cache with a four-client UI packet")
     if args.record_air_variants and not args.gesture_test:
@@ -2330,7 +2339,7 @@ def main() -> int:
                 camera_phy_module=args.camera_phy_module,
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
-                collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed,
+                collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed, ir3_paired_seed=args.ir3_paired_seed,
                 offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry, offscreen_pair=args.offscreen_pair,
             )
             write_apfs_from_vtree(

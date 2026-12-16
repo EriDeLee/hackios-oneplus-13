@@ -77,7 +77,7 @@ class Archive:
     index: bytes
 
 
-def archive(packet: bytes, expected_image: str | None = None) -> Archive:
+def _packet(packet: bytes, expected_image: str | None):
     if not HEADER.size <= len(packet) <= MAX_BYTES:
         raise ValueError("invalid IR3 packet size")
     magic, ident, count = HEADER.unpack_from(packet)
@@ -104,18 +104,40 @@ def archive(packet: bytes, expected_image: str | None = None) -> Archive:
         # Mesa indexes by 64 bits, then compares the full 160-bit FOZ key.
         if key[:16] in entries or body[:91] != driver_header:
             raise ValueError("ambiguous IR3 index or mixed driver identities")
-        entries[key[:16]] = (key[:40], body)
+        entries[key[:16]] = (key, body)
     if at != len(packet):
         raise ValueError("trailing IR3 packet bytes")
+    return image, driver_header, entries
+
+
+def archive(packet: bytes, expected_image: str | None = None, *, paired: bytes | None = None) -> Archive:
+    """Build one deterministic read-only cache for both arms of a compiler trial."""
+    image, driver_header, entries = _packet(packet, expected_image)
+    if paired is not None:
+        _, other_header, other = _packet(paired, image)
+        if driver_header != other_header:
+            raise ValueError("different IR3 driver identities in paired training")
+        common = entries.keys() & other.keys()
+        # Compare the entire 256-bit key and its original compressed record.
+        # Neither a 64-bit index nor even the 160-bit FOZ key is enough.
+        if any(entries[k] != other[k] for k in common):
+            raise ValueError("conflicting IR3 keys or binaries in paired training")
+        if not common or len(common) == min(len(entries), len(other)):
+            raise ValueError("paired IR3 training needs shared entries and unique entries on both sides")
+        entries.update(other)
+        size = HEADER.size + sum(ENTRY.size + len(body) for _, body in entries.values())
+        if len(entries) > 4096 or size > MAX_BYTES:
+            raise ValueError("combined IR3 training exceeds packet limits")
     data, index = bytearray(FOZ), bytearray(FOZ)
-    for key, body in sorted(entries.values()):
+    for full_key, body in sorted(entries.values()):
+        key = full_key[:40]
         data.extend(key)
         index.extend(key)
         # The index points to the data record's payload header, not its key.
         index.extend(struct.pack("<4IQ", 8, 1, 0, 8, len(data)))
         data.extend(struct.pack("<4I", len(body), 1, _crc(body), len(body)))
         data.extend(body)
-    return Archive(image, driver_header[1:65].decode("ascii"), count, bytes(data), bytes(index))
+    return Archive(image, driver_header[1:65].decode("ascii"), len(entries), bytes(data), bytes(index))
 
 
 def skeleton(seed: Archive) -> bytes:

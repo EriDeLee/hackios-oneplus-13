@@ -618,8 +618,12 @@ The [offline trials](docs/offline-2026-12-16.zh-CN.md) use one
 `--perf-trial` at a time: `switcher-cache` requests the native Home
 wallpaper effect at idle, `page-lead` starts free-page replenishment
 earlier, and `native-fit` rounds eligible near-full-screen allocations.
-Compare each against the same timed native profile. Use `--motion-profile`
-separately for diagnosis.
+`clock-pattern` reuses a confirmed date format during notification pulls.
+`poster-five` tries a shorter inverse-angle polynomial only in the dynamic
+wallpaper process. Compare each against the same timed native profile.
+Use `--motion-profile` separately for diagnosis. In `dispatch_profile.py`,
+`notice_pulls` and `control_pulls` show the synchronous setup and its
+nested timings. An absent `date` record is not a cache hit.
 
 With the full GPU profile, `dodge: roles` records up to four imported
 surfaces per merged submission. The [motion report](tools/motion_profile.py)
@@ -1499,6 +1503,14 @@ GPU, record boundaries, CRCs, decompressed sizes and index collisions.
 It constructs a read-only Mesa Fossilize pair for backboardd, SpringBoard,
 iconservicesagent and cameracaptured. Mesa still checks each requested
 key and uses its usual writable cache on a miss.
+
+For `poster-five`, train the baseline and trial separately with the same
+new AIR library. Use `--ir3-seed BASE --ir3-paired-seed TRIAL` to package
+one shared read-only cache for both timed runs. The two exports must
+overlap and each must contribute entries. A conflicting key, different
+binary for the same key, or combined size over the export limits stops
+the build. Confirm that both sets contain the expected poster variants
+before comparing GPU times. An older library's cache cannot warm a new UUID.
 
 R101 exported 682 entries (1,337,016 bytes). On R102 the last reported
 hit/store counters were 192/0 each for backboardd and SpringBoard and
