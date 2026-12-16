@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-display' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_actuator.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -255,13 +258,17 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && github.event.before == '7e3d05364a25094870f47eba88168af1e33ca70c' &&
+      startsWith(github.event.head_commit.message, 'haptics: recover late actuator publication and wait for PCM edges')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["kernel","display-audio"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -301,7 +308,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -389,7 +396,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -408,7 +415,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -517,6 +524,7 @@ jobs:
             grep -aq "dodge: haptic stop v2 " "$kernel"
             grep -aq "dodge: haptic input v1 " "$kernel"
             grep -aq "dodge: haptic timing v1 " "$kernel"
+            grep -aq "dodge: haptic wait v1 " "$kernel"
             grep -aq "dodge: PHY5 link v1 " "$kernel"
             grep -aq "dodge: CSI packets v1 " "$kernel"
             grep -aq "dodge: partial v1 " "$kernel"
@@ -641,6 +649,7 @@ jobs:
             audio=dist-out/AnnibaleAudio.driver
             services=baseline/hackios-xnu-userland/userland/src/services
             mkdir -p "$audio"
+            python3 repo/tools/patch_dodge_actuator.py "$services"
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
               -Os -Wall -Wextra -Werror -fno-objc-arc -dynamiclib -install_name "/annibale/lib/$display" \
               -fblocks repo/userland/dodge_display.m -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
@@ -733,6 +742,7 @@ jobs:
             grep -aq 'observed-us' dist-out/dodge-gestures
             grep -aq 'AnnibaleAudio_Create' "$audio/AnnibaleAudio"
             grep -aq '/dev/annibale-audio' "$audio/AnnibaleAudio"
+            grep -aq 'dodge: actuator path v1 ' "$audio/AnnibaleAudio"
             python3 - "dist-out/$display" "$audio/AnnibaleAudio" <<'PY'
           import struct, sys
           for name, kind in zip(sys.argv[1:], (6, 8), strict=True):
@@ -996,7 +1006,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -1034,7 +1044,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: matrix.part == 'kernel'
         with:
-          name: dodge-offscreen-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-offscreen-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dodge-offscreen
           if-no-files-found: error
           retention-days: 7
@@ -1043,7 +1053,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

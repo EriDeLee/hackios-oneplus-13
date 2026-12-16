@@ -12,6 +12,7 @@ static struct dh_pcm dh_input;
 static struct dh_voice dh_voice_log[32];
 static unsigned dh_voices;
 static uint32_t dh_mode, dh_events;
+static unsigned dh_partial_waits, dh_partial_timeouts;
 static uint64_t dh_supply_us, dh_last_pcm, dh_rest_until, dh_frames;
 static bool dh_online;
 
@@ -150,12 +151,17 @@ dh_publish(void)
 static uint8_t
 dh_next(bool first)
 {
-	uint64_t began = now_us();
+	uint64_t began = now_us(), deadline = 0;
 	do {
-		if (first && dh_mode == 2)
+		if (first && dh_mode == 2) {
 			assert_wait_timeout((event_t)&dh_input, THREAD_INTERRUPTIBLE, 1000, NSEC_PER_MSEC);
-		else if (first)
+		} else if (first && deadline) {
+			uint64_t at = now_us();
+			assert_wait_timeout((event_t)&dh_input, THREAD_INTERRUPTIBLE,
+			    deadline > at ? (uint32_t)(deadline - at) : 1, NSEC_PER_USEC);
+		} else if (first) {
 			assert_wait((event_t)&dh_input, THREAD_INTERRUPTIBLE);
+		}
 		lck_spin_lock(&stream_lock);
 		uint64_t now = now_us();
 		bool power_ok = dh_supply_ok(now);
@@ -175,18 +181,27 @@ dh_next(bool first)
 		} else {
 			amp = dh_take(&dh_input);
 		}
-		bool pending = dh_input.used || partial;
+		bool queued = dh_input.used != 0;
+		uint64_t flush = partial ? dh_last_pcm + 11000 : 0;
 		lck_spin_unlock(&stream_lock);
 		if (!first) return amp;
 		bool timed_out = dh_mode == 2 && now - began >= 60000000;
-		if (amp || pending || timed_out) {
+		/* A partial period needs either the next PCM block or one
+		 * deadline, not a millisecond poll. Re-arm before rechecking
+		 * under the lock if a producer moved the deadline. */
+		if (amp || queued || timed_out || flush != deadline) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 			if (timed_out) return 0;
 			if (amp) return amp;
-			delay_for_interval(1, NSEC_PER_MSEC);
+			if (queued) delay_for_interval(1, NSEC_PER_MSEC);
 		} else {
-			thread_block(THREAD_CONTINUE_NULL);
+			wait_result_t result = thread_block(THREAD_CONTINUE_NULL);
+			if (deadline) {
+				dh_partial_waits++;
+				dh_partial_timeouts += result == THREAD_TIMED_OUT;
+			}
 		}
+		deadline = flush;
 	} while (!leaving);
 	return 0;
 }
@@ -306,6 +321,8 @@ dh_quiesce(void)
 		    (unsigned long long)v->first, (unsigned long long)v->last,
 		    v->active, v->accepted, v->unpowered, v->resting);
 	}
+	if (dh_mode == 3)
+		say("dodge: haptic wait v1 %u %u\n", dh_partial_waits, dh_partial_timeouts);
 	say("dodge: haptic exit v1 %u %u %llu %u %u\n", dh_mode, dh_events,
 	    (unsigned long long)dh_frames, (unsigned)ok, dh_hw.count);
 }
