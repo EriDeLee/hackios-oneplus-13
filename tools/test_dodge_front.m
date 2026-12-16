@@ -34,7 +34,8 @@ int main(void)
 		uint8_t input[48] = {0}, other[32] = {1};
 		memset(input, 7, 16);
 		memset(input + 16, 9, 16);
-		struct fixture f = { .h = { .magic = "DGFRONT1", .length = 32, .count = 2 } };
+		struct fixture f = { .h = { .length = 32, .count = 2 } };
+		memcpy(f.h.magic, "DGFRONT1", sizeof(f.h.magic));
 		CC_SHA256(input, 32, f.h.seed);
 		for (unsigned i = 0; i < 2; ++i) {
 			f.row[i].lookup[0] = 4 + i;
