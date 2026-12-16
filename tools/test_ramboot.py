@@ -541,6 +541,13 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertEqual(late.replace(b" dodge_perf=19 ", b" "), base)
         diag_late = self.build(*args, "--motion-profile", "--perf-trial", "late-fp16")[b"cmdline"]
         self.assertEqual(diag_late.replace(b" dodge_perf=19 ", b" dodge_perf=4 "), diag)
+        with self.assertRaisesRegex(ValueError, "Metal index"):
+            self.build(*args, "--perf-trial", "compositor-air")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-front-index-v1")
+        front = self.build(*args, "--perf-trial", "compositor-air")[b"cmdline"]
+        self.assertEqual(front.replace(b" dodge_perf=20 ", b" "), base)
+        diagnostic = self.build(*args, "--motion-profile", "--perf-trial", "compositor-air")[b"cmdline"]
+        self.assertEqual(diagnostic.replace(b" dodge_perf=20 ", b" dodge_perf=4 "), diag)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

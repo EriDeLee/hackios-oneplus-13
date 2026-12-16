@@ -12,7 +12,7 @@ from statistics import median
 import gesture_timing as timing
 
 
-QUEUE = re.compile(r"tl: Q (\d+) (\S+) at (\d+): \d+ buffers, \d+ big, \d+ words\s*$")
+QUEUE = re.compile(r"tl: Q (\d+) (\S+) at (\d+): (\d+) buffers, (\d+) big, (\d+) words\s*$")
 RETIRE = re.compile(r"tl: R (\d+) ctx (\d+) sub \d+ sop (\d+) eop (\d+)\s*$")
 CLOCK = re.compile(r"tl: R clock ao (\d+) mach (\d+)\s*$")
 SAMPLE = re.compile(r"dodge: ao (\d+) (\d+) (\d+)\s*$")
@@ -191,12 +191,15 @@ def clock_offset(anchors, samples):
 
 class Timeline:
     def __init__(self, lines, touches):
-        queued, retired, self.refs, self.sources = {}, {}, {}, {}
+        queued, retired, self.refs, self.sources, self.words = {}, {}, {}, {}, {}
         self.scratch, self.roles, self.mapping, self.wiring, self.paging = {}, {}, {}, {}, {}
         anchors, samples = set(), set()
         for line in lines:
             if "tl: Q " in line and (m := QUEUE.search(line)):
                 unique(queued, int(m[1]), (owner(m[2]), int(m[3])))
+                if int(m[5]) > int(m[4]):
+                    raise ValueError("invalid GPU submission size")
+                unique(self.words, int(m[1]), int(m[6]))
             elif "tl: R " in line and (m := RETIRE.search(line)):
                 seq, ctx, start, end = map(int, m.groups())
                 if ctx != 1 or not 0 < seq < 1 << 27:
@@ -299,6 +302,21 @@ class Timeline:
             self.jobs.append(job)
         self.ends = [j.end for j in self.jobs]
         self.by_fence = {j.fence: j for j in self.jobs}
+        self.compositor_fences = [j.fence for j in self.jobs if j.client == COMPOSITOR]
+
+    def ending_submissions(self, row, count=3):
+        """Queue history ending at the real source. Earlier entries are context, not dependencies."""
+        if not self.jobs or not (source := self.sources.get((row["swap"], row["end_us"]))):
+            return None
+        fence = source[2]
+        end = bisect_right(self.compositor_fences, fence)
+        if not end or self.compositor_fences[end - 1] != fence:
+            return None
+        jobs = [self.by_fence[f] for f in self.compositor_fences[max(0, end - count - 1):end]]
+        result = [{"fence": j.fence, "words": self.words[j.fence], "queued_us": j.queued,
+                   "gpu_us": j.end - j.start, "since_previous_q_us": j.queued - jobs[i - 1].queued if i else None}
+                  for i, j in enumerate(jobs)]
+        return result[-count:]
 
     def intersect(self, start, end):
         for i in range(bisect_right(self.ends, start), len(self.jobs)):

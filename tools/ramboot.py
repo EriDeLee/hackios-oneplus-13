@@ -85,7 +85,7 @@ PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
                "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13, "native-fit": 14,
                "switcher-cache": 15, "page-lead": 16, "clock-pattern": 17, "poster-five": 18,
-               "late-fp16": 19}
+               "late-fp16": 19, "compositor-air": 20}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
 CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7,
                 "video": 8, "preview": 9}
@@ -466,6 +466,8 @@ def encode_xnup_payload(
         raise ValueError("poster-five requires the matching AIR library")
     if trials == ["dodge_perf=19"] and b"dodge-late-fp16-v1" not in helper:
         raise ValueError("late-fp16 requires matching AIR and Metal libraries")
+    if trials == ["dodge_perf=20"] and b"dodge-front-index-v1" not in helper:
+        raise ValueError("compositor-air requires the same-build Metal index and matched training records")
     burst = [a for a in args if a.partition("=")[0] == "dodge_burst"]
     if burst and (len(burst) != 1 or burst[0] not in {f"dodge_burst={v}" for v in CAMERA_BURST.values()} or
                   trials or haptics not in ([], ["dodge_haptic=1"]) or "batt_dsp=4" not in args or

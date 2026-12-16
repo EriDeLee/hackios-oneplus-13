@@ -15,6 +15,8 @@ struct dodge_texture_time {
 struct dodge_record {
 	uint64_t serial, cpu, ticks[DG_COUNT];
 	uint32_t count[DG_COUNT];
+	uint64_t native_ticks, keyed_ticks;
+	unsigned native_count, keyed_count, replayed;
 	unsigned slow;
 	struct dodge_texture_time texture[16];
 	bool inside;
@@ -25,6 +27,25 @@ struct dodge_scope {
 };
 static _Thread_local struct dodge_record dodge_current;
 static uint64_t rw_ticks_us(uint64_t ticks);
+
+/* Calls inside another measured API already belong to that API. Count
+ * only standalone lookups on the thread making this command buffer. */
+static uint64_t
+dodge_front_charge(uint64_t ticks, bool keyed, bool hit)
+{
+	if (!dodge_current.serial || dodge_current.inside) return 0;
+	if (hit) {
+		dodge_current.replayed++;
+	} else {
+		dodge_current.native_count++;
+		dodge_current.native_ticks += ticks;
+		if (keyed) {
+			dodge_current.keyed_count++;
+			dodge_current.keyed_ticks += ticks;
+		}
+	}
+	return dodge_current.serial;
+}
 
 static uint64_t
 dodge_thread_us(void)
@@ -121,6 +142,11 @@ dodge_record_log(const struct dodge_record *r, unsigned commit, uint64_t begin, 
 		n += wrote;
 	}
 	if (n > 0 && (size_t)n < sizeof(line)) rw_print("%s\n", line);
+	if ((r->native_count || r->replayed) && r->native_ticks <= left)
+		rw_print("dodge: front time v1 %u %llu %llu %u %llu %u %llu %u\n", commit,
+		    (unsigned long long)dodge_front_epoch, (unsigned long long)r->serial,
+		    r->native_count, (unsigned long long)r->native_ticks,
+		    r->keyed_count, (unsigned long long)r->keyed_ticks, r->replayed);
 	uint64_t tid = 0;
 	if (!r->slow || pthread_threadid_np(NULL, &tid) || !tid) return;
 	for (unsigned i = 0; i < r->slow && i < sizeof(r->texture) / sizeof(r->texture[0]); ++i) {

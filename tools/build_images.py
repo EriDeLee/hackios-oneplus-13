@@ -31,11 +31,12 @@ from dissect.apfs.cursor import Cursor
 from dissect.apfs.exception import Error as APFSError
 
 if __package__:
-    from . import ir3_cache
+    from . import compositor_air, ir3_cache
     from .air_variants import variant_seeds
     from .camera_module import main_phy5_program, main_standby_program
     from .cli_compat import renamed_option
 else:
+    import compositor_air
     import ir3_cache
     from air_variants import variant_seeds
     from camera_module import main_phy5_program, main_standby_program
@@ -1719,6 +1720,7 @@ def build_helper_vtree(
     offscreen_pair: bool = False,
     camera_phy_module: Path | None = None,
     ir3_paired_seed: Path | None = None,
+    compositor_air_logs: list[Path] | None = None,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1779,6 +1781,14 @@ def build_helper_vtree(
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
     if ir3_paired_seed and not ir3_seed:
         raise ValueError("paired IR3 training requires a first --ir3-seed")
+    if compositor_air_logs:
+        if not gesture_test or not ir3_seed or offscreen_reference or camera_phy_module:
+            raise ValueError("compositor replay requires a dedicated gesture helper and a warm IR3 seed")
+        for entry in (userland_dist / METAL_BUNDLE / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib"):
+            metal = entry.read_bytes()
+            if not all(tag in metal for tag in (b"dodge_perf=20\0", b"dodge: front key v1 ",
+                                                 b"dodge: compositor AIR ready ", b"dodge: compositor AIR hits ")):
+                raise ValueError("compositor replay requires both matching Metal libraries")
     if collect_ir3 or ir3_seed:
         if not include_on_demand_jobs or not pipeline_cache or collect_ui_pipelines or record_air_variants:
             raise ValueError("IR3 requires an existing UI seed and a separate collection boot")
@@ -1909,6 +1919,11 @@ def build_helper_vtree(
                 skeleton += f"f\t600\t501\t501\t/private/var/{name}\t/{source}\n".encode()
                 v_put_bytes(root, source, data, mode=0o600)
             print(f"[helper] seed {len(variants)} native SpringBoard AIR functions", flush=True)
+        if compositor_air_logs:
+            index = compositor_air.build_index(seeds["backboardd"][0], compositor_air_logs)
+            v_put_bytes(root, "share/dodge-compositor-air-v1", index, mode=0o444)
+            v_put_bytes(root, "share/dodge-front-index-v1", b"1\n", mode=0o444)
+            print(f"[helper] matched {struct.unpack_from('<I', index, 12)[0]} compositor functions", flush=True)
         if ir3_seed:
             if (ir3_seed.stat().st_size > ir3_cache.MAX_BYTES or
                     (ir3_paired_seed and ir3_paired_seed.stat().st_size > ir3_cache.MAX_BYTES) or
@@ -2256,6 +2271,8 @@ def main() -> int:
                           help="Record native SpringBoard specialization digests in a gesture-test log")
     variants.add_argument("--air-variant-log", type=Path, action="append", dest="air_variant_logs",
                           help="Match specialized AIR in the UI seed to a private training log (repeat for rolling logs)")
+    ap.add_argument("--compositor-air-log", type=Path, action="append", dest="compositor_air_logs",
+                    help="Index backboardd functions observed in a single motion-profile boot (repeat for rolling logs)")
     ap.add_argument("--collect-ui-pipelines", action="store_true",
                     help="Export four UI pipeline caches together in a diagnostic gesture boot")
     ir3 = ap.add_mutually_exclusive_group()
@@ -2302,6 +2319,9 @@ def main() -> int:
         ap.error("IR3 cache options require a helper and a four-client --pipeline-cache")
     if args.ir3_paired_seed and not args.ir3_seed:
         ap.error("--ir3-paired-seed requires --ir3-seed")
+    if args.compositor_air_logs and (not args.ir3_seed or not args.gesture_test or
+                                     args.offscreen_reference or args.camera_phy_module):
+        ap.error("--compositor-air-log needs --ir3-seed and a dedicated --gesture-test helper")
     if (args.record_air_variants or args.air_variant_logs) and not args.pipeline_cache:
         ap.error("AIR variants require --pipeline-cache with a four-client UI packet")
     if args.record_air_variants and not args.gesture_test:
@@ -2345,6 +2365,7 @@ def main() -> int:
                 camera_phy_module=args.camera_phy_module,
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
+                compositor_air_logs=args.compositor_air_logs,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed, ir3_paired_seed=args.ir3_paired_seed,
                 offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry, offscreen_pair=args.offscreen_pair,
             )

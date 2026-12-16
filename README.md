@@ -1488,6 +1488,28 @@ The first Today View activation took 28.79 ms. A separate 149.01 ms
 gap at 3.09 s included 129.49 ms before the next swap. Five samples
 during that gap showed SpringBoard waiting in QuartzCore.
 
+#### Compositor function trial
+
+The first Control Center pull can stall across release. In
+`motion_profile.py`, see `pull_end.across_lift` and the second pull's
+`pull_end.longest_from_320ms`. `before_swap_commits` covers only the
+part before the next display request. The last three compositor command
+sizes are context ending at the confirmed source fence.
+
+1. For a separate diagnostic run, enable `--profile-gpu-passes` in the
+   helper and `--motion-profile` at boot. Include the first two openings.
+   `recordings[].functions` reports synchronous native function calls on
+   the recording thread. `keyed_us` is included in `native_us`.
+2. Use `--compositor-air-log LOG` for each private snapshot from that run,
+   with the four-client `--pipeline-cache`, matching `--ir3-seed` and
+   `--gesture-test`. Only successful calls lasting at least 1 ms after
+   the first down and matching a complete recording qualify. The helper
+   stores up to 128 mappings to at most 1 MiB of existing shader bodies.
+3. Use the same helper for a control and `--perf-trial compositor-air`.
+   Only the trial publishes the lookup table, after verifying the seed,
+   pipeline keys, stages, sizes and digests. The requested function name
+   must match too. Check the ready and hit counts before comparing stalls.
+
 #### Adreno shader cache
 
 R98 still logged 71 camera-service render pipeline builds during the

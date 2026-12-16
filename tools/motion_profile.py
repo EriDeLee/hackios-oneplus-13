@@ -9,6 +9,7 @@ import re
 
 import frame_profile as frames
 import gesture_timing as timing
+import compositor_air
 from dispatch_profile import partition
 from driver_profile import icon_intervals, icon_records
 from poster_profile import poster_passes
@@ -18,8 +19,8 @@ PRODUCER = re.compile(r"dodge: producer v1 ((?:\d+ ){7}\d+)\s*$")
 TURN_CPU = re.compile(r"dodge: turn (\d+) at (\d+) cpu1 ((?:\d+ ){5}\d+)(?:\s|$)")
 ICON_COMMIT = re.compile(r"annibalemetal\[iconservicesagent (\d+)\]: tl: cb (\d+) encode (\d+) "
                          r"refresh (\d+) flush (\d+) at (\d+)\s*$")
-COMPOSITOR_GAP = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: compositor gap v1 ((?:\d+ ){8}\d+)\s*$")
-RECORDING = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: record v1 ((?:\d+ ){21}\d+)\s*$")
+COMPOSITOR_GAP = compositor_air.GAP
+RECORDING = compositor_air.RECORD
 TEXTURE = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: texture v1 ((?:\d+ ){11}\d+)\s*$")
 MAKE = re.compile(r"\[backboardd (\d+)\] dodge: make v1 ((?:\d+ ){4}\d+)\s*$")
 BACKDROP = re.compile(r"\bsay (\d+) SpringBoard: dodge: backdrop v1 ((?:\d+ ){8}\d+)\s*$")
@@ -126,6 +127,7 @@ def recording_textures(rows, makes, start, end, pairs):
 def compositor_gaps(lines, recordings=None):
     """Partition serial completions, allowing the next recording to start early."""
     rows, calls, textures, makes = {}, {}, {}, {}
+    front = compositor_air.observations(lines) if recordings is not None else {}
     for line in lines:
         if recordings is not None and "dodge: texture v1 " in line and (m := TEXTURE.search(line)):
             serial, tid, i, *rest = map(int, m[2].split())
@@ -167,13 +169,16 @@ def compositor_gaps(lines, recordings=None):
         if recordings is not None:
             # An accounting catch-up at a scheduling boundary can exceed
             # the wall interval. Omit that CPU delta, never clamp it.
+            other = end - start - sum(pairs[1::2]) - (front[key].ticks if key in front else 0)
             recordings.append({"commit": key[1], "begin_ticks": start, "end_ticks": end,
                                "wall_us": round((end - start) / 24, 3),
                                "thread_us": cpu if 0 < cpu * 24 <= end - start + 24 else None,
-                               "unclassified_us": round((end - start - sum(pairs[1::2])) / 24, 3),
+                               "unclassified_us": round(other / 24, 3),
                                "calls": {name: {"count": n, "wall_us": round(t / 24, 3)}
                                          for name, n, t in zip(RECORD_CALLS, pairs[::2], pairs[1::2], strict=True)
                                           if n}})
+            if key in front:
+                recordings[-1]["functions"] = front[key].summary()
             if key in textures:
                 recordings[-1]["slow_textures"] = recording_textures(
                     textures[key], makes.get(key[0], {}), start, end, pairs)
@@ -214,6 +219,41 @@ def commit_overlap(gaps, touch):
     for left, right in pairwise(touch.frames):
         if right - left >= 25000 and (row := commit_window(gaps, left, right)):
             result.append({"begin_relative_us": left - touch.down, **row})
+    return result
+
+
+def pull_gap(touch, left, right, rows, trace, gaps):
+    """Keep the entire pair, even when the finger lifts before the next transfer."""
+    row = {"begin_relative_us": left - touch.down, "end_relative_us": right - touch.down,
+           "interval_us": right - left, "after_lift_us": max(0, right - touch.up)}
+    if right not in rows:
+        return row
+    r = rows[right]
+    if r["interval_us"] != right - left:
+        raise ValueError("wrong panel transfer pair")
+    phases = timing.interval_stages(r)
+    row["stages"] = phases
+    cut = left + phases["before_swap_us"]
+    if cut > left:
+        if observed := commit_window(gaps, left, cut):
+            row["before_swap_commits"] = observed
+        if trace.jobs and trace.clock["mode"] == "bracketed":
+            row["before_swap_wall_us"] = dict(partition(trace, left, cut))
+    if trace.jobs and trace.describe(r, phases)["source"]:
+        row["compositor_ending_at_source"] = trace.ending_submissions(r)
+    return row
+
+
+def pull_end(touch, post, rows, trace, gaps):
+    """Select by time and duration before examining GPU or driver coverage."""
+    result = {}
+    if touch.frames and post:
+        result["across_lift"] = pull_gap(touch, touch.frames[-1], post[0], rows, trace, gaps)
+    pairs = [(a, b) for a, b in pairwise(touch.frames + post[:1]) if a >= touch.down + 320000]
+    if pairs:
+        left, right = max(pairs, key=lambda p: p[1] - p[0])
+        result["longest_from_320ms"] = pull_gap(touch, left, right, rows, trace, gaps)
+        result["pairs_from_320ms"] = len(pairs)
     return result
 
 
@@ -393,6 +433,8 @@ def motion(lines, sequence, scene, post_us=None):
         if scene.startswith(("control-", "notices-")):
             entry["direction"] = "pull" if i % 2 else "dismiss"
             entry["first_in_direction"] = i <= 2
+            if i % 2:
+                entry["pull_end"] = pull_end(touch, post, rows, trace, gaps)
         if trace.jobs:
             # Only a GPU submission, not proof of a new app frame on screen.
             submitted = {}

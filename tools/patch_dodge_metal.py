@@ -374,11 +374,12 @@ def compositor_gaps(driver: Path):
     command = driver / "annibalemetal_commandbuffer.inc"
     submit = driver / "annibalemetal_commandbuffer_submit.inc"
     change(diag, "static bool dodge_poster_trace, dodge_draw_reuse;",
-           "static bool dodge_poster_trace, dodge_draw_reuse, dodge_commit_clock;")
+           "static bool dodge_poster_trace, dodge_draw_reuse, dodge_commit_clock;\nstatic uint64_t dodge_front_epoch;")
     anchor = '\tif (!strcmp(self, "backboardd")) {\n\t\tchar flags[1024] = {0};'
     change(diag, anchor, anchor + """
 		const char *passes = getenv("ANNIBALE_PASS_TIMES");
-		dodge_commit_clock = passes && !strcmp(passes, "1");""")
+		dodge_commit_clock = passes && !strcmp(passes, "1");
+		if (dodge_commit_clock) dodge_front_epoch = mach_absolute_time();""")
     change(command, "\tunsigned _phase;", "\tunsigned _phase;\n\tuint64_t _dodgeAsked, _dodgeObtained;")
     anchor = "\tself = [super initWithQueue:queue retainedReferences:YES synchronousDebugMode:NO];"
     change(command, anchor, "\tuint64_t asked = dodge_commit_clock ? mach_absolute_time() : 0;\n" + anchor)

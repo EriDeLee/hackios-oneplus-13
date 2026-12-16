@@ -1,7 +1,8 @@
 import unittest
 
 import gesture_timing as timing
-from motion_profile import motion
+from motion_profile import motion, pull_end
+from frame_profile import Timeline
 from test_frame_profile import job
 
 
@@ -17,6 +18,37 @@ def tap():
 
 
 class MotionTests(unittest.TestCase):
+    def test_late_pull_crossing_release_uses_confirmed_source_and_clipped_commit(self):
+        t = timing.Touch(1000000, 1450000, (1100000, 1340000, 1382000))
+        post = (1490000, 1502000)
+        lines = ["tl: R clock ao 90000 mach 91000", "dodge: ao 996000 997000 997001",
+                 *job(1, "backboardd", 960000, 975000, 980000),
+                 *job(2, "backboardd", 1370000, 1372000, 1378000),
+                 *job(3, "backboardd", 1460000, 1461000, 1462000),
+                 *job(4, "Other", 1460500, 1462000, 1463000),
+                 *job(5, "backboardd", 1461000, 1463000, 1465000),
+                 *job(6, "backboardd", 1463000, 1465000, 1473000),
+                 *job(7, "Other", 1540000, 1541000, 1542000),
+                 "dodge: source 14 1490000 1 1 6",
+                 "dodge: stages 14 1382000 1470000 1471000 1474000 1478000 1490000 1465000"]
+        spans = [timing.Touch(t.down, 1510000, t.frames + post)]
+        trace = Timeline(lines, spans)
+        rows = {r["end_us"]: r for r in timing.slow_frames(lines, spans)}
+        gaps = [(24 * 1371000, 0, [24 * a for a in (1372000, 1373000, 1457000, 1458000, 1465000, 1466000)])]
+        s = pull_end(t, post, rows, trace, gaps)
+        pair = s["longest_from_320ms"]
+        self.assertEqual(pair, s["across_lift"])
+        self.assertEqual((pair["interval_us"], pair["after_lift_us"]), (108000, 40000))
+        self.assertEqual(pair["before_swap_commits"]["observed_us"]["record"], 75000)
+        self.assertEqual(sum(pair["before_swap_wall_us"].values()), 88000)
+        tail = pair["compositor_ending_at_source"]
+        self.assertEqual([j["fence"] for j in tail], [3, 5, 6])
+        self.assertEqual(tail[0]["since_previous_q_us"], 90000)
+        self.assertNotIn("stages", pull_end(t, post, {}, trace, gaps)["across_lift"])
+        self.assertNotIn("across_lift", pull_end(t, (), rows, trace, gaps))
+        self.assertNotIn("longest_from_320ms", pull_end(timing.Touch(t.down, t.up, t.frames[:1]),
+                                                      post, {}, trace, gaps))
+
     def test_backdrop_request_keeps_nested_render_and_prior_warmup_separate(self):
         def stamp(n, warm, start, end, count, render, valid, same):
             return (f"say 29 SpringBoard: dodge: backdrop v1 {n} {warm} 14 {start*24} {end*24} "
