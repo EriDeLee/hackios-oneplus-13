@@ -31,7 +31,7 @@ date_watch_changes(void)
 	    NSCalendarDayChangedNotification]) {
 		/* The center owns these three process-lifetime observers. A
 		 * notification on a worker must not touch the main-thread slots. */
-		id token = [center addObserverForName:name object:nil queue:nil block:^(NSNotification *note) {
+		id token = [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
 			(void)note;
 			__atomic_fetch_add(&date_generation, 1u, __ATOMIC_RELEASE);
 		}];
