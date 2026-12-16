@@ -57,7 +57,8 @@ class CompositorTests(unittest.TestCase):
                          ("1234 12", "4321 12"), ("say 33", "say 34")):
             with self.assertRaises(ValueError):
                 self.index(self.lines[:-1] + [self.keys[1].replace(old, new)])
-        for bad in (self.cost.replace("240000", "280000"), self.cost.replace("216000", "215999"),
+        for bad in (self.cost.replace("1234 12", "1234 0"),
+                    self.cost.replace("240000", "280000"), self.cost.replace("216000", "215999"),
                     self.cost.replace("3 240000", "1 240000"), self.cost[:-1] + "1"):
             with self.assertRaises(ValueError):
                 self.index([self.down, self.gap, self.record, bad, *self.keys])

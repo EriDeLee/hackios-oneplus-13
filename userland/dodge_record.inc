@@ -117,9 +117,12 @@ static inline bool
 dodge_record_end(uint64_t serial, struct dodge_record *out)
 {
 	if (!serial || serial != dodge_current.serial) return false;
+	/* Consume the TLS slot even on an interrupted call. The completed
+	 * sample still needs the same serial as its native function keys. */
 	dodge_current.serial = 0;
 	if (dodge_current.inside) return false;
 	*out = dodge_current;
+	out->serial = serial;
 	uint64_t cpu = dodge_thread_us();
 	out->cpu = out->cpu && cpu >= out->cpu ? cpu - out->cpu : 0;
 	return true;
