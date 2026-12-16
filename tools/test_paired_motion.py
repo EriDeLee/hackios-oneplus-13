@@ -1,12 +1,50 @@
 import copy
 import unittest
 
-from motion_profile import motion
+from gesture_timing import Touch
+from motion_profile import motion, preparation_phases
 from paired_motion import compare, paired
+from test_frame_profile import job
 from test_motion_profile import tap
 
 
 class PairedTests(unittest.TestCase):
+    def test_page_wait_follows_prepare_not_queue_time_and_keeps_missing_evidence(self):
+        # The buffer first appears in a submission after lift but finished
+        # wiring exactly at lift. Only the first run has its VM wait sample.
+        lines = tap() + ["tl: R clock ao 90000 mach 91000", "dodge: ao 996000 997000 997001",
+                         *job(1, "backboardd", 970000, 980000, 982000),
+                         *job(2, "backboardd", 1100000, 1102000, 1104000),
+                         *job(3, "Other", 2010000, 2012000, 2014000),
+                         "dodge: scratch 2 1 0 37748736 1040000 1072000",
+                         "dodge: map v2 2 1040000 1070100 1070200 1070400 1071900 1072000 120",
+                         "dodge: wire v1 2 1040000 1040020 1040100 1040200 1070000"]
+        paging = "dodge: paging v1 2 1040200 1070000 1900 47 28000 1400 128 128 1500 2000"
+        before = motion(lines + [paging], 10, "action-settings")
+        after = motion(lines, 10, "action-settings")
+        phases = compare(before, after)["groups"]["single"]["preparation_phases"]
+        self.assertEqual(list(phases), ["touch"])
+        self.assertEqual(phases["touch"]["prepare_us"]["before"], 29800)
+        self.assertEqual(phases["touch"]["page_wait_us"]["missing_after"], 1)
+        self.assertIsNone(phases["touch"]["page_wait_us"]["median_change"])
+        zero = motion(lines + [paging.replace("47 28000", "0 0")], 10, "action-settings")
+        delta = compare(before, zero)["groups"]["single"]["preparation_phases"]["touch"]
+        self.assertEqual(delta["page_wait_us"]["median_change"], -28000)
+
+    def test_no_prorating_at_switcher_hold_or_release(self):
+        samples = [
+            {"begin_us": a, "end_us": b, "prepare_us": b - a,
+             "paging": {"page_wait_us": b - a - 1, "page_wait_calls": 1, "free_before": 1, "wake_pages": 2}}
+            for a, b in ((100, 120), (115, 140), (120, 155), (160, 180), (170, 190))]
+        result = preparation_phases(samples, Touch(100, 170, ()), 120)
+        self.assertEqual({k: p["page_wait_us"] for k, p in result.items()},
+                         {"touch": 19, "hold": 34, "crossing": 43, "post": 19})
+        samples[1]["paging"] = None
+        partial = preparation_phases(samples, Touch(100, 170, ()), 120)["crossing"]
+        self.assertEqual((partial["samples"], partial["paging_samples"]), (2, 1))
+        self.assertIsNone(partial["below_wake_before"])
+        self.assertIsNone(partial["page_wait_us"])
+
     def test_missing_pairs_and_median_of_differences(self):
         stats = paired([(None, 300), (2, 450), (300, 400), (200, 100), (850, None)], lambda n: n)
         self.assertEqual(stats, {"pairs": 3, "missing_before": 1, "missing_after": 1,

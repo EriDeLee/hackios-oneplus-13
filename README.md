@@ -5,10 +5,15 @@ iOS 26.6.2 (`23G90`) from RAM at 1440×3168 with a 4× interface.
 
 On PJZ110 we have tested the display, Adreno 830, Synaptics S3910 touch,
 buttons and live battery readings. Settings lists nearby Wi-Fi networks
-and Bluetooth devices. The main camera completed two independent 1984×1488
-RAW10 captures with verified buffers and shutdown. Entering the app switcher
-triggered the haptic controller. Continuous capture, camera preview, Internet
+and Bluetooth devices. Four independent 1984×1488 RAW10 captures passed
+buffer and shutdown checks. The images were dark. App switcher haptics
+worked intermittently. Continuous capture, camera preview, Internet
 access and Bluetooth headphone playback still need device verification.
+
+In [three matched device runs](docs/device-2026-12-16.zh-CN.md), reusing
+verified compositor functions cut the first Control Center release gap
+from 480 ms to about 16.5 ms twice. App Library scrolling was slower in
+both trials. The optimization remains opt-in.
 
 ## Build names and outputs
 
@@ -608,8 +613,12 @@ observer order, including status-bar layout. These durations overlap.
 
 `before_first_swap` shows which Metal phases overlapped the time from
 touch-down to the first swap request, excluding swaps already in flight.
-`preparations` lists complete large-buffer wiring intervals. A
-missing `paging` record leaves CPU time and VM waits unknown. `backdrop`
+`preparations` lists complete large-buffer wiring intervals.
+`preparation_phases` groups them by movement, hold, release and calls
+crossing those boundaries. The times refer to the calls, not the later
+submissions. A missing `paging` record leaves the phase's wait total
+unknown. `paired_motion.py` compares only phases with observations on
+both sides. `backdrop`
 reports main-thread PaperBoard requests, including time spent rendering
 inside the request. Only a weak image identity match for the same provider
 and style is reported as `same_image_as_warmup`.
@@ -1497,7 +1506,10 @@ part before the next display request. The last three compositor command
 sizes are context ending at the confirmed source fence. `paired_motion.py`
 keeps the first, second and remaining openings separate in `pull_order`.
 
-1. For a separate diagnostic run, enable `--profile-gpu-passes` in the
+1. Use [graphics #141](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49717075195)
+   for both recording and replay. In #140 the completed record lost its
+   identifier, so the host rejects those logs. For a separate diagnostic
+   run, enable `--profile-gpu-passes` in the
    helper and `--motion-profile` at boot. Include the first two openings.
    `recordings[].functions` reports synchronous native function calls on
    the recording thread. `keyed_us` is included in `native_us`.
@@ -1535,11 +1547,11 @@ iconservicesagent and cameracaptured. Mesa still checks each requested
 key and uses its usual writable cache on a miss.
 
 For camera v3 or compositor diagnostics with the R142 cache, use
-`--userland-dist GRAPHICS_140 --warm-air-dir GRAPHICS_134 --ir3-seed R142_IR3`
+`--userland-dist GRAPHICS_141 --warm-air-dir GRAPHICS_134 --ir3-seed R142_IR3`
 with the usual gesture helper and four-client packet. The builder checks
-both Metal binaries as a pair (#138 or #140) and selects the original
+both Metal binaries as a pair (#138, #140 or #141) and selects the original
 signed AIR library from #134. The cache still has to match that library.
-Use #140's own AIR and fresh training for `late-fp16` or `poster-five`.
+Use #141's own AIR and fresh training for `late-fp16` or `poster-five`.
 
 For `poster-five`, train the baseline and trial separately with the same
 new AIR library. Use `--ir3-seed BASE --ir3-paired-seed TRIAL` to package
@@ -1937,6 +1949,9 @@ completed WM0 at the requested address, filled all 1,488 rows and left
 the 256-byte tail intact. The frames were very dark. R180 stopped before
 streaming in the two-slot test, with sensor reset still pending at shutdown.
 See the [measurements and follow-up](docs/overnight-2026-12-16.zh-CN.md).
+On #135, R182 and R183 passed the PHY5 input and reset checks and completed
+single frames in 42 and 41.5 ms. Mean RAW values were 76 and 73 against a
+black level of 64. The bright-scene check is still open.
 
 After validating single-frame capture, `--camera-burst video` requests
 eight consecutive frames on alternating, separately guarded buffers.

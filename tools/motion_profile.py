@@ -402,6 +402,38 @@ def segment(start, end, stamps, earlier, rows, trace):
     return result
 
 
+def preparation_phases(items, touch, stop):
+    """Use the prepare edges, not the later submission time. Never split a wait counter."""
+    groups = {}
+    for item in items:
+        begin, end = item["begin_us"], item["end_us"]
+        if end <= (stop or touch.up):
+            phase = "touch"
+        elif begin >= touch.up:
+            phase = "post"
+        elif stop is not None and begin >= stop and end <= touch.up:
+            phase = "hold"
+        else:
+            phase = "crossing"
+        groups.setdefault(phase, []).append(item)
+
+    result = {}
+    for phase, samples in groups.items():
+        observations = [s["paging"] for s in samples if s["paging"] is not None]
+        complete = len(observations) == len(samples)
+        # The kernel retains one longest slow allocation per submission.
+        # Totals are per-call time, not unique wall time or total memory use.
+        result[phase] = {
+            "samples": len(samples),
+            "prepare_us": sum(s["prepare_us"] for s in samples),
+            "paging_samples": len(observations),
+            "page_wait_us": sum(p["page_wait_us"] for p in observations) if complete else None,
+            "page_wait_calls": sum(p["page_wait_calls"] for p in observations) if complete else None,
+            "below_wake_before": sum(p["free_before"] < p["wake_pages"] for p in observations) if complete else None,
+        }
+    return result
+
+
 def motion(lines, sequence, scene, post_us=None):
     """The requested action is a label, never evidence of the page reached."""
     if post_us is None:
@@ -442,6 +474,7 @@ def motion(lines, sequence, scene, post_us=None):
                                    r["end_ticks"] <= 24 * span.up]
         if trace.wiring:
             entry["preparations"] = trace.preparations(span)
+            entry["preparation_phases"] = preparation_phases(entry["preparations"], touch, stop)
         if backdrops:
             entry["backdrop"] = [backdrop_window(r, entry["sampled_main_turns"], gaps, touch)
                                  for r in backdrops if 24 * span.down <= r["begin_ticks"] and

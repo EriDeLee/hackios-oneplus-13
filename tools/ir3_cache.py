@@ -21,7 +21,7 @@ ENV = {"MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ": "true", "MESA_DISK_CACHE_READ_O
 CLIENTS = {"com.apple.SpringBoard", "com.apple.backboardd", "com.apple.iconservices.iconservicesagent",
            "com.apple.cameracaptured"}
 
-# The two checked clients have the same 72 required entry points as the
+# The checked clients have the same 72 required entry points as the
 # R142 runtime. Their only extra lookup (rwa_dodge_private_v1) is optional.
 # Pin the reviewed binaries, not a user-supplied build number or UUID.
 WARM_AIR = "15a74951e837576a8f56caa365df8cd5ce2610cf5d8f4b2a9084d02ac4c7b940"
@@ -30,6 +30,8 @@ WARM_METAL = {
      "51611c7dc3de0b83cc9217cdbd93e40b28f078d22da4787c41cf9fdd55e98367"),
     ("19e000c099c596c3964eb7903aeb32e77dd7065ec8e9e1fade7e28b4459f1ffc",
      "eece1c4595663b010f07badf9c96f1b5e339bc2c10d5182ce25d4740e3fa9584"),
+    ("e9eefd3773033ae30f77e1f2ecdb59e3f82146a3af81d965d4c4a6b21f0182a3",
+     "b08883a338f3a3c0312b06d1384028d7b1ffa88785318470c88e8d38d7322f51"),
 }
 
 

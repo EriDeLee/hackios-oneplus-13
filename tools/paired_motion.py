@@ -90,6 +90,16 @@ def compare(before, after):
         for part in ("touch", "hold", "post"):
             if part in one:
                 summary[part] = section([(a[part], b[part]) for a, b in rows])
+        phases = {}
+        for phase in ("touch", "hold", "post", "crossing"):
+            samples = [(a.get("preparation_phases", {}).get(phase, {}),
+                        b.get("preparation_phases", {}).get(phase, {})) for a, b in rows]
+            if any(a or b for a, b in samples):
+                phases[phase] = {key: paired(samples, lambda item: item.get(key))
+                                 for key in ("samples", "paging_samples", "prepare_us",
+                                             "page_wait_us", "page_wait_calls", "below_wake_before")}
+        if phases:
+            summary["preparation_phases"] = phases
         # A completion already in flight at touch-down is not a response.
         # No matching stage record means unknown, not a negative result.
         for i, label in enumerate(("before", "after")):
