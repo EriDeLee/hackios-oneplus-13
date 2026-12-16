@@ -606,6 +606,21 @@ request name or a Settings GPU submission does not identify the pixels.
 The diagnostic profile samples main-loop work around the Core Animation
 observer order, including status-bar layout. These durations overlap.
 
+`before_first_swap` shows which Metal phases overlapped the time from
+touch-down to the first swap request, excluding swaps already in flight.
+`preparations` lists complete large-buffer wiring intervals. A
+missing `paging` record leaves CPU time and VM waits unknown. `backdrop`
+reports main-thread PaperBoard requests, including time spent rendering
+inside the request. Only a weak image identity match for the same provider
+and style is reported as `same_image_as_warmup`.
+
+The [offline trials](docs/offline-2026-12-16.zh-CN.md) use one
+`--perf-trial` at a time: `switcher-cache` requests the native Home
+wallpaper effect at idle, `page-lead` starts free-page replenishment
+earlier, and `native-fit` rounds eligible near-full-screen allocations.
+Compare each against the same timed native profile. Use `--motion-profile`
+separately for diagnosis.
+
 With the full GPU profile, `dodge: roles` records up to four imported
 surfaces per merged submission. The [motion report](tools/motion_profile.py)
 matches the kernel's prior-use bit to the exact surface identity and a
@@ -1876,17 +1891,26 @@ See the [measurements and follow-up](docs/overnight-2026-12-16.zh-CN.md).
 
 After validating single-frame capture, `--camera-burst video` requests
 eight consecutive frames on alternating, separately guarded buffers.
-`--camera-burst preview` requires the corresponding mode-7 media library
-and `--camera-bridge`. The capture daemon can request one live session
-of up to 60 seconds. Device discovery does not start the sensor. Each
-frame needs a fresh completion at the expected address, a checked payload
-and a valid power reading. Initial focus and sensor exposure stay fixed.
+`--camera-burst preview` requires the v2 mode-7 media library, the matching
+preview limits in the kernel and `--camera-bridge` (build #134 or later).
+The capture daemon can request one live session of up to 60 seconds or
+1,440 frames, whichever comes first. Device discovery does not start the
+sensor. Each frame needs a fresh completion at the expected address,
+a checked payload and a valid power reading. Initial focus and sensor
+exposure stay fixed.
 
 `--haptic identify` checks the PMIH010X channels, `--haptic pulse`
 requests a bounded two-period drive and `--haptic ios` accepts the iOS
 actuator's 48 kHz waveform. These experiments require `--battery-dsp`.
 The [R143–R146 results](docs/overnight-2026-12-16.zh-CN.md) cover both
 the controller and native icon-menu feedback.
+
+`python tools/haptic_profile.py LOG [--next LATER_LOG]` checks an iOS
+actuator trial through shutdown. Start with the first transfer log that
+contains the initial drive records. Add `--action action-switcher-ease --sequence 2`
+for input and drive onsets during movement, hold and the 900 ms release
+window. The optional HAL counts are cumulative at stream stop. These
+records measure electrical drive, not displacement or perceived strength.
 
 To test the power transaction and the separate CCI queue path on a host:
 

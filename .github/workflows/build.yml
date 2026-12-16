@@ -1008,7 +1008,7 @@ jobs:
       - name: Replay frame timing and endurance cases
         if: matrix.part == 'kernel' || matrix.part == 'display-audio'
         working-directory: repo/tools
-        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile test_pm4_pair
+        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile test_pm4_pair test_haptic_profile
 
       - name: Check A830 pixel oracles and cross-build the standalone Metal reference
         if: matrix.part == 'kernel'
