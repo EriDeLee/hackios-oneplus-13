@@ -517,6 +517,20 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: page lead v1 \0dodge: paging v1 ")
         lead = self.build(*args, "--perf-trial", "page-lead")[b"cmdline"]
         self.assertEqual(lead.replace(b" dodge_perf=16 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "Cover Sheet display helper"):
+            self.build(*args, "--perf-trial", "clock-pattern")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-clock-pattern-v1")
+        clock = self.build(*args, "--perf-trial", "clock-pattern")[b"cmdline"]
+        self.assertEqual(clock.replace(b" dodge_perf=17 ", b" "), base)
+        diag_clock = self.build(*args, "--motion-profile", "--perf-trial", "clock-pattern")[b"cmdline"]
+        self.assertEqual(diag_clock.replace(b" dodge_perf=17 ", b" dodge_perf=4 "), diag)
+        with self.assertRaisesRegex(ValueError, "matching AIR"):
+            self.build(*args, "--perf-trial", "poster-five")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-poster-five-v1")
+        short = self.build(*args, "--perf-trial", "poster-five")[b"cmdline"]
+        self.assertEqual(short.replace(b" dodge_perf=18 ", b" "), base)
+        measured = self.build(*args, "--motion-profile", "--perf-trial", "poster-five")[b"cmdline"]
+        self.assertEqual(measured.replace(b" dodge_perf=18 ", b" dodge_perf=4 "), diag)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

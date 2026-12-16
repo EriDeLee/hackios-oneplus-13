@@ -3,7 +3,7 @@
  * endpoint, unlike 1 - x*x. Avoid the general two-input atan2 reduction
  * (two reciprocals, extreme ratios, axes and quadrant corrections). */
 static nir_def *
-dodge_fast_angle(nir_builder *b, nir_def *x, bool cosine)
+dodge_fast_angle(nir_builder *b, nir_def *x, bool cosine, bool poster_five)
 {
    uint32_t saved = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_no_fast_math;
@@ -18,12 +18,21 @@ dodge_fast_angle(nir_builder *b, nir_def *x, bool cosine)
     * (asin(sqrt(t))/sqrt(t) - 1)/t at the six Chebyshev nodes
     * t_k = (1 + cos(pi*(k + 1/2)/6))/8. Use the unrounded square
     * argument on the outer interval. Keep each fused operation. */
-   nir_def *p = nir_imm_float(b, 0.0336908487361);
-   const double coefficients[] = {
-      0.0171492372428, 0.0311006630402, 0.0445994014907,
+   static const double ordinary[] = {
+      0.0336908487361, 0.0171492372428, 0.0311006630402, 0.0445994014907,
       0.0750009454370, 0.1666666633743,
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(coefficients); i++)
+   /* Isolated poster trial: degree-four minimax with weight t^(5/4)
+    * on the same reduced interval. Remez coefficients rounded once to
+    * binary32. One less dependent MAD in each of six chains per loop.
+    * Do not shorten this by truncating the ordinary polynomial. */
+   static const double shorter[] = {
+      0x1.6062b0p-5, 0x1.833d26p-6, 0x1.757edap-5, 0x1.32f632p-4, 0x1.5555f6p-3,
+   };
+   const double *coefficients = poster_five ? shorter : ordinary;
+   unsigned count = poster_five ? ARRAY_SIZE(shorter) : ARRAY_SIZE(ordinary);
+   nir_def *p = nir_imm_float(b, coefficients[0]);
+   for (unsigned i = 1; i < count; i++)
       p = nir_ffma(b, p, t, nir_imm_float(b, coefficients[i]));
    nir_def *r = nir_ffma(b, nir_fmul(b, u, t), p, u);
    nir_def *half_pi = nir_imm_float(b, M_PI * 0.5);

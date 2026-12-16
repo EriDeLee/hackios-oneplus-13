@@ -77,6 +77,31 @@ class FrameTests(unittest.TestCase):
         ambiguous = lines + ["dodge: grid control begin at 1002000 us 1000 state 1 views 0 0"]
         self.assertEqual(dispatch_profile.control_pulls(ambiguous, trace, pulls), [{}, {}])
 
+    def test_cover_template_is_nested_and_needs_the_exact_setup_stamp(self):
+        pulls = [Touch(1000000, 1050000, ())]
+        trace = Timeline([], pulls)
+        prefix = "say 29 SpringBoard: dodge: "
+        lines = [prefix + "grid cover prepare at 1005000 us 37000 state 1 views 0 0",
+                 prefix + "grid cover appearance at 1006000 us 30000 state 0 views 0 0",
+                 prefix + "panel cover 1006000 bar 0/0 appearance 4/26000 clock 4/21000 element 1/3200 footer 1/0",
+                 prefix + "clock parts 1006000 layout 2/14000 frames 40/300 adaptive 1/120 compact 4/0 "
+                          "subtitle 4/1 width 4/0 maximum 4/0 alpha 4/1 rect 4/9"]
+        date = prefix + "date v1 1005000 3 3 15000 2 7100 3 2000 1 0 2"
+        def parse(*extra):
+            return dispatch_profile.panel_pulls(lines + list(extra), trace, pulls, True)[0]
+        row = parse(date, date)
+        self.assertEqual(row["setup_us"], 37000)
+        self.assertEqual(row["inside_appearance"]["clock"], {"calls": 4, "us": 21000})
+        self.assertEqual(row["inside_clock"]["layout"]["us"], 14000)
+        self.assertEqual((row["date"]["pattern_us"], row["date"]["reused"]), (2000, 2))
+        self.assertNotIn("date", parse(date.replace("1005000", "1005001")))
+        self.assertNotIn("inside_clock", parse(lines[1].replace("1006000", "1007000")))
+        for bad in (date.replace(" 29 ", " 37 "), date.replace(" 3 3 ", " 2 3 "),
+                    date.replace(" 1 0 2", " 2 0 2"), date.replace("15000", "38000"),
+                    date.replace(" 7100", " 15100"), date.replace(" 1 0 2", " 1 2 2")):
+            with self.assertRaises(ValueError):
+                parse(bad)
+
     def test_clock_groups_require_matching_change_counter_through_retirement(self):
         def vote(mhz, changes):
             return f"AnnibaleGPU: GPU at {mhz} MHz, {changes} speed changes since it started"

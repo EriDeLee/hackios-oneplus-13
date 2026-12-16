@@ -16,6 +16,14 @@ CPU_CHANGE = re.compile(r"\btl: cf ([01]) (\d+) (\d+) at (\d+) t[01] w[01] o[01]
 GPU_VOTE = re.compile(r"AnnibaleGPU: GPU at (\d+) MHz, (\d+) speed changes since it started\s*$")
 SHAPE = re.compile(r": (\d+) buffers, (\d+) big, (\d+) words\s*$")
 PANEL = re.compile(r"dodge: grid control begin at (\d+) us (\d+) state 1 views 0 0\s*$")
+COVER = re.compile(r"dodge: grid cover prepare at (\d+) us (\d+) state 1 views 0 0\s*$")
+APPEAR = re.compile(r"dodge: grid cover appearance at (\d+) us (\d+) state [01] views 0 0\s*$")
+DATE = re.compile(r"dodge: date v1 ((?:\d+ ){10}\d+)\s*$")
+DETAIL = re.compile(r"dodge: (panel cover|panel control|clock parts) (\d+) ((?:[a-z]+ \d+/\d+ ?)+)\s*$")
+SLICES = {"panel cover": "bar appearance clock element footer",
+          "panel control": "bar header provider page transition batch pocket metrics items children",
+          "clock parts": "layout frames adaptive compact subtitle width maximum alpha rect"}
+SPRINGBOARD = re.compile(r"\bsay (\d+) SpringBoard: dodge:")
 BUS_TRACE = re.compile(r"dodge: (activity|GBIF|bus|partial) v1 (\d+(?: \d+)+)\s*$")
 
 
@@ -134,12 +142,49 @@ def stable_shapes(lines, trace, start, end):
             for (client, shape), bins in sorted(by_shape.items()) if len(bins) > 1]
 
 
-def control_pulls(lines, trace, pulls):
-    """The first compositor Q after synchronous panel setup, not necessarily a response."""
-    calls = {}
+def panel_samples(lines, cover):
+    """Synchronous inclusive timings. Only compare records with the same start stamp."""
+    calls, appearances, dates, serials = {}, {}, {}, {}
+    details = {name: {} for name in SLICES}
+    pids = set()
     for line in lines:
-        if m := PANEL.search(line):
+        if "dodge: " not in line:
+            continue
+        if m := (COVER if cover else PANEL).search(line):
             frames.unique(calls, int(m[1]), int(m[2]))
+        elif cover and (m := APPEAR.search(line)):
+            frames.unique(appearances, int(m[1]), int(m[2]))
+        elif cover and (m := DATE.search(line)):
+            at, index, calls_n, total, alt, alt_us, patterns, pattern_us, compared, mismatch, hits = map(int, m[1].split())
+            if (not at or not 1 <= index <= 64 or (not calls_n and (total or alt or patterns)) or
+                    (not alt and alt_us) or (not patterns and pattern_us) or alt_us > total + 1 or
+                    pattern_us > total + 1 or compared + hits > patterns or mismatch > compared or
+                    (hits and index < 3)):
+                raise ValueError("invalid date pattern observation")
+            frames.unique(serials, index, at)
+            frames.unique(dates, at, dict(pull=index, subtitle_calls=calls_n, subtitle_us=total,
+                                          alternate_calls=alt, alternate_us=alt_us, pattern_calls=patterns,
+                                          pattern_us=pattern_us, comparisons=compared, mismatches=mismatch, reused=hits))
+        elif (m := DETAIL.search(line)) and (m[1] == "panel control") != cover:
+            slices = re.findall(r"([a-z]+) (\d+)/(\d+)", m[3])
+            if " ".join(s[0] for s in slices) != SLICES[m[1]]:
+                continue  # Earlier builds may have only part of this layout.
+            if any(not int(n) and int(us) for _, n, us in slices):
+                raise ValueError("duration without a panel call")
+            row = {k: {"calls": int(n), "us": int(us)} for k, n, us in slices}
+            frames.unique(details[m[1]], int(m[2]), row)
+        else:
+            continue
+        if pid := SPRINGBOARD.search(line):
+            pids.add(int(pid[1]))
+    if len(pids) > 1 or any(a[1] >= b[1] for a, b in pairwise(sorted(serials.items()))):
+        raise ValueError("overlapping or restarted panel measurements")
+    return calls, appearances, dates, details
+
+
+def panel_pulls(lines, trace, pulls, cover):
+    """The first compositor Q after synchronous panel setup, not necessarily a response."""
+    calls, appearances, dates, details = panel_samples(lines, cover)
     submitted = [j for j in trace.jobs if j.client == frames.COMPOSITOR]
     queue_times = [j.queued for j in submitted]
     result = []
@@ -154,6 +199,20 @@ def control_pulls(lines, trace, pulls):
         if done > t.up:
             continue
         row.update(entry_us=at - t.down, setup_us=done - at)
+        if cover:
+            if at in dates:
+                if dates[at]["subtitle_us"] > calls[at] + 1:
+                    raise ValueError("date measurement exceeds panel setup")
+                row["date"] = dates[at]
+            nested = [a for a, us in appearances.items() if at <= a and a + us <= done + 1]
+            if len(nested) == 1:
+                a, = nested
+                row["appearance_us"] = appearances[a]
+                for name, output in (("panel cover", "inside_appearance"), ("clock parts", "inside_clock")):
+                    if a in details[name]:
+                        row[output] = details[name][a]
+        elif at in details["panel control"]:
+            row["inside_setup"] = details["panel control"][at]
         i = bisect_left(queue_times, done)
         if i == len(submitted) or submitted[i].queued >= t.up:
             continue
@@ -164,6 +223,10 @@ def control_pulls(lines, trace, pulls):
             if job.start >= job.queued:
                 row["q_to_start_us"] = job.start - job.queued
     return result
+
+
+def control_pulls(lines, trace, pulls):
+    return panel_pulls(lines, trace, pulls, False)
 
 
 def partition(trace, start, end):
@@ -272,6 +335,8 @@ def profile(lines, sequence, scene, post_us=None):
               "groups": {k: summarize(trace, queued, stages, v) for k, v in groups.items()}}
     if scene.startswith("control-") or scene == "action-control":
         report["control_pulls"] = control_pulls(lines, trace, touches[::2])
+    elif scene.startswith("notices-") or scene == "action-notices":
+        report["notice_pulls"] = panel_pulls(lines, trace, touches[::2], True)
     return report
 
 

@@ -1155,6 +1155,7 @@ profile_pages(id pages, SEL cmd)
 
 #include "dodge_panel_times.inc"
 #include "dodge_control_bar.inc"
+#include "dodge_clock.inc"
 
 static id
 profile_panel(id panel, SEL cmd, BOOL animated, BOOL interactive)
@@ -1256,9 +1257,26 @@ profile_host(id host, SEL cmd)
 static void
 profile_cover(id manager, SEL cmd, BOOL gesture)
 {
-	double start = [NSThread isMainThread] ? CACurrentMediaTime() : 0;
-	((StackAppearance)original[ProfileCover])(manager, cmd, gesture);
+	StackAppearance prepare = (StackAppearance)original[ProfileCover];
+	if (!pthread_main_np()) {
+		prepare(manager, cmd, gesture);
+		return;
+	}
+	double start = profile_grids ? CACurrentMediaTime() : 0;
+	DateProbe *outer = date_probe;
+	DateProbe local = {0};
+	if (gesture && !outer && ready && original[DateTemplateLookup]) {
+		local.pull = ++date_pull;
+		date_probe = &local;
+	} else date_probe = NULL;
+	@try {
+		prepare(manager, cmd, gesture);
+	} @finally {
+		date_probe = outer;
+	}
 	if (start) grid_sample("prepare", "cover", start, gesture, 0, 0);
+	if (start && local.pull) report_date(&local, start);
+	if (local.reused) note_once(DateUsed, "Cover date pattern reused");
 }
 
 /* Let the native root folder retain the first two icon grids. Its own
@@ -1278,6 +1296,11 @@ static void
 install_today(void)
 {
 	if (warm_switcher || profile_grids) install_switcher_cache();
+	if (reuse_date || profile_grids) {
+		install(ProfileCover, "SBCoverSheetPresentationManager", false, "_prepareForPresentationTransitionForUserGesture:",
+		    "v20@0:8B16", (IMP)profile_cover);
+		install_date_patterns();
+	}
 	install_control_bar();
 	if (!original[ControlLoaded]) {
 		Class panel = objc_lookUpClass("CCUIMainViewController");
@@ -1314,8 +1337,6 @@ install_today(void)
 			install(ProfileModule, "CCUIContentModuleContainerViewController", false, "willBecomeActive",
 			    "v16@0:8", (IMP)profile_module);
 		install(ProfileHost, "SBControlCenterController", false, "_willPresent", "v16@0:8", (IMP)profile_host);
-		install(ProfileCover, "SBCoverSheetPresentationManager", false, "_prepareForPresentationTransitionForUserGesture:",
-		    "v20@0:8B16", (IMP)profile_cover);
 	}
 	if (!original[HomePages]) {
 		Class root = objc_lookUpClass("SBRootFolderView");

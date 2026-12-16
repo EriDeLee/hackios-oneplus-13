@@ -84,7 +84,7 @@ BATTERY_MARKER = b"dodge: .402 ADSP PMIC reader started"
 PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
                "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13, "native-fit": 14,
-               "switcher-cache": 15, "page-lead": 16}
+               "switcher-cache": 15, "page-lead": 16, "clock-pattern": 17, "poster-five": 18}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
 CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7,
                 "video": 8, "preview": 9}
@@ -459,6 +459,10 @@ def encode_xnup_payload(
         raise ValueError("draw-slots requires the matching Metal helper")
     if trials == ["dodge_perf=15"] and b"dodge-switcher-cache-v1" not in helper:
         raise ValueError("switcher-cache requires the matching SpringBoard display helper")
+    if trials == ["dodge_perf=17"] and b"dodge-clock-pattern-v1" not in helper:
+        raise ValueError("clock-pattern requires the matching Cover Sheet display helper")
+    if trials == ["dodge_perf=18"] and b"dodge-poster-five-v1" not in helper:
+        raise ValueError("poster-five requires the matching AIR library")
     burst = [a for a in args if a.partition("=")[0] == "dodge_burst"]
     if burst and (len(burst) != 1 or burst[0] not in {f"dodge_burst={v}" for v in CAMERA_BURST.values()} or
                   trials or haptics not in ([], ["dodge_haptic=1"]) or "batt_dsp=4" not in args or

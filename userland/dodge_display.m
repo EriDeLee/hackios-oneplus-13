@@ -62,10 +62,11 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProfileClockLayout, ProfileClockFrames, ProfileClockAdaptive, ProfileClockCompact,
     ProfileClockSubtitle, ProfileClockWidth, ProfileClockMax, ProfileClockAlpha, ProfileClockRect,
     ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady,
-    HomeProvider, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped, Count };
+    HomeProvider, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped,
+    DateSubtitle, DateAlternate, DateTemplateLookup, DateUsed, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
-static bool profile_grids, warm_switcher;
+static bool profile_grids, warm_switcher, reuse_date;
 static unsigned shift = 10;
 
 static void
@@ -300,6 +301,8 @@ dodge_display_start(void)
 	profile_grids = springboard && timed && display_arg(args, "xfm_log=1");
 	/* Userland-only A/B. The plain timed group has no PaperBoard hooks. */
 	warm_switcher = springboard && timed && display_arg(args, "dodge_perf=15") &&
+	    display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
+	reuse_date = springboard && timed && display_arg(args, "dodge_perf=17") &&
 	    display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");

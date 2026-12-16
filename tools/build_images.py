@@ -1835,6 +1835,12 @@ def build_helper_vtree(
         display = v_lookup(root, f"lib/{DISPLAY_COMPAT_LIB}").source.read_all()
         if all(s in display for s in (b"dodge_perf=15\0", b"Switcher Home cache requested", b"dodge: backdrop v1 ")):
             v_put_bytes(root, "share/dodge-switcher-cache-v1", b"1\n", mode=0o444)
+        if all(s in display for s in (b"dodge_perf=17\0", b"Cover date pattern reused", b"dodge: date v1 ")):
+            v_put_bytes(root, "share/dodge-clock-pattern-v1", b"1\n", mode=0o444)
+    if gesture_test:
+        library = v_lookup(root, "lib/libannibaleair.dylib")
+        if library and b"dodge: AIR poster five v1" in library.source.read_all():
+            v_put_bytes(root, "share/dodge-poster-five-v1", b"1\n", mode=0o444)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
     # QuartzCore caches its format. The driver cannot import compressed '&BGA'.

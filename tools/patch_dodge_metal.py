@@ -854,8 +854,47 @@ def lower_fragment_angles(air: Path):
     code = Path(__file__).resolve().parents[1] / "userland/dodge_air_angles.inc"
     anchor = '#include "air_math_private.h"'
     atan2 = code.with_name("dodge_air_atan2.inc")
-    change(intrinsics, anchor, anchor + '\n#include <stdio.h>\n#include <stdlib.h>\n\n' +
-           atan2.read_text("utf-8") + "\n" + code.read_text("utf-8"))
+    change(intrinsics, anchor, anchor + r'''
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
+
+/* Decide once per process, before generating NIR. Both alternatives
+ * reach Mesa's normal NIR serialization and variant cache key. */
+static bool
+dodge_poster_five(void)
+{
+   static unsigned choice;
+   unsigned known = __atomic_load_n(&choice, __ATOMIC_RELAXED);
+   if (known) return known == 2;
+   int saved = errno;
+   const char *process = getprogname();
+   bool use = process && !strcmp(process, "MercuryPosterExtension");
+   if (use) {
+      char args[1024] = {0};
+      size_t size = sizeof(args);
+      use = !sysctlbyname("kern.bootargs", args, &size, NULL, 0);
+      args[sizeof(args) - 1] = 0;
+      const char *required[] = {"dodge_perf=18", "dodge_gestures=1", "dodge_timing=1",
+                                "dodge_direct=1", "dodge_ui_scale=4", "batt_dsp=4"};
+      for (unsigned i = 0; use && i < ARRAY_SIZE(required); ++i) {
+         const char *p = strstr(args, required[i]);
+         size_t n = strlen(required[i]);
+         use = p && (p == args || p[-1] == ' ') && (!p[n] || p[n] == ' ');
+      }
+   }
+   if (__atomic_compare_exchange_n(&choice, &known, use ? 2u : 1u, false,
+                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      if (use) printf("dodge: AIR poster five v1\n");
+   } else {
+      use = known == 2;
+   }
+   errno = saved;
+   return use;
+}
+
+''' + atan2.read_text("utf-8") + "\n" + code.read_text("utf-8"))
     ordinary = '   } else if (!strcmp(op, "fast_atan2") || !strcmp(op, "atan2")) {'
     change(intrinsics, ordinary, r'''   } else if (argc == 2 && is_float && !strcmp(op, "fast_atan2") &&
               a[0]->bit_size == 32 && a[1]->bit_size == 32 &&
@@ -874,7 +913,7 @@ def lower_fragment_angles(air: Path):
       static unsigned reported;
       if (!__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
          printf("dodge: AIR reduced float32 fragment angles\n");
-      r = dodge_fast_angle(&c->b, a[0], !strcmp(op, "fast_acos"));
+      r = dodge_fast_angle(&c->b, a[0], !strcmp(op, "fast_acos"), dodge_poster_five());
 ''' + fallback)
 
 

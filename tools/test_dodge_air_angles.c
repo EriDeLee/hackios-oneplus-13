@@ -64,7 +64,7 @@ static nir_def *nir_umax(nir_builder *b, nir_def *x, nir_def *y)
 #include "../userland/dodge_air_angles.inc"
 #include "../userland/dodge_air_atan2.inc"
 
-static unsigned worst[2];
+static unsigned worst[2], worst_poster[2];
 static unsigned worst_atan;
 
 static int
@@ -96,17 +96,26 @@ check(uint32_t bits)
 		b.fp_math_ctrl = 7;
 		nir_def x = {.u = bits | ((i & 1u) << 31)};
 		bool cosine = i >= 2;
-		nir_def got = *dodge_fast_angle(&b, &x, cosine);
+		nir_def got = *dodge_fast_angle(&b, &x, cosine, false);
 		if (b.fp_math_ctrl != 7) return 1;
+		unsigned ordinary = b.used;
+		b.used = 0;
+		nir_def shorter = *dodge_fast_angle(&b, &x, cosine, true);
+		/* Exactly one constant and one fused operation removed. */
+		if (b.fp_math_ctrl != 7 || b.used + 2 != ordinary) return 1;
 		if (bits > 0x3f800000) {
-			if (!isnan(got.f)) return 2;
+			if (!isnan(got.f) || !isnan(shorter.f)) return 2;
 			continue;
 		}
 		nir_def want = {.f = (float)(cosine ? acos((double)x.f) : asin((double)x.f))};
 		unsigned ulp = got.u > want.u ? got.u - want.u : want.u - got.u;
+		unsigned trial = shorter.u > want.u ? shorter.u - want.u : want.u - shorter.u;
+		unsigned delta = shorter.u > got.u ? shorter.u - got.u : got.u - shorter.u;
+		if (trial > worst_poster[cosine]) worst_poster[cosine] = trial;
 		if (ulp > worst[cosine]) worst[cosine] = ulp;
-		if (ulp > 3 || ((bits == 0 || bits == 0x3f800000) && ulp)) {
-			fprintf(stderr, "%s(%a): got %a expected %a\n", cosine ? "acos" : "asin", x.f, got.f, want.f);
+		if (ulp > 3 || trial > 2 || delta > 2 || ((bits == 0 || bits == 0x3f800000) && (ulp || trial))) {
+			fprintf(stderr, "%s(%a): got %a trial %a expected %a\n",
+			    cosine ? "acos" : "asin", x.f, got.f, shorter.f, want.f);
 			return 3;
 		}
 	}
@@ -144,5 +153,6 @@ main(void)
 	for (unsigned i = 0; i < ARRAY_SIZE(outside); i++)
 		if (check(outside[i])) return 1;
 	printf("AIR angle host model: max error asin %u ULP, acos %u ULP\n", worst[0], worst[1]);
+	printf("AIR poster five host model: max error asin %u ULP, acos %u ULP\n", worst_poster[0], worst_poster[1]);
 	return 0;
 }
