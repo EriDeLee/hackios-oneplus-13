@@ -620,7 +620,12 @@ wallpaper effect at idle, `page-lead` starts free-page replenishment
 earlier, and `native-fit` rounds eligible near-full-screen allocations.
 `clock-pattern` reuses a confirmed date format during notification pulls.
 `poster-five` tries a shorter inverse-angle polynomial only in the dynamic
-wallpaper process. Compare each against the same timed native profile.
+wallpaper process. `late-fp16` postpones backing large private half-float
+targets until the compositor needs their pixels or binds them physically.
+It requires matching Metal and AIR libraries. Check `access.fp16` for
+layouts released without a BO, first-use cost and failures. `recordings`
+links slow texture creation to nested allocation requests by thread and
+timestamp. Compare each trial against the same timed native profile.
 Use `--motion-profile` separately for diagnosis. In `dispatch_profile.py`,
 `notice_pulls` and `control_pulls` show the synchronous setup and its
 nested timings. An absent `date` record is not a cache hit.
@@ -1903,8 +1908,9 @@ See the [measurements and follow-up](docs/overnight-2026-12-16.zh-CN.md).
 
 After validating single-frame capture, `--camera-burst video` requests
 eight consecutive frames on alternating, separately guarded buffers.
-`--camera-burst preview` requires the v2 mode-7 media library, the matching
-preview limits in the kernel and `--camera-bridge` (build #134 or later).
+`--camera-burst preview` requires the v3 mode-7 media library, the v2
+preview limits in the kernel and `--camera-bridge`. The media bridge checks
+the graph's pixel planes and the result of each ISP slice before delivery.
 The capture daemon can request one live session of up to 60 seconds or
 1,440 frames, whichever comes first. Device discovery does not start the
 sensor. Each frame needs a fresh completion at the expected address,

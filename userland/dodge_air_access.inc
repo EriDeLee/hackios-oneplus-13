@@ -52,17 +52,20 @@ dodge_cpu_access(const struct rwa_texture *t)
 
 /* These are 64 explicit AIR flushes, not frames or retirements. Never
  * print storage identities or add the same root twice in one window. */
+static void dodge_fp16_report(struct rwa_device *, unsigned);
 static void
-dodge_flush_access(struct dodge_access *p)
+dodge_flush_access(struct rwa_device *device)
 {
+   struct dodge_access *p = device->dodge_access;
    dodge_close_window(p);
    struct dodge_counts *t = &p->total;
    if (t->windows != 64) return;
    uint64_t initialized = __atomic_exchange_n(&p->initialized, 0, __ATOMIC_RELAXED);
    uint64_t pending = __atomic_exchange_n(&p->still_zero, 0, __ATOMIC_RELAXED);
    uint64_t now = device_us();
+   dodge_fp16_report(device, ++p->serial);
    printf("dodge: AIR access v1 %u %llu %llu %u %u %u %u %u %u %u %u %u %u %llu %llu %llu %llu\n",
-          ++p->serial, (unsigned long long)p->since, (unsigned long long)now,
+          p->serial, (unsigned long long)p->since, (unsigned long long)now,
           t->windows, t->incomplete, t->operations,
           t->roots, t->reads, t->writes, t->raw, t->war, t->waw, t->pairs,
           (unsigned long long)(t->bytes >> 10), (unsigned long long)(t->paired_bytes >> 10),

@@ -20,6 +20,8 @@ ICON_COMMIT = re.compile(r"annibalemetal\[iconservicesagent (\d+)\]: tl: cb (\d+
                          r"refresh (\d+) flush (\d+) at (\d+)\s*$")
 COMPOSITOR_GAP = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: compositor gap v1 ((?:\d+ ){8}\d+)\s*$")
 RECORDING = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: record v1 ((?:\d+ ){21}\d+)\s*$")
+TEXTURE = re.compile(r"annibalemetal\[backboardd (\d+)\]: dodge: texture v1 ((?:\d+ ){11}\d+)\s*$")
+MAKE = re.compile(r"\[backboardd (\d+)\] dodge: make v1 ((?:\d+ ){4}\d+)\s*$")
 BACKDROP = re.compile(r"\bsay (\d+) SpringBoard: dodge: backdrop v1 ((?:\d+ ){8}\d+)\s*$")
 RECORD_CALLS = ("texture", "surface", "buffer", "pipeline", "encoder", "draw", "release", "purge", "upload")
 COMMIT_PHASES = ("before_request", "acquire_slot", "record", "enter_commit", "replay", "flush")
@@ -99,10 +101,42 @@ def sampled_turns(samples, span):
     return result
 
 
+def recording_textures(rows, makes, start, end, pairs):
+    """Match nested intervals on the recording thread, never by size or log order."""
+    items, duration, prior = [], 0, start
+    thread, total = next(iter(rows.values()))[:2]
+    for i, (tid, count, begin, finish, w, h, fmt, usage, private, allocated) in sorted(rows.items()):
+        if (not thread or tid != thread or count != total or not 1 <= i <= min(total, 16) or
+                total > pairs[0] or not prior <= begin < finish <= end or finish - begin < 24000 or
+                not w or not fmt or private > 1 or (private and (fmt != 115 or not usage & 4))):
+            raise ValueError("invalid compositor texture sample")
+        duration += finish - begin
+        prior = finish
+        subcalls = [{"request_bytes": size, "succeeded": bool(ok), "wall_us": round((done - ask) / 24, 3)}
+                    for ask, (done, size, ok) in sorted(makes.get(tid, {}).items())
+                    if begin <= ask < done <= finish]
+        items.append(dict(index=i, width=w, height=h, format=fmt, usage=usage, private_fp16=bool(private),
+                          allocated_bytes=allocated, begin_ticks=begin, end_ticks=finish,
+                          wall_us=round((finish - begin) / 24, 3), observed_slow_requests=subcalls))
+    if duration > pairs[1]:
+        raise ValueError("compositor texture samples exceed recording")
+    return {"total": total, "unobserved": total - len(items), "calls": items}
+
+
 def compositor_gaps(lines, recordings=None):
     """Partition serial completions, allowing the next recording to start early."""
-    rows, calls = {}, {}
+    rows, calls, textures, makes = {}, {}, {}, {}
     for line in lines:
+        if recordings is not None and "dodge: texture v1 " in line and (m := TEXTURE.search(line)):
+            serial, tid, i, *rest = map(int, m[2].split())
+            frames.unique(textures.setdefault((int(m[1]), serial), {}), i, (tid, *rest))
+            continue
+        if recordings is not None and "dodge: make v1 " in line and (m := MAKE.search(line)):
+            tid, ask, done, size, ok = map(int, m[2].split())
+            if not tid or not 0 < ask < done or size < 8 << 20 or ok > 1:
+                raise ValueError("invalid compositor allocation")
+            frames.unique(makes.setdefault(int(m[1]), {}).setdefault(tid, {}), ask, (done, size, ok))
+            continue
         if "dodge: record v1 " in line and (m := RECORDING.search(line)):
             serial, start, end, cpu, *pairs = map(int, m[2].split())
             if (not serial or not 0 < start < end or sum(pairs[1::2]) > end - start or
@@ -118,6 +152,10 @@ def compositor_gaps(lines, recordings=None):
             raise ValueError("invalid compositor commit timestamps")
         frames.unique(rows, (int(m[1]), serial), (prev, deferred, marks))
     ordered = sorted(rows.values())
+    for by_thread in makes.values():
+        for events in by_thread.values():
+            if any(events[a][0] > b for a, b in pairwise(sorted(events))):
+                raise ValueError("overlapping compositor allocation")
     if len({pid for pid, _ in rows}) > 1 or any(a[2][-1] > b[0] for a, b in pairwise(ordered)):
         raise ValueError("overlapping or restarted compositor")
     for key, (start, end, cpu, pairs) in calls.items():
@@ -135,7 +173,10 @@ def compositor_gaps(lines, recordings=None):
                                "unclassified_us": round((end - start - sum(pairs[1::2])) / 24, 3),
                                "calls": {name: {"count": n, "wall_us": round(t / 24, 3)}
                                          for name, n, t in zip(RECORD_CALLS, pairs[::2], pairs[1::2], strict=True)
-                                         if n}})
+                                          if n}})
+            if key in textures:
+                recordings[-1]["slow_textures"] = recording_textures(
+                    textures[key], makes.get(key[0], {}), start, end, pairs)
     return ordered
 
 

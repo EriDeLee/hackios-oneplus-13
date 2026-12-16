@@ -30,6 +30,9 @@ ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
                  "released_initialized_kib", "released_pending_zero_kib")
+FP16 = re.compile(r"dodge: AIR fp16 v1 ((?:\d+ ){13}\d+)\s*$")
+FP16_FIELDS = ("requests", "create_us", "plans", "planned_kib", "backed", "backed_kib", "drops",
+               "dropped_kib", "failures", "back_us")
 FOLLOW = re.compile(r"dodge: AIR follow v1 ((?:\d+ ){10}\d+)\s*$")
 FOLLOW_FIELDS = ("follow_pairs", "next_read", "next_clear", "next_partial_write",
                  "ended_before_next_use", "follow_unknown", "follow_overflow", "follow_pending",
@@ -71,8 +74,20 @@ def surface_roles(payload):
 
 def access_stats(lines, touches):
     """Only whole 64-flush groups inside a scene. Never prorate across touches."""
-    groups, follow = {}, {}
+    groups, follow, fp16 = {}, {}, {}
     for line in lines:
+        if "dodge: AIR fp16 " in line and (m := FP16.search(line)):
+            seq, mode, *counts, peak, pending = map(int, m[1].split())
+            requests, creation, plans, planned, backed, allocated, drops, dropped, failures, spent = counts
+            if (not seq or mode > 1 or plans > requests or (not requests and creation) or
+                    (not mode and any(counts[2:] + [peak, pending])) or
+                    not 0 <= pending <= 131072 or (0 < pending < 8192) or
+                    any(not 8192 * n <= size <= 49152 * n for n, size in
+                        ((plans, planned), (backed, allocated), (drops, dropped))) or
+                    not peak <= spent <= peak * (backed + failures)):
+                raise ValueError("invalid AIR fp16 counters")
+            unique(fp16, seq, (mode, counts, peak, pending))
+            continue
         if "dodge: AIR follow " in line and (m := FOLLOW.search(line)):
             seq, *outcomes = map(int, m[1].split())
             pairs, read, _, _, ended, _, _, pending, read_kib, ended_kib = outcomes
@@ -97,7 +112,17 @@ def access_stats(lines, touches):
         unique(groups, seq, (begin, end, counts))
     if not groups:
         return None
+    if len({row[0] for row in fp16.values()}) > 1:
+        raise ValueError("mixed AIR fp16 trials")
+    # A layout may live across many groups. Conserve actual layout bytes,
+    # not BO cache bucket sizes. Never infer a release in a missing group.
+    for seq, (_, counts, _, pending) in fp16.items():
+        if seq == 1 or seq - 1 in fp16:
+            prior = fp16[seq - 1][-1] if seq > 1 else 0
+            if pending != prior + counts[3] - counts[5] - counts[7]:
+                raise ValueError("unbalanced AIR fp16 timeline")
     scene, contact = Counter(), Counter()
+    fp16_rows = []
     prior_end = prior_seq = missing = boundary = 0
     downs = [t.down for t in touches]
     for seq, (begin, end, counts) in sorted(groups.items()):
@@ -112,6 +137,10 @@ def access_stats(lines, touches):
             boundary += 1
             continue
         values = dict(zip(ACCESS_FIELDS, counts, strict=True), duration_us=end - begin)
+        if seq in fp16:
+            mode, counters, peak, pending = fp16[seq]
+            fp16_rows.append(dict(zip(FP16_FIELDS, counters, strict=True), group=seq, begin_us=begin,
+                                  end_us=end, late=bool(mode), peak_back_us=peak, pending_end_kib=pending))
         if seq in follow:
             observed = dict(zip(FOLLOW_FIELDS, follow[seq], strict=True))
             if (observed["follow_pairs"] != values["pairs"] or
@@ -124,8 +153,12 @@ def access_stats(lines, touches):
         i = bisect_right(downs, begin) - 1
         if end <= touches[i].up:
             contact.update(values)
-    return {"scene_with_gaps": dict(scene) or None, "single_contact_groups": dict(contact) or None,
-            "boundary_groups_excluded": boundary, "interior_groups_missing": missing}
+    report = {"scene_with_gaps": dict(scene) or None, "single_contact_groups": dict(contact) or None,
+              "boundary_groups_excluded": boundary, "interior_groups_missing": missing}
+    if fp16:
+        report["fp16"] = fp16_rows
+        report["fp16_groups_missing"] = scene["flushes"] // 64 - len(fp16_rows)
+    return report
 
 
 @dataclass(frozen=True)

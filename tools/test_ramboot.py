@@ -317,6 +317,9 @@ class ResidentKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "camera preview"):
             self.build(*direct, "preview")
         self.root.write_bytes(self.root.read_bytes().replace(b"dodge-camera-media-v1", b"dodge-camera-media-v2"))
+        with self.assertRaisesRegex(ValueError, "camera preview"):
+            self.build(*direct, "preview")
+        self.root.write_bytes(self.root.read_bytes().replace(b"dodge-camera-media-v2", b"dodge-camera-media-v3"))
         preview = self.build(*direct, "preview")[b"cmdline"][:-1].decode()
         self.assertEqual(preview, video.replace("dodge_burst=8", "dodge_burst=9 cam=5"))
         for bad in (preview.replace(" cam=5", ""), preview.replace("cam=5", "cam=1"), video + " cam=5",
@@ -531,6 +534,13 @@ class ResidentKernelTests(unittest.TestCase):
         self.assertEqual(short.replace(b" dodge_perf=18 ", b" "), base)
         measured = self.build(*args, "--motion-profile", "--perf-trial", "poster-five")[b"cmdline"]
         self.assertEqual(measured.replace(b" dodge_perf=18 ", b" dodge_perf=4 "), diag)
+        with self.assertRaisesRegex(ValueError, "matching AIR and Metal"):
+            self.build(*args, "--perf-trial", "late-fp16")
+        self.root.write_bytes(self.root.read_bytes() + b"\0dodge-late-fp16-v1")
+        late = self.build(*args, "--perf-trial", "late-fp16")[b"cmdline"]
+        self.assertEqual(late.replace(b" dodge_perf=19 ", b" "), base)
+        diag_late = self.build(*args, "--motion-profile", "--perf-trial", "late-fp16")[b"cmdline"]
+        self.assertEqual(diag_late.replace(b" dodge_perf=19 ", b" dodge_perf=4 "), diag)
 
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((

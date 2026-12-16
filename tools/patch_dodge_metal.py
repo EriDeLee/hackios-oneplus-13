@@ -3,11 +3,13 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_icons, patch_dodge_import, patch_dodge_memory,
-                   patch_dodge_roles, patch_dodge_schedule, patch_dodge_variants, patch_dodge_views)
+    from . import (patch_dodge_access, patch_dodge_bindings, patch_dodge_fp16, patch_dodge_icons,
+                   patch_dodge_import, patch_dodge_memory, patch_dodge_roles, patch_dodge_schedule,
+                   patch_dodge_variants, patch_dodge_views)
 else:
     import patch_dodge_access
     import patch_dodge_bindings
+    import patch_dodge_fp16
     import patch_dodge_icons
     import patch_dodge_import
     import patch_dodge_memory
@@ -509,7 +511,8 @@ def fold_initial_clear(air: Path):
     change(allocation, """texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
                  const struct rwa_surface_import *import, char *why, size_t why_size)""",
            """dodge_allocate_texture(struct rwa_device *device, const struct rwa_texture_shape *shape,
-                       const struct rwa_surface_import *import, char *why, size_t why_size, bool direct)""")
+                       const struct rwa_surface_import *import, char *why, size_t why_size,
+                       bool direct, bool private_fp16)""")
     change(allocation, """   }
    return texture;
 }
@@ -539,7 +542,7 @@ static struct rwa_texture *
 texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
                  const struct rwa_surface_import *import, char *why, size_t why_size)
 {
-   return dodge_allocate_texture(device, shape, import, why, why_size, false);
+   return dodge_allocate_texture(device, shape, import, why, why_size, false, false);
 }
 
 static struct rwa_texture *
@@ -1197,6 +1200,7 @@ dodge_release_constants(const struct rwa_bound *bound)
     patch_dodge_access.patch(air, change)
     patch_dodge_bindings.patch(air, change)
     specialize_index_range(air)
+    patch_dodge_fp16.patch_air(air, change)
 
 
 def track_tile_inputs(fd: Path):
@@ -1330,6 +1334,7 @@ def patch_freedreno(fd: Path):
         raise RuntimeError("AIR requires the synchronous submission of the freedreno sampler barrier")
     track_tile_inputs(fd)
     patch_dodge_memory.patch_freedreno(fd, change)
+    patch_dodge_fp16.patch_freedreno(fd, change)
     patch_dodge_icons.patch_freedreno(fd, change)
     patch_dodge_import.patch(fd, change)
     patch_dodge_views.patch(fd, change)
@@ -1536,6 +1541,7 @@ def patch(driver: Path) -> None:
     patch_dodge_icons.patch_driver(driver, change)
     compositor_gaps(driver)
     recording_costs(driver)
+    patch_dodge_fp16.patch_driver(driver, change)
 
 
 if __name__ == "__main__":

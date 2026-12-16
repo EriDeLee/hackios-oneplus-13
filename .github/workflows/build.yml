@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'userland-graphics' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['userland/dodge_fp16.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -255,13 +258,17 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && github.event.before == 'b75298b8e68785b670f2e89a23104e9c4ecf1bc3' &&
+      startsWith(github.event.head_commit.message, 'graphics: defer private FP16 backing on demand and validate mode-7 delivery')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["userland-graphics"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -301,7 +308,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -765,6 +772,11 @@ jobs:
             git -C "$U" apply --whitespace=error "$GITHUB_WORKSPACE/repo/kernel/patches/dodge-air-draw.patch"
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_metal.py" "$K/tools/userland-driver" "$U/tools/mesa/air"
             python3 "$GITHUB_WORKSPACE/repo/tools/patch_dodge_camera.py" "$U/userland/src/services"
+            xcrun --sdk macosx clang -std=gnu11 -O2 -Wall -Wextra -fsanitize=address,undefined \
+              -fno-sanitize-recover=all -I"$U/userland/src/services" "$U/userland/src/services/camera_isp.c" \
+              "$GITHUB_WORKSPACE/repo/tools/test_dodge_isp.c" -framework CoreVideo -framework CoreFoundation \
+              -o "$RUNNER_TEMP/test-dodge-isp"
+            "$RUNNER_TEMP/test-dodge-isp"
             xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off \
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_air_angles.c" -o "$RUNNER_TEMP/test-dodge-air-angles"
             "$RUNNER_TEMP/test-dodge-air-angles"
@@ -844,7 +856,8 @@ jobs:
             bundle="$dist/AnnibaleMetal.bundle"
             mkdir -p "$bundle"
             cp "$obj/"*.dylib "$obj/input26-service" "$obj/hello_dyn" "$dist/"
-            grep -aq 'dodge: media mode7 v2 ' "$dist/libannibale-media.dylib"
+            grep -aq 'dodge: media mode7 v3 ' "$dist/libannibale-media.dylib"
+            grep -aq 'plane-error' "$dist/libannibale-media.dylib"
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -Wall -Wextra -Werror \
               "$GITHUB_WORKSPACE/repo/userland/dodge_cache.c" -o "$dist/dodge-cache"
             /usr/bin/codesign --force --sign - "$dist/dodge-cache"
@@ -881,9 +894,11 @@ jobs:
               grep -aq "dodge: scene-first Metal replay" "$metal"
               grep -aq "rwa_dodge_primary" "$metal"
               grep -aq "rwa_dodge_allocated" "$metal"
+              grep -aq "rwa_dodge_private_v1" "$metal"
               grep -aq "rwa_dodge_icon_expire" "$metal"
               grep -aq "dodge: compositor gap v1 " "$metal"
               grep -aq "dodge: record v1 " "$metal"
+              grep -aq "dodge: texture v1 " "$metal"
               grep -aq "dodge: poster GPU ranges enabled" "$metal"
               grep -aq "dodge: per-commit draw slots enabled" "$metal"
               grep -aq "dodge: AIR variant v2 " "$metal"
@@ -929,6 +944,10 @@ jobs:
             grep -aq 'dodge: AIR poster atan2 single reciprocal' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR poster five v1' "$dist/libannibaleair.dylib"
             grep -aq 'dodge_perf=18' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge_perf=19' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR late FP16 v1' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR fp16 v1 ' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: make v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR face state cull ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: sampler view invalidations ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: IR3 graphics budgets ' "$dist/libannibaleair.dylib"
@@ -944,6 +963,7 @@ jobs:
             grep -aq 'dodge: PM4 shadow v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: compact fragments 8192 ' "$dist/libannibaleair.dylib"
             xcrun nm -gU "$dist/libannibaleair.dylib" | grep -E ' T _rwa_dodge_pair_v1$'
+            xcrun nm -gU "$dist/libannibaleair.dylib" | grep -E ' T _rwa_dodge_private_v1$'
             xcrun nm -gU "$dist/libannibaleair.dylib" | grep -E ' T _rwa_dodge_icon_expire$'
             grep -aq 'kern.memorystatus_available_pages' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR access v1 ' "$dist/libannibaleair.dylib"
@@ -1007,7 +1027,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -1054,7 +1074,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

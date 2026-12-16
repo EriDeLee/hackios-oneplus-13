@@ -134,4 +134,4 @@ fail:""")
                    "   dodge_materialize(texture);\n   u_box_2d(0, 0, width, height, &box);"):
         change(texels, anchor, "   dodge_cpu_access(texture);\n" + anchor)
     for anchor in ("   if (!device->pending) {", "   if (fence) {\n      device->screen->fence_finish"):
-        change(bind, anchor, "   if (device->dodge_access) dodge_flush_access(device->dodge_access);\n" + anchor)
+        change(bind, anchor, "   if (device->dodge_access) dodge_flush_access(device);\n" + anchor)

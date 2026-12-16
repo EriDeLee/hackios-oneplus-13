@@ -221,6 +221,23 @@ class FrameTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access_stats([rows[0], bad], times)
 
+    def test_fp16_lifetimes_cross_groups_and_preserve_pending_layouts(self):
+        touch = [Touch(100, 510, (120, 220))]
+        groups = [f"dodge: AIR access v1 {i} {i*100} {i*100+100} 64 0 22 0 0 0 0 0 0 0 0 0 0 0"
+                  for i in range(1, 5)]
+        a = "dodge: AIR fp16 v1 1 1 4 150 3 108000 0 0 1 36000 0 0 0 72000"
+        b = "dodge: AIR fp16 v1 2 1 0 0 0 0 1 36000 0 0 1 27000 25000 36000"
+        d = "dodge: AIR fp16 v1 4 1 0 0 0 0 0 0 1 36000 0 0 0 0"
+        s = access_stats(groups + [d, a, a, b], touch)
+        self.assertEqual(s["fp16_groups_missing"], 1)
+        self.assertEqual([r["pending_end_kib"] for r in s["fp16"]], [72000, 36000, 0])
+        self.assertEqual(s["fp16"][1]["peak_back_us"], 25000)
+        self.assertNotIn("fp16", access_stats(groups, touch))
+        for bad in (b.replace("25000", "28000"), b.replace("36000", "8000"),
+                    b.replace("2 1 0", "2 0 0"), b.replace("25000 36000", "25000 0")):
+            with self.assertRaisesRegex(ValueError, "AIR fp16"):
+                access_stats(groups + [a, bad], touch)
+
     def test_follow_outcomes_require_the_same_complete_observation_group(self):
         touch = [Touch(100, 300, (120, 220))]
         counts = "64 0 180 40 35 35 18 10 6 10 800000 200000 200000 0"

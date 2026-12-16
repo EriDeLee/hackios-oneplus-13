@@ -74,7 +74,7 @@ static void
 dodge_camera_note(const char *kind, uint64_t seq, uint32_t w, uint32_t h)
 {
 	char msg[128];
-	int n = snprintf(msg, sizeof(msg), "dodge: media mode7 v2 %s %llu %u %u",
+	int n = snprintf(msg, sizeof(msg), "dodge: media mode7 v3 %s %llu %u %u",
 	    kind, (unsigned long long)seq, w, h);
 	if (n > 0 && (size_t)n < sizeof(msg))
 		sysctlbyname("kern.annibale.say", NULL, NULL, msg, (size_t)n + 1);

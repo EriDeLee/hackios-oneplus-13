@@ -1842,8 +1842,14 @@ def build_helper_vtree(
             v_put_bytes(root, "share/dodge-clock-pattern-v1", b"1\n", mode=0o444)
     if gesture_test:
         library = v_lookup(root, "lib/libannibaleair.dylib")
-        if library and b"dodge: AIR poster five v1" in library.source.read_all():
+        air_data = library.source.read_all() if library else b""
+        if b"dodge: AIR poster five v1" in air_data:
             v_put_bytes(root, "share/dodge-poster-five-v1", b"1\n", mode=0o444)
+        if (all(s in air_data for s in (b"dodge: AIR late FP16 v1", b"dodge_perf=19\0",
+                                        b"rwa_dodge_private_v1\0", b"dodge: AIR fp16 v1 ")) and
+                all(p.is_file() and b"rwa_dodge_private_v1\0" in p.read_bytes()
+                    for p in (metal_bundle / METAL_PLUGIN, userland_dist / "libannibalemetal.dylib"))):
+            v_put_bytes(root, "share/dodge-late-fp16-v1", b"1\n", mode=0o444)
 
     # Match K90 6a349d3 tools/k90auto/package.py: choose linear surfaces before
     # QuartzCore caches its format. The driver cannot import compressed '&BGA'.
@@ -1861,7 +1867,7 @@ def build_helper_vtree(
             raise ValueError("camera bridge requires the 23G90 media library")
         if camera_phy_module:
             bridge = v_lookup(root, f"lib/{CAMERA_BRIDGE_LIB}").source.read_all()
-            for version in ("v2", "v1"):
+            for version in ("v3", "v2", "v1"):
                 if f"dodge: media mode7 {version} ".encode() in bridge:
                     v_put_bytes(root, f"share/dodge-camera-media-{version}", b"1\n", mode=0o444)
                     break

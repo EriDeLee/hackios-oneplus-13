@@ -102,6 +102,28 @@ class MotionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "recording"):
                 parse(bad)
 
+    def test_slow_textures_pair_only_nested_requests_from_the_recording_thread(self):
+        prefix = "annibalemetal[backboardd 33]: dodge: "
+        gap = prefix + "compositor gap v1 7 0 " + " ".join(
+            str(t * 24) for t in (999000, 1000000, 1001000, 1041000, 1043000, 1046000, 1048000))
+        record = prefix + "record v1 7 24024000 24984000 6200 3 720000 " + "0 0 " * 8
+        a = prefix + "texture v1 7 469 1 3 24050000 24530000 1440 3168 115 5 1 37470208"
+        b = prefix + "texture v1 7 469 3 3 24600000 24840000 1440 3168 80 5 0 18759680"
+        req = "[backboardd 33] dodge: make v1 469 24053000 24528000 37470208 1"
+        def parse(*lines):
+            action, = motion(tap() + [gap, record, *lines], 10, "action-settings")["actions"]
+            return action["recordings"][0]["slow_textures"]
+        s = parse(b, a, req, req, req.replace("469", "470"), req.replace("33]", "44]"),
+                  req.replace("24053000 24528000", "24529000 24837000"))
+        self.assertEqual(s["unobserved"], 1)
+        self.assertEqual([len(r["observed_slow_requests"]) for r in s["calls"]], [1, 0])
+        self.assertTrue(s["calls"][0]["private_fp16"])
+        for bad in (b.replace("24600000", "24529000"), b.replace("469", "478"),
+                    b.replace("24840000", "24840001"), b.replace("3 3", "3 4"),
+                    b.replace("80 5 0", "80 5 1")):
+            with self.assertRaisesRegex(ValueError, "texture"):
+                parse(a, bad)
+
     def test_icon_close_overlaps_only_the_idle_part_before_queue(self):
         icon = "annibalemetal[iconservicesagent 88]: "
         commit = icon + "tl: cb 2209 encode 93424 refresh 500 flush 223 at 1120000"

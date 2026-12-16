@@ -8,9 +8,15 @@ enum dodge_api {
 	DG_PRIVATE, DG_SURFACE, DG_BUFFER, DG_PIPE, DG_ENCODER, DG_DRAW,
 	DG_RELEASE, DG_PURGE, DG_UPLOAD, DG_COUNT
 };
+struct dodge_texture_time {
+	uint64_t begin, end, allocated;
+	unsigned width, height, format, usage, private_fp16;
+};
 struct dodge_record {
 	uint64_t serial, cpu, ticks[DG_COUNT];
 	uint32_t count[DG_COUNT];
+	unsigned slow;
+	struct dodge_texture_time texture[16];
 	bool inside;
 };
 struct dodge_scope {
@@ -18,6 +24,7 @@ struct dodge_scope {
 	enum dodge_api api;
 };
 static _Thread_local struct dodge_record dodge_current;
+static uint64_t rw_ticks_us(uint64_t ticks);
 
 static uint64_t
 dodge_thread_us(void)
@@ -67,6 +74,24 @@ dodge_call_end(struct dodge_scope *s)
 #define DODGE_RECORD_CALL(op) \
 	struct dodge_scope dodge_scope __attribute__((unused, cleanup(dodge_call_end))) = dodge_call_begin(op)
 
+/* Keep intervals of successful AIR allocations only. Include the actual
+ * size returned by the driver: a deferred layout has no resident BO yet.
+ * Delay console output until after the matching outer commit. */
+static void
+dodge_record_texture(const struct dodge_scope *scope, uint64_t begin,
+    const struct rwa_texture_shape *shape, bool private_fp16, struct rwa_texture *texture)
+{
+	uint64_t end = mach_absolute_time();
+	if (!texture || !begin || begin >= end || scope->serial != dodge_current.serial ||
+	    rw_ticks_us(end - begin) < 1000 || !mesa.dodge_allocated) return;
+	unsigned n = dodge_current.slow++;
+	if (n >= sizeof(dodge_current.texture) / sizeof(dodge_current.texture[0])) return;
+	dodge_current.texture[n] = (struct dodge_texture_time){
+		begin, end, mesa.dodge_allocated(NULL, texture),
+		shape->width, shape->height, shape->pixel_format, shape->usage, private_fp16
+	};
+}
+
 static inline bool
 dodge_record_end(uint64_t serial, struct dodge_record *out)
 {
@@ -96,4 +121,13 @@ dodge_record_log(const struct dodge_record *r, unsigned commit, uint64_t begin, 
 		n += wrote;
 	}
 	if (n > 0 && (size_t)n < sizeof(line)) rw_print("%s\n", line);
+	uint64_t tid = 0;
+	if (!r->slow || pthread_threadid_np(NULL, &tid) || !tid) return;
+	for (unsigned i = 0; i < r->slow && i < sizeof(r->texture) / sizeof(r->texture[0]); ++i) {
+		const struct dodge_texture_time *t = &r->texture[i];
+		rw_print("dodge: texture v1 %u %llu %u %u %llu %llu %u %u %u %u %u %llu\n",
+		    commit, (unsigned long long)tid, i + 1, r->slow, (unsigned long long)t->begin,
+		    (unsigned long long)t->end, t->width, t->height, t->format, t->usage,
+		    t->private_fp16, (unsigned long long)t->allocated);
+	}
 }
