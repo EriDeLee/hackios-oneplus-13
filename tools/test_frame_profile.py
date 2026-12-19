@@ -102,6 +102,22 @@ class FrameTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse(bad)
 
+    def test_lunar_reuse_requires_the_same_presentation_and_native_observations(self):
+        prefix = "say 29 SpringBoard: dodge: "
+        date = prefix + "date v1 1005000 3 3 767 2 439 3 4 0 0 3"
+        lunar = prefix + "lunar v1 1005000 3 0 0 2"
+        def rows(*extra):
+            return dispatch_profile.panel_samples(list(extra), True)[2]
+        self.assertEqual(rows(lunar), {})
+        self.assertNotIn("lunar", rows(date)[1005000])
+        self.assertEqual(rows(lunar, date, lunar)[1005000]["lunar"],
+                         {"comparisons": 0, "mismatches": 0, "reused": 2})
+        self.assertEqual(rows(date, prefix + "lunar v1 1005000 3 1 1 0")[1005000]["lunar"]["mismatches"], 1)
+        for bad in ("1005000 2 0 0 2", "1005000 3 0 0 3", "1005000 3 0 1 0",
+                    "1005000 3 0 0 0", "1005000 3 1 1 1", "1005001 3 0 0 2", "1005000 4 0 0 2"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                rows(date, prefix + "lunar v1 " + bad)
+
     def test_clock_groups_require_matching_change_counter_through_retirement(self):
         def vote(mhz, changes):
             return f"AnnibaleGPU: GPU at {mhz} MHz, {changes} speed changes since it started"

@@ -19,6 +19,7 @@ PANEL = re.compile(r"dodge: grid control begin at (\d+) us (\d+) state 1 views 0
 COVER = re.compile(r"dodge: grid cover prepare at (\d+) us (\d+) state 1 views 0 0\s*$")
 APPEAR = re.compile(r"dodge: grid cover appearance at (\d+) us (\d+) state [01] views 0 0\s*$")
 DATE = re.compile(r"dodge: date v1 ((?:\d+ ){10}\d+)\s*$")
+LUNAR = re.compile(r"dodge: lunar v1 ((?:\d+ ){4}\d+)\s*$")
 DETAIL = re.compile(r"dodge: (panel cover|panel control|clock parts) (\d+) ((?:[a-z]+ \d+/\d+ ?)+)\s*$")
 SLICES = {"panel cover": "bar appearance clock element footer",
           "panel control": "bar header provider page transition batch pocket metrics items children",
@@ -144,7 +145,7 @@ def stable_shapes(lines, trace, start, end):
 
 def panel_samples(lines, cover):
     """Synchronous inclusive timings. Only compare records with the same start stamp."""
-    calls, appearances, dates, serials = {}, {}, {}, {}
+    calls, appearances, dates, serials, lunar = {}, {}, {}, {}, {}
     details = {name: {} for name in SLICES}
     pids = set()
     for line in lines:
@@ -165,6 +166,13 @@ def panel_samples(lines, cover):
             frames.unique(dates, at, dict(pull=index, subtitle_calls=calls_n, subtitle_us=total,
                                           alternate_calls=alt, alternate_us=alt_us, pattern_calls=patterns,
                                           pattern_us=pattern_us, comparisons=compared, mismatches=mismatch, reused=hits))
+        elif cover and (m := LUNAR.search(line)):
+            at, index, checked, failed, used = map(int, m[1].split())
+            if (not at or not 1 <= index <= 64 or not checked + used or failed > min(checked, 1)
+                    or (used and (index < 3 or failed))):
+                raise ValueError("invalid lunar formatter observation")
+            frames.unique(serials, index, at)
+            frames.unique(lunar, at, (index, checked, failed, used))
         elif (m := DETAIL.search(line)) and (m[1] == "panel control") != cover:
             slices = re.findall(r"([a-z]+) (\d+)/(\d+)", m[3])
             if " ".join(s[0] for s in slices) != SLICES[m[1]]:
@@ -179,6 +187,12 @@ def panel_samples(lines, cover):
             pids.add(int(pid[1]))
     if len(pids) > 1 or any(a[1] >= b[1] for a, b in pairwise(sorted(serials.items()))):
         raise ValueError("overlapping or restarted panel measurements")
+    for at, (index, checked, failed, used) in lunar.items():
+        if at not in dates:
+            continue  # The matching date record may have rolled off the log.
+        if dates[at]["pull"] != index or checked + used > dates[at]["alternate_calls"]:
+            raise ValueError("lunar formatter counts do not match the date record")
+        dates[at]["lunar"] = dict(comparisons=checked, mismatches=failed, reused=used)
     return calls, appearances, dates, details
 
 

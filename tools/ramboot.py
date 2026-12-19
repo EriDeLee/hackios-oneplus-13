@@ -140,7 +140,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
                     camera_receiver_check: bool = False, perf_trial: str | None = None,
                     haptic: str | None = None, camera_burst: str | None = None,
                     no_compositor_air: bool = False, switcher_cache: bool = False,
-                    clock_pattern: bool = False) -> str:
+                    clock_pattern: bool = False, control_header: bool = False) -> str:
     # Saved R9/R10 host scripts call this function directly using the old keywords.
     if scanout is not None:
         if display_buffering is not None and display_buffering != scanout:
@@ -160,7 +160,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     if perf_trial is not None and (perf_trial not in PERF_TRIALS or not battery_dsp or
                                    not (gesture_timing or motion_profile) or gpu_mhz != 1100):
         raise ValueError("performance trial requires --battery-dsp, gesture timing and --gpu-max-mhz 1100")
-    ui = int(switcher_cache) | (int(clock_pattern) << 1)
+    ui = int(switcher_cache) | (int(clock_pattern) << 1) | (int(control_header) << 2)
     if no_compositor_air or ui:
         if (window != EXTENDED_WINDOW or not battery_dsp or not direct_display or not gesture_test or
                 not (gesture_timing or motion_profile) or gpu_mhz != 1100 or haptic or camera_burst or
@@ -482,13 +482,14 @@ def encode_xnup_payload(
                           trials in (["dodge_perf=15"], ["dodge_perf=17"], ["dodge_perf=20"])):
             raise ValueError("compositor control needs an automatic replay helper and no forced replay")
         if sb_flags:
-            if (sb_flags not in (["dodge_sb=1"], ["dodge_sb=2"], ["dodge_sb=3"]) or
+            if (len(sb_flags) != 1 or not re.fullmatch(r"dodge_sb=[1-7]", sb_flags[0]) or
                     b"dodge-sb-options-v1" not in helper or
                     trials in (["dodge_perf=15"], ["dodge_perf=17"], ["dodge_perf=20"])):
                 raise ValueError("conflicting or unsupported SpringBoard options")
             ui = int(sb_flags[0][-1])
             if ((ui & 1 and b"dodge-switcher-cache-v1" not in helper) or
-                    (ui & 2 and b"dodge-clock-pattern-v1" not in helper)):
+                    (ui & 2 and b"dodge-clock-pattern-v1" not in helper) or
+                    (ui & 4 and b"dodge-control-header-v1" not in helper)):
                 raise ValueError("missing SpringBoard option capability")
     haptics = [a for a in args if a.partition("=")[0] == "dodge_haptic"]
     if haptics and (len(haptics) != 1 or haptics[0] not in {f"dodge_haptic={v}" for v in HAPTIC_MODES.values()} or trials or
@@ -898,7 +899,9 @@ def main() -> int:
         parser.add_argument("--switcher-cache", action="store_true",
                             help="Request the native switcher backdrop at idle in a timed graphics run")
         parser.add_argument("--clock-pattern", action="store_true",
-                            help="Reuse confirmed local date formats in a timed graphics run")
+                             help="Reuse confirmed local date formats in a timed graphics run")
+        parser.add_argument("--control-header", action="store_true",
+                            help="Prepare the first Control Center status bar while Home is idle")
         parser.add_argument("--display", choices=DISPLAY_MODES,
                             help="native-4x (default) or native (3x) at 1440x3168; large/larger upscale lower resolutions")
 
@@ -914,7 +917,7 @@ def main() -> int:
         if ((args.display_buffering or args.gpu_max_mhz or args.protect_frame_source or args.adaptive_refresh or args.direct_display or
              args.radio_mac is not None or args.camera_id or args.camera_mode_check or args.camera_receiver_check or
              args.battery_dsp or args.speakers or args.perf_trial or args.haptic or args.camera_burst or
-             args.no_compositor_air or args.switcher_cache or args.clock_pattern or
+             args.no_compositor_air or args.switcher_cache or args.clock_pattern or args.control_header or
              args.gesture_test or args.gesture_timing or args.motion_profile or args.boot_utc is not None or
              window == EXTENDED_WINDOW)
                 and args.profile != "adaptive-display"):
@@ -938,7 +941,7 @@ def main() -> int:
                 battery_dsp=args.battery_dsp, boot_utc=args.boot_utc, speakers=args.speakers, gesture_test=args.gesture_test,
                 gesture_timing=args.gesture_timing, motion_profile=args.motion_profile, perf_trial=args.perf_trial,
                 no_compositor_air=args.no_compositor_air, switcher_cache=args.switcher_cache,
-                clock_pattern=args.clock_pattern,
+                clock_pattern=args.clock_pattern, control_header=args.control_header,
             )
 
     if args.cmd == "build-payload":

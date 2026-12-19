@@ -63,10 +63,11 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProfileClockSubtitle, ProfileClockWidth, ProfileClockMax, ProfileClockAlpha, ProfileClockRect,
     ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady,
     HomePosterLoaded, HomePosterActive, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped,
-    DateSubtitle, DateAlternate, DateTemplateLookup, DateUsed, AlternateUsed, Count };
+    SnapshotLater, DateSubtitle, DateAlternate, DateTemplateLookup, DateUsed, AlternateUsed,
+    ControlInitial, ControlInitialTaken, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
-static bool profile_grids, warm_switcher, reuse_date;
+static bool profile_grids, warm_switcher, reuse_date, warm_header;
 static unsigned shift = 10;
 
 static void
@@ -302,9 +303,14 @@ dodge_display_start(void)
 	/* Keep the old single trials. A separate option lets a measured
 	 * SpringBoard configuration stay fixed across a VM or GPU comparison. */
 	bool enabled = springboard && timed && display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
-	bool both = enabled && display_arg(args, "dodge_sb=3");
-	warm_switcher = enabled && (both || display_arg(args, "dodge_sb=1") || display_arg(args, "dodge_perf=15"));
-	reuse_date = enabled && (both || display_arg(args, "dodge_sb=2") || display_arg(args, "dodge_perf=17"));
+	bool all = enabled && display_arg(args, "dodge_sb=7");
+	bool both = all || (enabled && display_arg(args, "dodge_sb=3"));
+	warm_switcher = enabled && (both || display_arg(args, "dodge_sb=1") || display_arg(args, "dodge_sb=5") ||
+	    display_arg(args, "dodge_perf=15"));
+	reuse_date = enabled && (both || display_arg(args, "dodge_sb=2") || display_arg(args, "dodge_sb=6") ||
+	    display_arg(args, "dodge_perf=17"));
+	warm_header = enabled && (all || display_arg(args, "dodge_sb=4") || display_arg(args, "dodge_sb=5") ||
+	    display_arg(args, "dodge_sb=6"));
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
 	if ((springboard || preferences) && timed && display_arg(args, "xfm_log=1") &&

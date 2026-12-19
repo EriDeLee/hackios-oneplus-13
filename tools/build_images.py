@@ -1867,6 +1867,9 @@ def build_helper_vtree(
             v_put_bytes(root, "share/dodge-clock-pattern-v1", b"1\n", mode=0o444)
         if all(s in display for s in (b"dodge_sb=1\0", b"dodge_sb=2\0", b"dodge_sb=3\0")):
             v_put_bytes(root, "share/dodge-sb-options-v1", b"1\n", mode=0o444)
+            if (all(f"dodge_sb={i}\0".encode() in display for i in range(4, 8)) and
+                    b"Control initial header prepared\0" in display and b"Control initial header consumed\0" in display):
+                v_put_bytes(root, "share/dodge-control-header-v1", b"1\n", mode=0o444)
     if gesture_test:
         if b"dodge: AIR poster five v1" in air:
             v_put_bytes(root, "share/dodge-poster-five-v1", b"1\n", mode=0o444)

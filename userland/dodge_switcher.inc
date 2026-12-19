@@ -4,6 +4,9 @@
  * install a live replica, register a wallpaper observer or retain pixels. */
 @protocol DodgeHomePoster <NSObject>
 - (NSInteger)variant;
+- (BOOL)isSnapshotting;
+- (BOOL)needsSnapshot;
+- (void)snapshotIfNeeded:(BOOL)force reason:(id)reason;
 @end
 
 @protocol DodgePosterWrapper <NSObject>
@@ -176,7 +179,7 @@ snapshot_request(id provider, SEL cmd, id<DodgeStyleReader> reader)
 }
 
 static const char *
-prime_switcher_cache(unsigned generation, unsigned visibility)
+prime_switcher_cache(unsigned generation, unsigned visibility, bool *retry)
 {
 	if (!cache_inputs_ready || !original[HomeVisibility] || (profile_grids && !original[SnapshotRequest]))
 		return "Switcher Home cache skipped: ABI";
@@ -212,7 +215,10 @@ prime_switcher_cache(unsigned generation, unsigned visibility)
 	if (!wrapper || object_getClass(wrapper) != objc_lookUpClass("PBUIDynamicProviderWrapper"))
 		return "Switcher Home cache skipped: Home wrapper";
 	id<DodgeHomePoster> owner = [wrapper rootObject];
-	if (!owner) return "Switcher Home cache skipped: no Home root";
+	if (!owner) {
+		if (retry) *retry = true;
+		return "Switcher Home cache skipped: no Home root";
+	}
 	if (object_getClass(owner) != objc_lookUpClass("PBUIPosterHomeViewController") || [owner variant] != 1)
 		return "Switcher Home cache skipped: other root";
 	id<DodgeSnapshotProvider> provider = object_getIvar(owner, home_effect_slot);
@@ -230,13 +236,23 @@ prime_switcher_cache(unsigned generation, unsigned visibility)
 		return "Switcher Home cache skipped: memory";
 	if ([NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious)
 		return "Switcher Home cache skipped: thermal";
-	/* The URL source's isValid checks only its decoded image. On a cold
-	 * start read the existing local snapshot through PaperBoard. Never
-	 * request a capture or supply our own pixels. */
+	/* isValid checks the decoded image. R211/R213: even the file was
+	 * absent. Let PaperBoard handle a pending Home snapshot with force
+	 * off. It checks the scene, snapshot eligibility and pending work.
+	 * Re-read the whole graph once at idle, without retaining any views. */
 	if (![image isValid]) {
 		NSURL *url = [image snapshotURL];
-		if (!url.isFileURL || ![url checkResourceIsReachableAndReturnError:NULL])
+		if (url && !url.isFileURL) return "Switcher Home cache skipped: non-file source";
+		if (!url || ![url checkResourceIsReachableAndReturnError:NULL]) {
+			if (retry) {
+				*retry = true;
+				if (url && ![owner isSnapshotting] && [owner needsSnapshot] &&
+				    epoch == __atomic_load_n(&cache_epoch, __ATOMIC_ACQUIRE) &&
+				    generation == home_generation && visibility == visibility_generation)
+					[owner snapshotIfNeeded:NO reason:@"Home wallpaper effect"];
+			}
 			return "Switcher Home cache skipped: no local snapshot";
+		}
 		if (![image snapshot] || ![image isValid]) return "Switcher Home cache skipped: snapshot not ready";
 	}
 	if (epoch != __atomic_load_n(&cache_epoch, __ATOMIC_ACQUIRE) || [wrapper rootObject] != owner ||
@@ -285,21 +301,29 @@ prime_switcher_cache(unsigned generation, unsigned visibility)
 }
 
 static void
-schedule_switcher_cache(void)
+try_switcher_cache(unsigned generation, unsigned visibility, bool first)
 {
-	if (cache_scheduled) return;
-	cache_scheduled = true;
-	unsigned generation = home_generation, visibility = visibility_generation;
-	/* R209: the Home wrapper was present but had no root at one second. */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (first ? 6 : 5) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		[[NSRunLoop mainRunLoop] performInModes:@[NSDefaultRunLoopMode] block:^{
 			@autoreleasepool {
-				const char *reason = prime_switcher_cache(generation, visibility);
-				if (reason) note_once(SnapshotSkipped, reason);
+				bool retry = false;
+				const char *reason = prime_switcher_cache(generation, visibility, first ? &retry : NULL);
+				if (retry) {
+					note_once(SnapshotLater, "Switcher Home cache waiting for native source");
+					try_switcher_cache(generation, visibility, false);
+				} else if (reason) note_once(SnapshotSkipped, reason);
 				else note_once(SnapshotPrimed, "Switcher Home cache requested");
 			}
 		}];
 	});
+}
+
+static void
+schedule_switcher_cache(void)
+{
+	if (cache_scheduled) return;
+	cache_scheduled = true;
+	try_switcher_cache(home_generation, visibility_generation, true);
 }
 
 static void
@@ -317,6 +341,9 @@ install_switcher_cache(void)
 		Class source = objc_lookUpClass("PBUIURLBackedSnapshotSource");
 		if (home && variant && class_getSuperclass(home) == variant && parent && wrapper && source &&
 		    today_method(home, @selector(variant), "q16@0:8") &&
+		    today_method(home, @selector(isSnapshotting), "B16@0:8") &&
+		    today_method(home, @selector(needsSnapshot), "B16@0:8") &&
+		    today_method(home, @selector(snapshotIfNeeded:reason:), "v28@0:8B16@20") &&
 		    today_method(parent, @selector(activeVariant), "q16@0:8") &&
 		    today_method(parent, @selector(snapshotSourceProviderForVariant:), "@24@0:8q16") &&
 		    today_method(wrapper, @selector(rootObject), "@16@0:8") &&

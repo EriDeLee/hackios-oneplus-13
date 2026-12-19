@@ -590,6 +590,19 @@ class ResidentKernelTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ramboot.encode_xnup_payload(self.kernel, self.root, base[b"cmdline"][:-1].decode() + " " + bad,
                                             memsize_hex="400000000")
+        with self.assertRaisesRegex(ValueError, "missing SpringBoard"):
+            self.build(*args, "--control-header")
+        self.root.write_bytes(b"\0".join(markers + [b"dodge-control-header-v1"]))
+        for i, flags in enumerate(((), ("--switcher-cache",), ("--clock-pattern",),
+                                  ("--clock-pattern", "--switcher-cache")), 4):
+            opts = ("--perf-trial", "page-burst", "--control-header", *flags)
+            line = self.build(*args, *opts)[b"cmdline"]
+            self.assertIn(f"dodge_sb={i} ".encode(), line)
+            self.assertIn(b"dodge_perf=21 ", line)
+        for bad in ("dodge_sb=8", "dodge_sb=07", "dodge_sb=7 dodge_sb=4", "dodge_sb=5 dodge_perf=15"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ramboot.encode_xnup_payload(self.kernel, self.root, base[b"cmdline"][:-1].decode() + " " + bad,
+                                            memsize_hex="400000000")
         for missing in markers[1:7]:
             self.root.write_bytes(b"\0".join(m for m in markers if m != missing))
             with self.subTest(missing=missing), self.assertRaises(ValueError):

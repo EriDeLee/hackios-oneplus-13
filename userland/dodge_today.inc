@@ -928,15 +928,17 @@ static bool today_method(Class cls, SEL sel, const char *encoding);
 - (NSUInteger)presentationState;
 - (BOOL)isActive;
 - (UIView *)viewIfLoaded;
+- (UIView *)overlayHeaderView;
 @end
 
 static NSHashTable *loaded_panels;
+static void schedule_initial_header(void);
 
 static void
 control_loaded(id panel, SEL cmd)
 {
 	((TodayAction)original[ControlLoaded])(panel, cmd);
-	if (![NSThread isMainThread] || launch_attempted) return;
+	if (![NSThread isMainThread] || (launch_attempted && !warm_header)) return;
 	if (!loaded_panels) loaded_panels = [[NSHashTable weakObjectsHashTable] retain];
 	[loaded_panels addObject:panel];
 }
@@ -1015,6 +1017,7 @@ prime_home(id<DodgeHomeManager> manager, id root)
 	prime_home_pair(root, false);
 	prime_hidden_panel();
 	if (warm_switcher) schedule_switcher_cache();
+	if (warm_header) schedule_initial_header();
 	id<DodgeToday> today = [manager leadingTodayViewController];
 	if (![today isKindOfClass:objc_lookUpClass("SBHTodayViewController")] ||
 	    [today location] != 1 || [today isEditing] || ![today listModel]) {

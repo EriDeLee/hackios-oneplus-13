@@ -27,6 +27,7 @@ typedef struct {
 } OpeningBar;
 
 static OpeningBar *opening_bar;
+static bool header_opened;
 static struct {
 	unsigned generation;
 	NSHashTable *owners;
@@ -37,12 +38,14 @@ static struct {
 	UITraitCollection *traits;
 	ControlBar fresh;
 	double prepared;
+	bool initial;
 } next_bar;
 
 static void
 forget_bar(void)
 {
 	next_bar.generation++;
+	next_bar.initial = false;
 	[next_bar.owners removeAllObjects];
 	[next_bar.traits release];
 	next_bar.traits = nil;
@@ -77,12 +80,13 @@ control_bar_init(id obj, SEL cmd, CGRect frame, id screen)
 	bool eligible = request->checks == 15;
 	if (eligible && bar && next_bar.mode == request->mode && next_bar.orientation == request->orientation &&
 	    same_header(pocket, cls) && CGRectEqualToRect(next_bar.frame, frame) &&
-	    CACurrentMediaTime() - next_bar.prepared < 3 && object_getClass(bar) == cls &&
+	    CACurrentMediaTime() - next_bar.prepared < (next_bar.initial ? 24 : 3) && object_getClass(bar) == cls &&
 	    !bar.superview && !bar.window && ![bar delegate] && CGRectEqualToRect(bar.frame, frame)) {
 		/* Transfer the unused init's +1 to the original caller. */
 		next_bar.fresh = nil;
 		[obj release];
 		request->took = true;
+		if (next_bar.initial) note_once(ControlInitialTaken, "Control initial header consumed");
 		note_once(ControlBarTaken, "Control fresh header consumed");
 	} else {
 		bar = init(obj, cmd, frame, screen);
@@ -127,8 +131,68 @@ prepare_bar(unsigned generation)
 	next_bar.fresh = bar;
 	next_bar.prepared = CACurrentMediaTime();
 	if (profile_grids) grid_sample("fresh", "control", start, next_bar.mode, 0, 1);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (next_bar.initial ? 24 : 3) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		if (generation == next_bar.generation) forget_bar();
+	});
+}
+
+/* R194–212: the first portrait activation rebuilt the header in about
+ * 12 ms. Prepare a single unattached bar only if the hidden panel already
+ * owns its real pocket. No activation or visibility transitions. The init
+ * hook rechecks all dimensions, traits, owners, mode and orientation. */
+static void
+prepare_initial_header(unsigned generation, unsigned visibility)
+{
+	if (!ready || !launch_attempted || header_opened || generation != home_generation ||
+	    visibility != visibility_generation || !original[ControlBarInit] || !original[ProfilePocket] ||
+	    !original[HomeVisibility] || next_bar.generation || next_bar.fresh || opening_bar ||
+	    loaded_panels.count != 1 || home_managers.count != 1) return;
+	id<DodgeHomeManager> manager = [home_managers anyObject];
+	if (![manager isRootFolderContentVisible] || [manager isEditing] || [manager isRootFolderScrolling] ||
+	    [manager isShowingOrTransitioningToLeadingCustomView] || [manager isShowingModalInteraction]) return;
+	id<DodgePanel> panel = [loaded_panels anyObject];
+	if (object_getClass(panel) != objc_lookUpClass("CCUIMainViewController") ||
+	    !today_method(object_getClass(panel), @selector(overlayHeaderView), "@16@0:8")) return;
+	UIView *root = [panel viewIfLoaded];
+	if (!root || !root.hidden || [panel isActive] || [panel presentationState] ||
+	    root.bounds.size.width != 360 || root.bounds.size.height != 792) return;
+	Pocket pocket = (Pocket)[panel overlayHeaderView];
+	if (!pocket || object_getClass(pocket) != objc_lookUpClass("CCUIHeaderPocketView") ||
+	    [pocket mode] || [pocket statusBar] || ![pocket isDescendantOfView:root] ||
+	    !pocket.window || root.window != pocket.window || !pocket.window.windowScene.screen ||
+	    !pocket.traitCollection || CGRectIsEmpty(pocket.bounds)) return;
+	uint32_t pages = 0;
+	size_t n = sizeof(pages);
+	if (sysctlbyname("kern.memorystatus_available_pages", &pages, &n, NULL, 0) ||
+	    n != sizeof(pages) || pages == UINT32_MAX || pages < 65536 ||
+	    [NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious) return;
+	Class<DodgeBar> cls = objc_lookUpClass("CCUIStatusBar");
+	if (!next_bar.owners) next_bar.owners = [[NSHashTable weakObjectsHashTable] retain];
+	[next_bar.owners addObject:pocket];
+	[next_bar.owners addObject:pocket.window];
+	[next_bar.owners addObject:pocket.window.windowScene.screen];
+	next_bar.frame = pocket.bounds;
+	next_bar.orientation = 1;
+	next_bar.mode = 1;
+	next_bar.style = [cls statusBarClass];
+	next_bar.traits = [pocket.traitCollection copy];
+	next_bar.initial = true;
+	prepare_bar(++next_bar.generation);
+	if (!next_bar.fresh && next_bar.initial) forget_bar();
+}
+
+static void
+schedule_initial_header(void)
+{
+	unsigned generation = home_generation, visibility = visibility_generation;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		[[NSRunLoop mainRunLoop] performInModes:@[NSDefaultRunLoopMode] block:^{
+			@autoreleasepool {
+				prepare_initial_header(generation, visibility);
+				note_once(ControlInitial, next_bar.initial && next_bar.fresh ?
+				    "Control initial header prepared" : "Control initial header skipped");
+			}
+		}];
 	});
 }
 
@@ -142,6 +206,7 @@ control_mode(Pocket pocket, SEL cmd, NSUInteger mode, NSInteger orientation)
 		return;
 	}
 	NSUInteger previous = [pocket mode];
+	if (mode && warm_header) header_opened = true;
 	OpeningBar scope = {.pocket = pocket, .mode = mode, .orientation = orientation};
 	OpeningBar *outer = opening_bar;
 	opening_bar = !previous && (mode == 1 || mode == 2) ? &scope : NULL;
