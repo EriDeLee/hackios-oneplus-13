@@ -62,6 +62,18 @@ R192、R193 用 #142 自带的 AIR 库在手机上分别训练常规和 `poster-
 
 这两项都保持关闭即可复现原配置。`dodge_sb=7` 才同时启用壁纸、日期和首次状态栏预热；页面效果、分辨率、4× 界面、动态壁纸、Liquid Glass、同步与热保护保持原路径。
 
+### iDroid 图形交叉检查
+
+iDroid 的 `metal2vulkan` 记录了 Adreno 830 在 framebuffer fetch 上的一个具体风险：单采样、单颜色 attachment、低覆盖率、`LOAD` 后第一次 `subpassLoad` 可能读到未初始化 tile 数据。它的修复是把 own-inputs pass 拆成两个 subpass，并增加区域依赖。这个方案针对 Vulkan render pass；我们的链路是 AnnibaleMetal → AIR/NIR → Gallium/Freedreno，不能直接套用。
+
+当前真机记录已核对：
+
+- R194～R216 的 `native_two_target_draws` 没有像素错误、GPU fault 或恢复事件；
+- AIR access 记录有完整的读写配对，`next_read=0`，但没有记录 framebuffer fetch 的单颜色、首次 LOAD、CLEAR 后首读等字段；
+- 因此现阶段只采纳 iDroid 的问题模型，暂不改变 framebuffer 绑定、清除、同步或 subpass 行为。
+
+已加入只读诊断 `dodge: AIR fetch v1`，统计单颜色/单采样 framebuffer fetch 的首次 LOAD、CLEAR 后读取、同一绘制内读写和写后读取。主机 C 测试、138 个 Python 测试均通过。显示构建仍需手动 Actions 编译后才能在 PJZ110 上取得这些新字段；拿到真机证据后再决定是否做最小屏障修复。
+
 复算用 [`gesture_timing.py`](../tools/gesture_timing.py)、[`motion_profile.py`](../tools/motion_profile.py) 和 [`dispatch_profile.py`](../tools/dispatch_profile.py)。按同一启动的完整送屏批次合并重叠快照。GPU 频率计数只取停止请求前的日志，停机回放的旧计数会造成倒序。面板短测为序号 1、2，设置为 3，第二页和资源库为 9、10。资源库统一观察到松手后 350 ms。
 
 ## 专用指令与壁纸编译
