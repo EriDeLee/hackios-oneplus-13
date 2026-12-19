@@ -10,12 +10,12 @@ buffer and shutdown checks. The images were dark. App switcher haptics
 worked intermittently. Continuous capture, camera preview, Internet
 access and Bluetooth headphone playback still need device verification.
 
-In a [timing-only comparison on PJZ110](docs/a830-performance-plan.zh-CN.md#r190-至-r214-真机复测),
+In a [timing-only comparison on PJZ110](docs/a830-performance-plan.zh-CN.md#r190-至-r219-真机复测),
 verified compositor functions cut the first Control Center release gap
 from 414.83 to 8.34 ms. Indexed #142 helpers now enable replay by default
 on the timed native profile. First response and sustained delivery still
-miss the target: R214 averaged 114.95 FPS on a 40-second drag, with a
-42.23 FPS 1% low and 109 presentations in the worst rolling second.
+miss the target: R219 averaged 116.27 FPS on a 40-second drag, with a
+51.48 FPS 1% low and 110 presentations in the worst rolling second.
 
 ## Build names and outputs
 
