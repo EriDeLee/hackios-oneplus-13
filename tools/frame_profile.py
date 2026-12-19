@@ -27,6 +27,7 @@ WIRE = re.compile(r"dodge: wire v1 ((?:\d+ ){5}\d+)\s*$")
 WIRE_PHASES = ("lookup_and_reap_us", "descriptor_and_retry_us", "ownership_us", "prepare_us", "after_prepare_us")
 PAGING = re.compile(r"dodge: paging v1 ((?:\d+ ){10}\d+)\s*$")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
+FETCH = re.compile(r"dodge: AIR fetch v1 ((?:\d+ ){8}\d+)\s*$")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
                  "released_initialized_kib", "released_pending_zero_kib")
@@ -75,6 +76,7 @@ def surface_roles(payload):
 def access_stats(lines, touches):
     """Only whole 64-flush groups inside a scene. Never prorate across touches."""
     groups, follow, fp16 = {}, {}, {}
+    fetch = {}
     for line in lines:
         if "dodge: AIR fp16 " in line and (m := FP16.search(line)):
             seq, mode, *counts, peak, pending = map(int, m[1].split())
@@ -87,6 +89,12 @@ def access_stats(lines, touches):
                     not peak <= spent <= peak * (backed + failures)):
                 raise ValueError("invalid AIR fp16 counters")
             unique(fp16, seq, (mode, counts, peak, pending))
+            continue
+        if "dodge: AIR fetch " in line and (m := FETCH.search(line)):
+            seq, *counts = map(int, m[1].split())
+            if not seq or counts[-1] > 1 or counts[1] > counts[0] or counts[2] > counts[1]:
+                raise ValueError("invalid AIR framebuffer-fetch counters")
+            unique(fetch, seq, counts)
             continue
         if "dodge: AIR follow " in line and (m := FOLLOW.search(line)):
             seq, *outcomes = map(int, m[1].split())
@@ -158,6 +166,13 @@ def access_stats(lines, touches):
     if fp16:
         report["fp16"] = fp16_rows
         report["fp16_groups_missing"] = scene["flushes"] // 64 - len(fp16_rows)
+    if fetch:
+        report["fetch"] = [
+            dict(zip(("draws", "single_color", "single_sample", "first_load",
+                      "after_clear", "same_op", "after_write", "incomplete"), counts, strict=True),
+                 group=seq)
+            for seq, counts in sorted(fetch.items())
+        ]
     return report
 
 

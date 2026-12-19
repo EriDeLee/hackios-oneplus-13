@@ -986,6 +986,7 @@ jobs:
             grep -aq 'kern.memorystatus_available_pages' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR access v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR follow v1 ' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR fetch v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR stages 8192 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR mesh 512 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: surface close retries ' "$dist/libannibaleair.dylib"

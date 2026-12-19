@@ -15,6 +15,15 @@ op(uint64_t gen, unsigned flags)
 }
 
 static void
+fetch_op(uint64_t gen, unsigned flags, bool single_color, bool single_sample)
+{
+   dodge_begin(&plan);
+   dodge_use(&plan, gen, native, flags);
+   dodge_fetch_mark(&plan, gen, single_color, single_sample);
+   dodge_end(&plan);
+}
+
+static void
 pair(uint64_t gen)
 {
    op(gen, DODGE_WRITE | DODGE_CLEAR);
@@ -92,6 +101,21 @@ int main(void)
    CHECK(plan.total.roots == 2 && plan.total.operations == 5);
    CHECK(plan.total.reads == 2 && plan.total.writes == 4);
    CHECK(plan.total.bytes == 2 * native.bytes);
+
+   plan = (struct dodge_access){0};
+   fetch_op(11, DODGE_READ, true, true);
+   op(11, DODGE_WRITE);
+   fetch_op(11, DODGE_READ | DODGE_WRITE, true, true);
+   op(12, DODGE_WRITE | DODGE_CLEAR);
+   fetch_op(12, DODGE_READ, true, true);
+   dodge_close_window(&plan);
+   CHECK(plan.total.fetch_draws == 3 && plan.total.fetch_single_color == 3 &&
+         plan.total.fetch_single_sample == 3);
+   CHECK(plan.total.fetch_first_load == 1 && plan.total.fetch_after_clear == 1 &&
+         plan.total.fetch_same_op == 1 && plan.total.fetch_after_write == 2);
+   plan = (struct dodge_access){0};
+   pair(1);
+   dodge_close_window(&plan);
 
    /* Same operation, later reuse of the old input, alias, partial clear,
     * unequal shape, or a flush in between: none is a disjoint pair. */

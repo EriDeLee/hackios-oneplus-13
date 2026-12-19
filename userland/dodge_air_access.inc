@@ -69,7 +69,11 @@ dodge_flush_access(struct rwa_device *device)
           t->windows, t->incomplete, t->operations,
           t->roots, t->reads, t->writes, t->raw, t->war, t->waw, t->pairs,
           (unsigned long long)(t->bytes >> 10), (unsigned long long)(t->paired_bytes >> 10),
-           (unsigned long long)(initialized >> 10), (unsigned long long)(pending >> 10));
+            (unsigned long long)(initialized >> 10), (unsigned long long)(pending >> 10));
+    printf("dodge: AIR fetch v1 %u %u %u %u %u %u %u %u %u\n",
+           p->serial, t->fetch_draws, t->fetch_single_color, t->fetch_single_sample,
+           t->fetch_first_load, t->fetch_after_clear, t->fetch_same_op, t->fetch_after_write,
+           t->incomplete);
    if (t->pairs) {
       const struct dodge_follow *f = &p->follow;
       printf("dodge: AIR follow v1 %u %u %u %u %u %u %u %u %u %llu %llu\n",

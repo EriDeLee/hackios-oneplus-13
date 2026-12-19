@@ -76,7 +76,13 @@ fail:""")
          dodge_texture_use(plan, draw->color[i],
                            (mask ? DODGE_WRITE : 0) | (reads ? DODGE_READ : 0));
       }
-      dodge_end(plan);
+       if (plan && render->finfo.fbfetch_targets) {
+          for (unsigned i = 0; i < draw->color_count; i++)
+             if (render->finfo.fbfetch_targets & (1u << i))
+                dodge_fetch_mark(plan, draw->color[i], draw->color_count == 1,
+                                 render->shape.sample_count == 1);
+       }
+       dodge_end(plan);
    }
    draw_phase_add(5, mark);""")
     # Only real clears qualify. A discard hint, a zero write mask or

@@ -26,12 +26,15 @@ struct dodge_use {
    uint32_t first, last;
    unsigned initial, previous, pending;
    bool alias, paired, wrote;
+   bool fetch, fetch_single, fetch_single_sample;
 };
 
 struct dodge_counts {
    unsigned windows, incomplete, operations, roots, reads, writes;
    unsigned raw, war, waw, pairs;
    uint64_t bytes, paired_bytes;
+   unsigned fetch_draws, fetch_single_color, fetch_single_sample;
+   unsigned fetch_first_load, fetch_after_clear, fetch_same_op, fetch_after_write;
 };
 
 /* Follow the earlier root of a disjoint pair across subsequent flushes.
@@ -108,6 +111,22 @@ dodge_use(struct dodge_access *p, uint64_t generation, struct dodge_shape shape,
 }
 
 static inline void
+dodge_fetch_mark(struct dodge_access *p, uint64_t generation, bool single_color, bool single_sample)
+{
+   if (p->incomplete || !generation) return;
+   unsigned i = 0;
+   while (i < p->used && p->rows[i].generation != generation) i++;
+   if (i == p->used || i == DODGE_ROOTS) {
+      p->incomplete = true;
+      return;
+   }
+   struct dodge_use *u = &p->rows[i];
+   u->fetch = true;
+   u->fetch_single = single_color;
+   u->fetch_single_sample = single_color && single_sample;
+}
+
+static inline void
 dodge_end(struct dodge_access *p)
 {
    if (!p->open) p->incomplete = true;
@@ -125,6 +144,16 @@ dodge_end(struct dodge_access *p)
          p->window.writes++;
          p->window.war += !!(u->previous & DODGE_READ);
          p->window.waw += !!(u->previous & DODGE_WRITE);
+      }
+      if (u->fetch && (a & DODGE_READ)) {
+         p->window.fetch_draws++;
+         p->window.fetch_single_color += u->fetch_single;
+         p->window.fetch_single_sample += u->fetch_single_sample;
+         p->window.fetch_first_load += !u->last && !(a & DODGE_CLEAR);
+         p->window.fetch_after_clear += !!(u->previous & DODGE_CLEAR);
+         p->window.fetch_same_op += !!(a & DODGE_WRITE);
+         p->window.fetch_after_write += !!(u->previous & DODGE_WRITE);
+         u->fetch = false;
       }
       u->previous = a;
       u->pending = 0;
@@ -216,6 +245,13 @@ dodge_close_window(struct dodge_access *p)
       t->raw += p->window.raw;
       t->war += p->window.war;
       t->waw += p->window.waw;
+      t->fetch_draws += p->window.fetch_draws;
+      t->fetch_single_color += p->window.fetch_single_color;
+      t->fetch_single_sample += p->window.fetch_single_sample;
+      t->fetch_first_load += p->window.fetch_first_load;
+      t->fetch_after_clear += p->window.fetch_after_clear;
+      t->fetch_same_op += p->window.fetch_same_op;
+      t->fetch_after_write += p->window.fetch_after_write;
       /* First-use order, disjoint pairs, neither identity counted twice.
        * Only a full clear with no simultaneous read is a new start.
        * Track what subsequently happens to the earlier generation. */
