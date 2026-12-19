@@ -22,18 +22,21 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
  	vm_pageout_state.vm_page_free_count_init = vm_page_free_count;
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
 +	uint32_t page_arm = 0;
-+	if (PE_parse_boot_argn("dodge_perf", &page_arm, sizeof(page_arm)) && page_arm == DODGE_PAGE_LEAD) {
++	if (PE_parse_boot_argn("dodge_perf", &page_arm, sizeof(page_arm)) && dodge_page_trial_enabled(page_arm)) {
 +		dodge_page_trial = dodge_perf_trial();
 +	}
 +#endif
  
  	vm_pageout_state.vm_pageout_considered_page_last = 0;
-@@ -5886,4 +5901,10 @@
+@@ -5886,4 +5901,13 @@
  		vm_page_free_reserve(0);
  	}
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
 +	if (dodge_page_trial == DODGE_PAGE_LEAD) {
 +		printf("dodge: page lead v1 %u %u %u %u\n", vm_page_free_reserved,
++		    vm_page_free_min, vm_page_free_target, vm_page_throttle_limit);
++	} else if (dodge_page_trial == DODGE_PAGE_BURST) {
++		printf("dodge: page burst v1 %u %u %u %u\n", vm_page_free_reserved,
 +		    vm_page_free_min, vm_page_free_target, vm_page_throttle_limit);
 +	}
 +#endif

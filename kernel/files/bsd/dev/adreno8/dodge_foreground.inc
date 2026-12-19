@@ -4,7 +4,7 @@ dodge_perf_trial(void)
 {
 	uint32_t arm = 0, value = 0;
 	if (!platform_is_dodge() || !PE_parse_boot_argn("dodge_perf", &arm, sizeof(arm)) ||
-	    arm < DODGE_FOREGROUND || (arm > DODGE_NATIVE_FIT && arm != DODGE_PAGE_LEAD)) return DODGE_BASELINE;
+	    arm < DODGE_FOREGROUND || (arm > DODGE_NATIVE_FIT && !dodge_page_trial_enabled(arm))) return DODGE_BASELINE;
 	const char *const required[] = {
 		"dodge_gestures", "dodge_timing", "dodge_direct", "dodge_adaptive_refresh",
 		"gpu_recover", "cpufreq", "metal",

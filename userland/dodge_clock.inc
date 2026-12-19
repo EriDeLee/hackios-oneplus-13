@@ -1,6 +1,6 @@
 /* SpringBoardFoundation 23G90 creates a new subtitle formatter and asks
- * Foundation for a date pattern on every update. Only the pattern can be
- * shared. Leave the clock, time zone, calendar, text and layout to iOS. */
+ * Foundation for a date pattern on every update. Keep formatting rules
+ * only. Leave the clock, date, time zone, language and layout to iOS. */
 typedef NSString *(*DateTemplate)(id, SEL, NSString *, NSUInteger, NSLocale *);
 typedef struct {
 	NSLocale *locale;
@@ -12,7 +12,7 @@ typedef struct {
 
 typedef struct {
 	PanelSlice subtitle, alternate, pattern;
-	unsigned pull, compared, mismatch, reused;
+	unsigned pull, compared, mismatch, reused, lunar_hits, lunar_checks, lunar_failures;
 	bool in_subtitle, in_alternate, in_pattern;
 } DateProbe;
 
@@ -20,6 +20,24 @@ static DateRule date_rules[2];
 static DateProbe *date_probe;
 static unsigned date_pull, date_generation;
 static bool date_observing, date_disabled;
+
+@protocol DodgeAlternateLabel <NSObject>
+- (NSString *)_lunarCalendarIdentifier;
+@end
+@protocol DodgeCalendarLocale <NSObject>
++ (NSLocale *)localeForCalendarID:(NSString *)identifier;
+@end
+
+typedef struct {
+	NSDateFormatter *formatter;
+	NSLocale *locale;
+	NSTimeZone *zone;
+	unsigned generation, observed_pull;
+	double created;
+	bool confirmed;
+} LunarRule;
+static LunarRule lunar;
+static bool lunar_abi, lunar_disabled;
 
 static bool
 date_watch_changes(void)
@@ -126,15 +144,79 @@ date_subtitle(id obj, SEL cmd)
 	}
 }
 
-static id
-date_alternate(id obj, SEL cmd)
+/* The 23G90 alternate label uses the system's current date, a calendar
+ * chosen by the label, and IntlUtility's locale. Reuse one formatter
+ * after matching the native result on two different pulls. No formatted
+ * string survives a call. Only SpringBoard's main thread touches the rule. */
+static NSString *
+lunar_string(id obj, SEL cmd, NSString *(*native)(id, SEL), NSLocale *locale,
+    NSTimeZone *zone, unsigned generation, DateProbe *probe)
 {
-	id (*native)(id, SEL) = (id (*)(id, SEL))original[DateAlternate];
+	double now = CACurrentMediaTime();
+	if (!locale || !zone || lunar_disabled || date_disabled ||
+	    generation != __atomic_load_n(&date_generation, __ATOMIC_ACQUIRE))
+		return native(obj, cmd);
+	if (!lunar.formatter || generation != lunar.generation || now < lunar.created ||
+	    now - lunar.created >= 10 || ![lunar.locale isEqual:locale] || ![lunar.zone isEqual:zone]) {
+		NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierChinese];
+		if (!calendar) return native(obj, cmd);
+		NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+		formatter.calendar = calendar;
+		[calendar release];
+		formatter.locale = locale;
+		formatter.dateStyle = NSDateFormatterMediumStyle;
+		[formatter setLocalizedDateFormatFromTemplate:@"UMMMd"];
+		if (!formatter || ![formatter.timeZone isEqual:zone] ||
+		    generation != __atomic_load_n(&date_generation, __ATOMIC_ACQUIRE)) {
+			[formatter release];
+			return native(obj, cmd);
+		}
+		[lunar.formatter release];
+		[lunar.locale release];
+		[lunar.zone release];
+		lunar = (LunarRule){formatter, [locale retain], [zone retain], generation, 0, now, false};
+	}
+	NSString *text = [lunar.formatter stringFromDate:[NSDate date]];
+	if (!text.length || text.length > 128 || generation != __atomic_load_n(&date_generation, __ATOMIC_ACQUIRE))
+		return native(obj, cmd);
+	if (lunar.confirmed && reuse_date && probe->pull != lunar.observed_pull) {
+		probe->lunar_hits++;
+		return text;
+	}
+	NSString *actual = native(obj, cmd);
+	if (generation == __atomic_load_n(&date_generation, __ATOMIC_ACQUIRE)) {
+		probe->lunar_checks++;
+		if (![text isEqualToString:actual]) {
+			lunar_disabled = true;
+			probe->lunar_failures++;
+		} else if (!lunar.observed_pull) lunar.observed_pull = probe->pull;
+		else if (lunar.observed_pull != probe->pull) {
+			lunar.confirmed = true;
+			lunar.observed_pull = probe->pull;
+		}
+	}
+	return actual;
+}
+
+static id
+date_alternate(id<DodgeAlternateLabel> obj, SEL cmd)
+{
+	NSString *(*native)(id, SEL) = (NSString *(*)(id, SEL))original[DateAlternate];
 	DateProbe *probe = pthread_main_np() ? date_probe : NULL;
 	if (!probe || !probe->in_subtitle || probe->in_alternate) return native(obj, cmd);
 	double start = profile_grids ? CACurrentMediaTime() : 0;
 	probe->in_alternate = true;
 	@try {
+		if (reuse_date && lunar_abi && !lunar_disabled &&
+		    object_getClass(obj) == objc_lookUpClass("SBFLockScreenAlternateDateLabel") && date_watch_changes()) {
+			unsigned generation = __atomic_load_n(&date_generation, __ATOMIC_ACQUIRE);
+			NSString *key = [obj _lunarCalendarIdentifier];
+			if ([key isEqualToString:NSCalendarIdentifierChinese]) {
+				Class<DodgeCalendarLocale> cls = objc_lookUpClass("IntlUtility");
+				NSLocale *locale = [cls localeForCalendarID:key];
+				return lunar_string(obj, cmd, native, locale, [NSTimeZone defaultTimeZone], generation, probe);
+			}
+		}
 		return native(obj, cmd);
 	} @finally {
 		probe->in_alternate = false;
@@ -153,11 +235,23 @@ report_date(const DateProbe *p, double start)
 	    p->compared, p->mismatch, p->reused);
 	if (n > 0 && (size_t)n < sizeof(line))
 		sysctlbyname("kern.annibale.say", NULL, NULL, line, (size_t)n + 1);
+	if (p->lunar_checks || p->lunar_hits) {
+		n = snprintf(line, sizeof(line), "dodge: lunar v1 %.0f %u %u %u %u",
+		    start * 1e6, p->pull, p->lunar_checks, p->lunar_failures, p->lunar_hits);
+		if (n > 0 && (size_t)n < sizeof(line))
+			sysctlbyname("kern.annibale.say", NULL, NULL, line, (size_t)n + 1);
+	}
 }
 
 static void
 install_date_patterns(void)
 {
+	if (reuse_date && !lunar_abi) {
+		Class label = objc_lookUpClass("SBFLockScreenAlternateDateLabel");
+		Class utility = objc_lookUpClass("IntlUtility");
+		lunar_abi = label && utility && today_method(label, @selector(_lunarCalendarIdentifier), "@16@0:8") &&
+		    today_method(object_getClass(utility), @selector(localeForCalendarID:), "@24@0:8@16");
+	}
 	if (original[DateTemplateLookup]) return;
 	install(DateSubtitle, "SBFLockScreenDateSubtitleDateView", false,
 	    "_updateDateLabelForCompact", "v16@0:8", (IMP)date_subtitle);

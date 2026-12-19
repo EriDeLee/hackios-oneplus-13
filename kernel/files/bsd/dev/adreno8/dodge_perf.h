@@ -24,6 +24,8 @@ enum {
 	DODGE_NATIVE_FIT = 14,
 	/* 15 belongs to the SpringBoard-only switcher cache. */
 	DODGE_PAGE_LEAD = 16,
+	/* 17-20 are userland-only. */
+	DODGE_PAGE_BURST = 21,
 };
 
 #ifdef __cplusplus
@@ -34,19 +36,25 @@ unsigned dodge_perf_trial(void);
 }
 #endif
 
-/* The mobile target is smaller than one 36 MiB full-size allocation.
- * Make pageout start with 64 MiB left and aim for 80 MiB (two such
- * attachments plus 8 MiB). This is a free-list target, not a reservation.
- * Apply after the normal privilege and throttle thresholds are calculated. */
+static inline bool
+dodge_page_trial_enabled(unsigned trial)
+{
+	return trial == DODGE_PAGE_LEAD || trial == DODGE_PAGE_BURST;
+}
+
+/* R203: the free list fell from 4413 to 138 pages in 30 ms while
+ * opening the Library. Compare 64/80 MiB against 128/160 MiB (room for
+ * four native attachments). Only change the refill thresholds, after
+ * computing both the normal privileged reserve and throttle limit. */
 static inline bool
 dodge_page_lead(unsigned trial, uint64_t physical, uint64_t usable, uint32_t page_size,
     uint32_t *minimum, uint32_t *target)
 {
-	if (trial != DODGE_PAGE_LEAD || physical != (16ull << 30) || usable <= (4ull << 30) ||
+	if (!dodge_page_trial_enabled(trial) || physical != (16ull << 30) || usable <= (4ull << 30) ||
 	    usable > (6ull << 30) || page_size != 16384 || !*minimum || *minimum >= *target ||
 	    *target > 4000) return false;
-	*minimum = 4096;
-	*target = 5120;
+	*minimum = trial == DODGE_PAGE_BURST ? 8192 : 4096;
+	*target = trial == DODGE_PAGE_BURST ? 10240 : 5120;
 	return true;
 }
 

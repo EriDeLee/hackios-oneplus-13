@@ -8,10 +8,12 @@
 static int
 governors(void)
 {
-	for (unsigned arm = 0; arm < 20; arm++) {
+	for (unsigned arm = 0; arm < 32; arm++) {
 		uint32_t low = 1500, high = 2000;
-		CHECK(dodge_page_lead(arm, 16ull << 30, 5836ull << 20, 16384, &low, &high) == (arm == 16));
-		CHECK(low == (arm == 16 ? 4096 : 1500) && high == (arm == 16 ? 5120 : 2000));
+		CHECK(dodge_page_lead(arm, 16ull << 30, 5836ull << 20, 16384, &low, &high) == (arm == 16 || arm == 21));
+		CHECK(low == (arm == 21 ? 8192 : arm == 16 ? 4096 : 1500));
+		CHECK(high == (arm == 21 ? 10240 : arm == 16 ? 5120 : 2000));
+		CHECK(!dodge_page_lead(arm, 16ull << 30, 5836ull << 20, 16384, &low, &high));
 	}
 	uint32_t low = 3500, high = 4000;
 	CHECK(!dodge_page_lead(16, 14ull << 30, 5836ull << 20, 16384, &low, &high));
@@ -22,6 +24,12 @@ governors(void)
 	CHECK(dodge_page_lead(16, 16ull << 30, 5836ull << 20, 16384, &low, &high));
 	CHECK(!dodge_page_lead(16, 16ull << 30, 5836ull << 20, 16384, &low, &high));
 	CHECK(low == 4096 && high == 5120);
+	CHECK(!dodge_page_lead(21, 16ull << 30, 5836ull << 20, 16384, &low, &high));
+	low = 1500;
+	high = 2000;
+	CHECK(!dodge_page_lead(21, 16ull << 30, (6ull << 30) + 1, 16384, &low, &high));
+	CHECK(!dodge_page_lead(21, 16ull << 30, 5836ull << 20, 4096, &low, &high));
+	CHECK(low == 1500 && high == 2000);
 	/* All 16 KiB requests through the largest eligible class. Neither a
 	 * low budget nor a client above the working-set guide gets padding. */
 	for (uint64_t size = 16384; size <= (64ull << 20); size += 16384) {

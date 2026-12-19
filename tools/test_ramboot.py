@@ -520,6 +520,11 @@ class ResidentKernelTests(unittest.TestCase):
         self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: page lead v1 \0dodge: paging v1 ")
         lead = self.build(*args, "--perf-trial", "page-lead")[b"cmdline"]
         self.assertEqual(lead.replace(b" dodge_perf=16 ", b" "), base)
+        with self.assertRaisesRegex(ValueError, "matching kernel"):
+            self.build(*args, "--perf-trial", "page-burst")
+        self.kernel.write_bytes(self.kernel.read_bytes() + b"\0dodge: page burst v1 ")
+        burst = self.build(*args, "--perf-trial", "page-burst")[b"cmdline"]
+        self.assertEqual(burst.replace(b" dodge_perf=21 ", b" "), base)
         with self.assertRaisesRegex(ValueError, "Cover Sheet display helper"):
             self.build(*args, "--perf-trial", "clock-pattern")
         self.root.write_bytes(self.root.read_bytes() + b"\0dodge-clock-pattern-v1")
@@ -555,7 +560,8 @@ class ResidentKernelTests(unittest.TestCase):
             ramboot.DOUBLE_BUFFER_MARKER, ramboot.FRAME_SOURCE_MARKER, *ramboot.ADAPTIVE_REFRESH_MARKERS,
             *ramboot.DIRECT_MARKERS, b"dodge: no memory for signature blob", b"GPU recovery completed; submissions resumed",
             ramboot.BATTERY_MARKER, b"dodge: shown ", b"dodge_timing", *ramboot.PERF_MARKERS,
-            b"dodge: native fit v1 ", b"dodge: page lead v1 ", b"dodge: paging v1 ", b"dodge: wire v1 ")))
+            b"dodge: native fit v1 ", b"dodge: page lead v1 ", b"dodge: paging v1 ", b"dodge: wire v1 ",
+            b"dodge: page burst v1 ")))
         args = ("adaptive-display", 16, "--adaptive-refresh", "--direct-display", "--gesture-test",
                 "--gesture-timing", "--gpu-max-mhz", "1100", "--battery-dsp")
         markers = [b"org.hakios.dodge.gestures.plist", b"dodge-front-index-v1", b"dodge-compositor-air-v1",
@@ -568,7 +574,7 @@ class ResidentKernelTests(unittest.TestCase):
         control = self.build(*args, "--no-compositor-air")
         self.assertEqual(control[b"ramdisk"], base[b"ramdisk"])
         self.assertEqual(control[b"cmdline"].replace(b" dodge_air=0 ", b" "), base[b"cmdline"])
-        for trial in ("page-lead", "native-fit", "poster-five", "late-fp16"):
+        for trial in ("page-lead", "page-burst", "native-fit", "poster-five", "late-fp16"):
             for i, flags in enumerate(((), ("--switcher-cache",), ("--clock-pattern",),
                                        ("--clock-pattern", "--switcher-cache"))):
                 opts = ("--motion-profile", "--perf-trial", trial)

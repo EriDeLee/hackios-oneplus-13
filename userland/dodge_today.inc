@@ -1277,6 +1277,7 @@ profile_cover(id manager, SEL cmd, BOOL gesture)
 	if (start) grid_sample("prepare", "cover", start, gesture, 0, 0);
 	if (start && local.pull) report_date(&local, start);
 	if (local.reused) note_once(DateUsed, "Cover date pattern reused");
+	if (local.lunar_hits) note_once(AlternateUsed, "Cover lunar formatter reused");
 }
 
 /* Let the native root folder retain the first two icon grids. Its own

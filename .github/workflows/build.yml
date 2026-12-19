@@ -1,7 +1,10 @@
 name: Build OnePlus 13 · iOS 26.6.2
-run-name: OnePlus 13 · ${{ inputs.targets }} · ${{ github.ref_name }}
+run-name: OnePlus 13 · ${{ inputs.targets || 'kernel-display' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['kernel/patches/dodge-page-lead.patch']
   workflow_dispatch:
     inputs:
       image:
@@ -255,13 +258,17 @@ jobs:
 
   build-dodge-ios:
     name: Build OnePlus 13 · iOS
-    if: inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
-    runs-on: ${{ inputs.image }}
+    if: >-
+      (github.event_name == 'push' && github.event.before == '5ce7a1d0a83f9ee19c3904a901a57b15041bd55c' &&
+      startsWith(github.event.head_commit.message, 'dodge: test larger page refill and resolve the active Home wallpaper')) ||
+      inputs.targets == 'all' || inputs.targets == 'macos-only' || inputs.targets == 'kernel-only' ||
+      inputs.targets == 'kernel-loader' || inputs.targets == 'native-ramboot' || inputs.targets == 'display-audio-only'
+    runs-on: ${{ inputs.image || 'xcode-27' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
+        part: ${{ fromJSON(github.event_name == 'push' && '["kernel","display-audio"]' || inputs.targets == 'display-audio-only' && '["display-audio"]' || (inputs.targets == 'kernel-only' || inputs.targets == 'kernel-loader') && '["kernel"]' || '["kernel","userland-graphics"]') }}
     defaults:
       run:
         shell: bash
@@ -301,7 +308,7 @@ jobs:
 
       - name: Confirm image, Xcode and disk
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || 'xcode-27' }}
         run: |
           mkdir -p dist-out dist-logs
           case "$IMAGE" in
@@ -389,7 +396,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Wi-Fi source archives
-        if: matrix.part == 'kernel' && inputs.wifi
+        if: matrix.part == 'kernel' && (inputs.wifi || github.event_name == 'push')
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
@@ -408,7 +415,7 @@ jobs:
         if: matrix.part == 'kernel'
         working-directory: baseline/hackios-xnu-kernel
         env:
-          WITH_WIFI: ${{ inputs.wifi }}
+          WITH_WIFI: ${{ inputs.wifi || github.event_name == 'push' }}
         run: |
           dist="$GITHUB_WORKSPACE/dist-out"
           unset KDKROOT
@@ -543,6 +550,7 @@ jobs:
             grep -aq "dodge: wire v1 " "$kernel"
             grep -aq "dodge: paging v1 " "$kernel"
             grep -aq "dodge: page lead v1 " "$kernel"
+            grep -aq "dodge: page burst v1 " "$kernel"
             grep -aq "dodge: IFE translation v1 " "$kernel"
             grep -aq "dodge: IFE slots v2 " "$kernel"
             grep -aq "dodge: IFE vacant v2 " "$kernel"
@@ -704,12 +712,14 @@ jobs:
             grep -aq 'dodge: producer v1 ' "dist-out/$display"
             grep -aq 'dodge_perf=15' "dist-out/$display"
             grep -aq 'Switcher Home cache requested' "dist-out/$display"
-            grep -aq '_setupCachesIfNeeded' "dist-out/$display"
+            grep -aq 'snapshotSourceProviderForVariant:' "dist-out/$display"
             grep -aq 'Switcher Home cache skipped: snapshot not ready' "dist-out/$display"
             grep -aq 'dodge: backdrop v1 ' "dist-out/$display"
             grep -aq 'dodge_perf=17' "dist-out/$display"
             for mode in 1 2 3; do grep -aq "dodge_sb=$mode" "dist-out/$display"; done
             grep -aq 'Cover date pattern reused' "dist-out/$display"
+            grep -aq 'Cover lunar formatter reused' "dist-out/$display"
+            grep -aq 'dodge: lunar v1 ' "dist-out/$display"
             grep -aq 'dodge: date v1 ' "dist-out/$display"
             grep -aq 'main loop timing ready' "dist-out/$display"
             grep -aq 'Today batched existing widget scene' "dist-out/$display"
@@ -1037,7 +1047,7 @@ jobs:
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dodge-${{ matrix.part }}-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: ios26-dist.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -1075,7 +1085,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: matrix.part == 'kernel'
         with:
-          name: dodge-offscreen-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-offscreen-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: dodge-offscreen
           if-no-files-found: error
           retention-days: 7
@@ -1084,7 +1094,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: dodge-${{ matrix.part }}-logs-${{ inputs.image }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          name: dodge-${{ matrix.part }}-logs-${{ inputs.image || 'xcode-27' }}-run${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             dist-logs/
             baseline/hackios-xnu-kernel/xnu-deps/build/mesa/patch.log

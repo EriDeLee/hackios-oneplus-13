@@ -85,7 +85,7 @@ PERF_TRIALS = {"foreground": 1, "seven": 2, "poster-room": 3, "ab-probe": 4,
                "ab-load": 5, "ceiling": 6, "placement": 7, "cpu-observe": 8, "draw-slots": 9,
                "ab-floor": 10, "target-bands": 11, "return-window": 12, "idle-big": 13, "native-fit": 14,
                "switcher-cache": 15, "page-lead": 16, "clock-pattern": 17, "poster-five": 18,
-               "late-fp16": 19, "compositor-air": 20}
+               "late-fp16": 19, "compositor-air": 20, "page-burst": 21}
 HAPTIC_MODES = {"identify": 1, "pulse": 2, "ios": 3}
 CAMERA_BURST = {"supplies": 1, "sensor": 2, "link": 3, "packets": 4, "fabric": 5, "map": 6, "frame": 7,
                 "video": 8, "preview": 9}
@@ -164,7 +164,7 @@ def desktop_cmdline(window: int, adaptive: bool, *, rebalance: bool = False,
     if no_compositor_air or ui:
         if (window != EXTENDED_WINDOW or not battery_dsp or not direct_display or not gesture_test or
                 not (gesture_timing or motion_profile) or gpu_mhz != 1100 or haptic or camera_burst or
-                perf_trial not in (None, "native-fit", "page-lead", "poster-five", "late-fp16")):
+                perf_trial not in (None, "native-fit", "page-lead", "page-burst", "poster-five", "late-fp16")):
             raise ValueError("independent UI options require a timed native graphics run without conflicting trials")
     if camera_burst is not None and (camera_burst not in CAMERA_BURST or not battery_dsp or perf_trial or
                                      haptic not in (None, "identify")):
@@ -408,6 +408,8 @@ def encode_xnup_payload(
                 (trial == "native-fit" and b"dodge: native fit v1 " not in kernel) or
                 (trial == "page-lead" and not all(s in kernel for s in
                                                   (b"dodge: page lead v1 ", b"dodge: paging v1 ", b"dodge: wire v1 "))) or
+                (trial == "page-burst" and not all(s in kernel for s in
+                                                   (b"dodge: page burst v1 ", b"dodge: paging v1 ", b"dodge: wire v1 "))) or
                 any(a.partition("=")[0] in incompatible for a in args) or
                 not all(m in kernel for m in PERF_MARKERS)):
             raise ValueError("performance trial needs its matching kernel and isolated timed native RAM profile")
@@ -472,7 +474,7 @@ def encode_xnup_payload(
         if (not usb or window != EXTENDED_WINDOW or not required.issubset(args) or
                 any(a.partition("=")[0] in (*incompatible, "dodge_haptic", "dodge_burst", "cam", "ufs",
                                             "root_apfs") for a in args)
-                or (trials and trials[0] not in {f"dodge_perf={i}" for i in range(14, 21)})):
+                or (trials and trials[0] not in {f"dodge_perf={i}" for i in range(14, 22)})):
             raise ValueError("independent UI options require a timed native graphics run")
         if auto_air and not all(s in helper for s in (b"dodge-front-index-v1", b"dodge-compositor-air-v1")):
             raise ValueError("missing compositor AIR index for automatic replay")

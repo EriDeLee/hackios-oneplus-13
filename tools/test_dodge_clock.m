@@ -15,6 +15,7 @@ static double now = 1;
 static double CACurrentMediaTime(void) { return now; }
 static void panel_add(PanelSlice *p, double start) { p->calls++; p->seconds += now - start; }
 #define install(...) ((void)0)
+#define today_method(...) false
 #include "../userland/dodge_clock.inc"
 
 static unsigned generated;
@@ -39,6 +40,51 @@ pattern(NSString *format, NSLocale *locale)
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 
+static NSDateFormatter *reference;
+static unsigned lunar_native_calls;
+static NSString *
+alternate(id obj, SEL cmd)
+{
+	(void)obj;
+	(void)cmd;
+	lunar_native_calls++;
+	return mismatch ? @"changed" : [reference stringFromDate:[NSDate date]];
+}
+
+static int
+check_alternate(void)
+{
+	NSLocale *locale = [[[NSLocale alloc] initWithLocaleIdentifier:@"zh_CN@calendar=chinese"] autorelease];
+	NSTimeZone *zone = [NSTimeZone defaultTimeZone];
+	reference = [[[NSDateFormatter alloc] init] autorelease];
+	reference.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierChinese];
+	reference.locale = locale;
+	reference.dateStyle = NSDateFormatterMediumStyle;
+	[reference setLocalizedDateFormatFromTemplate:@"UMMMd"];
+	DateProbe p = {.pull = 1};
+	reuse_date = true;
+#define LUNAR() lunar_string(nil, NULL, alternate, locale, zone, date_generation, &p)
+	for (unsigned n = 0; n < 2; n++)
+		CHECK([LUNAR() isEqualToString:[reference stringFromDate:[NSDate date]]]);
+	CHECK(!lunar.confirmed && p.lunar_checks == 2 && !p.lunar_hits);
+	p.pull++;
+	CHECK(LUNAR() && lunar.confirmed && lunar_native_calls == 3);
+	p.pull++;
+	CHECK([LUNAR() isEqualToString:[reference stringFromDate:[NSDate date]]] && p.lunar_hits == 1 && lunar_native_calls == 3);
+	now += 10;
+	CHECK(LUNAR() && !lunar.confirmed && lunar_native_calls == 4);
+	p.pull++;
+	CHECK(LUNAR() && lunar.confirmed && lunar_native_calls == 5);
+	[[NSNotificationCenter defaultCenter] postNotificationName:NSCalendarDayChangedNotification object:nil];
+	CHECK(LUNAR() && !lunar.confirmed && lunar_native_calls == 6);
+	mismatch = true;
+	CHECK([LUNAR() isEqualToString:@"changed"] && lunar_disabled && p.lunar_failures == 1);
+	mismatch = false;
+	CHECK(LUNAR() && lunar_native_calls == 8 && p.lunar_hits == 1);
+#undef LUNAR
+	return 0;
+}
+
 static int
 check(void)
 {
@@ -46,6 +92,10 @@ check(void)
 	(void)date_alternate;
 	(void)report_date;
 	(void)install_date_patterns;
+	CHECK(date_watch_changes());
+	int failure = check_alternate();
+	if (failure) return failure;
+	reuse_date = false;
 	original[DateTemplateLookup] = (IMP)generate;
 	NSLocale *locale = [NSLocale currentLocale];
 	NSString *format = @"EEEEMMMMd";
@@ -100,7 +150,7 @@ main(void)
 	@autoreleasepool {
 		int line = check();
 		if (line) fprintf(stderr, "date pattern check failed at line %d\n", line);
-		else puts("Cover Sheet: native patterns, separate pulls, expiry, invalidation and mismatch passed");
+		else puts("Cover Sheet: native patterns, lunar formatter, separate pulls, expiry, invalidation and mismatch passed");
 		return line;
 	}
 }
