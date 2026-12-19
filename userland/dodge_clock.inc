@@ -22,7 +22,7 @@ static unsigned date_pull, date_generation;
 static bool date_observing, date_disabled;
 
 @protocol DodgeAlternateLabel <NSObject>
-- (NSString *)_lunarCalendarIdentifier;
++ (NSString *)_lunarCalendarIdentifier;
 @end
 @protocol DodgeCalendarLocale <NSObject>
 + (NSLocale *)localeForCalendarID:(NSString *)identifier;
@@ -199,7 +199,7 @@ lunar_string(id obj, SEL cmd, NSString *(*native)(id, SEL), NSLocale *locale,
 }
 
 static id
-date_alternate(id<DodgeAlternateLabel> obj, SEL cmd)
+date_alternate(id obj, SEL cmd)
 {
 	NSString *(*native)(id, SEL) = (NSString *(*)(id, SEL))original[DateAlternate];
 	DateProbe *probe = pthread_main_np() ? date_probe : NULL;
@@ -210,7 +210,8 @@ date_alternate(id<DodgeAlternateLabel> obj, SEL cmd)
 		if (reuse_date && lunar_abi && !lunar_disabled &&
 		    object_getClass(obj) == objc_lookUpClass("SBFLockScreenAlternateDateLabel") && date_watch_changes()) {
 			unsigned generation = __atomic_load_n(&date_generation, __ATOMIC_ACQUIRE);
-			NSString *key = [obj _lunarCalendarIdentifier];
+			Class<DodgeAlternateLabel> label = object_getClass(obj);
+			NSString *key = [label _lunarCalendarIdentifier];
 			if ([key isEqualToString:NSCalendarIdentifierChinese]) {
 				Class<DodgeCalendarLocale> cls = objc_lookUpClass("IntlUtility");
 				NSLocale *locale = [cls localeForCalendarID:key];
@@ -249,7 +250,7 @@ install_date_patterns(void)
 	if (reuse_date && !lunar_abi) {
 		Class label = objc_lookUpClass("SBFLockScreenAlternateDateLabel");
 		Class utility = objc_lookUpClass("IntlUtility");
-		lunar_abi = label && utility && today_method(label, @selector(_lunarCalendarIdentifier), "@16@0:8") &&
+		lunar_abi = label && utility && today_method(object_getClass(label), @selector(_lunarCalendarIdentifier), "@16@0:8") &&
 		    today_method(object_getClass(utility), @selector(localeForCalendarID:), "@24@0:8@16");
 	}
 	if (original[DateTemplateLookup]) return;

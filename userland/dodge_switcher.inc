@@ -25,10 +25,13 @@
 
 @protocol DodgeSnapshotProvider <NSObject>
 - (id<DodgeBakedSource>)snapshotSourceForObserver:(id)reader;
+- (void)setNeedsSourceUpdate;
 @end
 
 @protocol DodgeHomeSnapshot <NSObject>
 - (BOOL)isValid;
+- (NSURL *)snapshotURL;
+- (id)snapshot;
 @end
 
 /* The synchronous lookup reads only effectiveStyle and traitCollection.
@@ -57,6 +60,7 @@ static bool cache_scheduled, cache_inputs_ready;
 static unsigned cache_epoch, primed_epoch;
 static id cache_running; /* Retained only during the synchronous main-thread call. */
 static Ivar home_effect_slot, home_source_slot, effect_source_slot;
+static Ivar effect_current_slot, effect_subscription_slot;
 static unsigned cache_records, cache_depth;
 static struct cache_call {
 	uint64_t render;
@@ -215,9 +219,10 @@ prime_switcher_cache(unsigned generation, unsigned visibility)
 	if (!provider || object_getClass(provider) != objc_lookUpClass("PBUICachedSnapshotEffectProvider"))
 		return "Switcher Home cache skipped: provider";
 	id<DodgeHomeSnapshot> image = object_getIvar(owner, home_source_slot);
-	if (!image || object_getClass(image) != objc_lookUpClass("PBUIURLBackedSnapshotSource") ||
-	    object_getIvar(provider, effect_source_slot) != image || ![image isValid])
-		return "Switcher Home cache skipped: snapshot not ready";
+	if (!image || object_getClass(image) != objc_lookUpClass("PBUIURLBackedSnapshotSource"))
+		return "Switcher Home cache skipped: no file source";
+	if (object_getIvar(provider, effect_source_slot) != image)
+		return "Switcher Home cache skipped: source changed";
 	uint32_t free_pages = 0;
 	size_t n = sizeof(free_pages);
 	if (sysctlbyname("kern.memorystatus_available_pages", &free_pages, &n, NULL, 0) ||
@@ -225,6 +230,29 @@ prime_switcher_cache(unsigned generation, unsigned visibility)
 		return "Switcher Home cache skipped: memory";
 	if ([NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious)
 		return "Switcher Home cache skipped: thermal";
+	/* The URL source's isValid checks only its decoded image. On a cold
+	 * start read the existing local snapshot through PaperBoard. Never
+	 * request a capture or supply our own pixels. */
+	if (![image isValid]) {
+		NSURL *url = [image snapshotURL];
+		if (!url.isFileURL || ![url checkResourceIsReachableAndReturnError:NULL])
+			return "Switcher Home cache skipped: no local snapshot";
+		if (![image snapshot] || ![image isValid]) return "Switcher Home cache skipped: snapshot not ready";
+	}
+	if (epoch != __atomic_load_n(&cache_epoch, __ATOMIC_ACQUIRE) || [wrapper rootObject] != owner ||
+	    [poster activeVariant] != 1 || object_getIvar(owner, home_effect_slot) != provider ||
+	    object_getIvar(owner, home_source_slot) != image || object_getIvar(provider, effect_source_slot) != image ||
+	    generation != home_generation || visibility != visibility_generation)
+		return "Switcher Home cache skipped: changed during decode";
+	/* Before its first subscriber the effect provider may still lack a
+	 * baked source. Refresh it once through the native path. Do not touch
+	 * an active subscription, replace the source or attach a replica. */
+	if (!object_getIvar(provider, effect_current_slot) && !object_getIvar(provider, effect_subscription_slot))
+		[provider setNeedsSourceUpdate];
+	id<DodgeBakedSource> current = object_getIvar(provider, effect_current_slot);
+	if (!current || object_getClass(current) != objc_lookUpClass("PBUIBakedEffectSnapshotSource") ||
+	    ![image isValid] || ![current snapshot] || [current snapshot] != [image snapshot])
+		return "Switcher Home cache skipped: source not current";
 	if (epoch != __atomic_load_n(&cache_epoch, __ATOMIC_ACQUIRE) || [wrapper rootObject] != owner ||
 	    [poster activeVariant] != 1 || object_getIvar(owner, home_effect_slot) != provider ||
 	    generation != home_generation || visibility != visibility_generation)
@@ -262,7 +290,8 @@ schedule_switcher_cache(void)
 	if (cache_scheduled) return;
 	cache_scheduled = true;
 	unsigned generation = home_generation, visibility = visibility_generation;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+	/* R209: the Home wrapper was present but had no root at one second. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		[[NSRunLoop mainRunLoop] performInModes:@[NSDefaultRunLoopMode] block:^{
 			@autoreleasepool {
 				const char *reason = prime_switcher_cache(generation, visibility);
@@ -291,11 +320,16 @@ install_switcher_cache(void)
 		    today_method(parent, @selector(activeVariant), "q16@0:8") &&
 		    today_method(parent, @selector(snapshotSourceProviderForVariant:), "@24@0:8q16") &&
 		    today_method(wrapper, @selector(rootObject), "@16@0:8") &&
+		    today_method(cache, @selector(setNeedsSourceUpdate), "v16@0:8") &&
+		    today_method(source, @selector(snapshotURL), "@16@0:8") &&
+		    today_method(source, @selector(snapshot), "@16@0:8") &&
 		    today_method(source, @selector(isValid), "B16@0:8")) {
 			home_effect_slot = home_object_slot(variant, "_snapshotProvider", "@\"PBUICachedSnapshotEffectProvider\"");
 			home_source_slot = home_object_slot(variant, "_snapshotSource", "@\"PBUIURLBackedSnapshotSource\"");
 			effect_source_slot = home_object_slot(cache, "_snapshotProvider", "@\"<PBUIPosterReplicaSnapshotProviding>\"");
-			if (home_effect_slot && home_source_slot && effect_source_slot) {
+			effect_current_slot = home_object_slot(cache, "_currentSource", "@\"PBUIBakedEffectSnapshotSource\"");
+			effect_subscription_slot = home_object_slot(cache, "_snapshotSubscription", "@\"<BSInvalidatable>\"");
+			if (home_effect_slot && home_source_slot && effect_source_slot && effect_current_slot && effect_subscription_slot) {
 				install(SnapshotInvalidate, "PBUICachedSnapshotEffectProvider", false,
 				    "invalidate", "v16@0:8", (IMP)snapshot_invalidated);
 				install(HomePosterLoaded, "PBUIPosterViewController", false,
