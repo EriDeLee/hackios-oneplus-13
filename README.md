@@ -10,10 +10,12 @@ buffer and shutdown checks. The images were dark. App switcher haptics
 worked intermittently. Continuous capture, camera preview, Internet
 access and Bluetooth headphone playback still need device verification.
 
-In [three matched device runs](docs/device-2026-12-16.zh-CN.md), reusing
+In a [timing-only comparison on PJZ110](docs/a830-performance-plan.zh-CN.md#r190-至-r214-真机复测),
 verified compositor functions cut the first Control Center release gap
-from 480 ms to about 16.5 ms twice. App Library scrolling was slower in
-both trials. The optimization remains opt-in.
+from 414.83 to 8.34 ms. Indexed #142 helpers now enable replay by default
+on the timed native profile. First response and sustained delivery still
+miss the target: R214 averaged 114.95 FPS on a 40-second drag, with a
+42.23 FPS 1% low and 109 presentations in the worst rolling second.
 
 ## Build names and outputs
 
@@ -624,10 +626,10 @@ inside the request. Only a weak image identity match for the same provider
 and style is reported as `same_image_as_warmup`.
 
 The [offline trials](docs/offline-2026-12-16.zh-CN.md) use one
-`--perf-trial` at a time: `switcher-cache` requests the native Home
-wallpaper effect at idle, `page-lead` starts free-page replenishment
-earlier, and `native-fit` rounds eligible near-full-screen allocations.
-`clock-pattern` reuses a confirmed date format during notification pulls.
+`--perf-trial` at a time. `page-lead` starts free-page replenishment at
+64 MiB and targets 80 MiB. `page-burst` requires the #144 kernel marker
+and tests 128/160 MiB. Both preserve the normal privileged reserve and
+throttle limit. `native-fit` rounds eligible near-full-screen allocations.
 `poster-five` tries a shorter inverse-angle polynomial only in the dynamic
 wallpaper process. `late-fp16` postpones backing large private half-float
 targets until the compositor needs their pixels or binds them physically.
@@ -637,7 +639,18 @@ links slow texture creation to nested allocation requests by thread and
 timestamp. Compare each trial against the same timed native profile.
 Use `--motion-profile` separately for diagnosis. In `dispatch_profile.py`,
 `notice_pulls` and `control_pulls` show the synchronous setup and its
-nested timings. An absent `date` record is not a cache hit.
+nested timings. An absent `date` record leaves reuse unknown.
+
+Independent SpringBoard options can be combined with `page-lead`,
+`page-burst`, `native-fit`, `poster-five` or `late-fp16` on a matching
+helper. They are off by default. `--switcher-cache` asks PaperBoard for
+the native Home effect at idle. `--clock-pattern` checks system results
+on two different pulls before reusing date formats; #145 also checks the
+Chinese lunar formatter. It formats the current date on every call.
+`--control-header` requires the #146 display capability and prepares one
+unattached status bar for the first portrait opening. Use the control
+without that flag on the same image. The original `--perf-trial
+switcher-cache` and `--perf-trial clock-pattern` remain standalone options.
 
 With the full GPU profile, `dodge: roles` records up to four imported
 surfaces per merged submission. The [motion report](tools/motion_profile.py)
@@ -1497,7 +1510,7 @@ The first Today View activation took 28.79 ms. A separate 149.01 ms
 gap at 3.09 s included 129.49 ms before the next swap. Five samples
 during that gap showed SpringBoard waiting in QuartzCore.
 
-#### Compositor function trial
+#### Compositor function replay
 
 The first Control Center pull can stall across release. In
 `motion_profile.py`, see `pull_end.across_lift` and the second pull's
@@ -1506,8 +1519,9 @@ part before the next display request. The last three compositor command
 sizes are context ending at the confirmed source fence. `paired_motion.py`
 keeps the first, second and remaining openings separate in `pull_order`.
 
-1. Use [graphics #141](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49717075195)
-   for both recording and replay. In #140 the completed record lost its
+1. Use the same graphics build for recording and replay, for example
+   [#142](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/50481803927).
+   In #140 the completed record lost its
    identifier, so the host rejects those logs. For a separate diagnostic
    run, enable `--profile-gpu-passes` in the
    helper and `--motion-profile` at boot. Include the first two openings.
@@ -1520,10 +1534,13 @@ keeps the first, second and remaining openings separate in `pull_order`.
    `--gesture-test`. Only successful calls lasting at least 1 ms after
    the first down and matching a complete recording qualify. The helper
    stores up to 128 mappings to at most 1 MiB of existing shader bodies.
-3. Use the same helper for a control and `--perf-trial compositor-air`.
-   Only the trial publishes the lookup table, after verifying the seed,
-   pipeline keys, stages, sizes and digests. The requested function name
-   must match too. Check the ready and hit counts before comparing stalls.
+3. For #142, compare the same indexed helper with and without
+   `--no-compositor-air`. The helper must contain both compatible Metal
+   entry points. The runtime checks the seed, pipeline keys, stages,
+   sizes, digests and function names before publishing the complete
+   table. Check the ready and hit counts before comparing stalls. On
+   [#141](https://github.com/EriDeLee/hackios-oneplus-13/actions/runs/49717075195),
+   use `--perf-trial compositor-air` for replay and omit it for the control.
 
 #### Adreno shader cache
 
