@@ -19,6 +19,10 @@
 - (id<DodgeBakedSource>)snapshotSourceForObserver:(id)reader;
 @end
 
+@protocol DodgeHomeSnapshot <NSObject>
+- (BOOL)isValid;
+@end
+
 /* The synchronous lookup reads only effectiveStyle and traitCollection.
  * It is distinct from registerSnapshotSourceObserver:. */
 @interface DodgeSwitcherRequest : NSObject <DodgeStyleReader> {
@@ -43,19 +47,19 @@ typedef id (*DodgeSourceLookup)(id, SEL, id);
 static NSMapTable *home_providers;
 static NSHashTable *primed_pixels;
 static bool cache_scheduled, cache_running, cache_inputs_ready, cache_detached;
+static Ivar home_effect_slot, home_source_slot, effect_source_slot;
 static unsigned cache_records, cache_depth;
 static struct cache_call {
 	uint64_t render;
 	unsigned draws, depth;
 } *cache_call;
 
-static id
-home_provider(id<DodgeHomePoster> controller, SEL cmd)
+static void
+remember_home_provider(id<DodgeHomePoster> controller, id provider)
 {
-	id provider = ((id (*)(id, SEL))original[HomeProvider])(controller, cmd);
 	if (![NSThread isMainThread] || object_getClass(controller) != objc_lookUpClass("PBUIPosterHomeViewController") ||
 	    __atomic_load_n(&cache_detached, __ATOMIC_ACQUIRE))
-		return provider;
+		return;
 	id prior = [home_providers objectForKey:controller];
 	if (prior && prior != provider) [primed_pixels removeAllObjects];
 	if (provider && object_getClass(provider) == objc_lookUpClass("PBUICachedSnapshotEffectProvider") &&
@@ -63,7 +67,37 @@ home_provider(id<DodgeHomePoster> controller, SEL cmd)
 		if (!home_providers) home_providers = [[NSMapTable weakToWeakObjectsMapTable] retain];
 		if (prior != provider) [home_providers setObject:provider forKey:controller];
 	} else [home_providers removeObjectForKey:controller];
+}
+
+static id
+home_provider(id<DodgeHomePoster> controller, SEL cmd)
+{
+	id provider = ((id (*)(id, SEL))original[HomeProvider])(controller, cmd);
+	remember_home_provider(controller, provider);
 	return provider;
+}
+
+/* 23G90 installs or refreshes the effect provider during cache setup.
+ * Its public getter can initiate a snapshot, so only observe the two
+ * objects the original method already connected. Never use fixed offsets. */
+static void
+home_cache_setup(id controller, SEL cmd)
+{
+	((TodayAction)original[HomeCacheSetup])(controller, cmd);
+	if (![NSThread isMainThread] || object_getClass(controller) != objc_lookUpClass("PBUIPosterHomeViewController"))
+		return;
+	remember_home_provider(controller, object_getIvar(controller, home_effect_slot));
+}
+
+static Ivar
+home_object_slot(Class cls, const char *name, const char *encoding)
+{
+	if (!cls) return NULL;
+	Ivar field = class_getInstanceVariable(cls, name);
+	const char *type = field ? ivar_getTypeEncoding(field) : NULL;
+	if (!type || strcmp(type, encoding)) return NULL;
+	size_t off = (size_t)ivar_getOffset(field), size = class_getInstanceSize(cls);
+	return off >= sizeof(id) && !(off % sizeof(id)) && off < size && size - off >= sizeof(id) ? field : NULL;
 }
 
 static void
@@ -184,11 +218,18 @@ prime_switcher_cache(unsigned generation, unsigned visibility)
 	/* The native getter may initiate a snapshot. Do not call it for
 	 * validation or warming; only accept its previously observed result. */
 	id<DodgeHomePoster> owner = [[home_providers keyEnumerator] nextObject];
-	if (!owner || home_providers.count != 1 || [owner reflectsLock] || [owner variant] != 1)
-		return "Switcher Home cache skipped: poster";
+	if (!owner) return "Switcher Home cache skipped: no Home provider";
+	if (home_providers.count != 1) return "Switcher Home cache skipped: multiple providers";
+	if ([owner reflectsLock] || [owner variant] != 1) return "Switcher Home cache skipped: poster variant";
 	id<DodgeSnapshotProvider> provider = [home_providers objectForKey:owner];
 	if (!provider || object_getClass(provider) != objc_lookUpClass("PBUICachedSnapshotEffectProvider"))
 		return "Switcher Home cache skipped: provider";
+	if (original[HomeCacheSetup]) {
+		id<DodgeHomeSnapshot> image = object_getIvar(owner, home_source_slot);
+		if (!image || object_getClass(image) != objc_lookUpClass("PBUIURLBackedSnapshotSource") ||
+		    object_getIvar(owner, home_effect_slot) != provider || object_getIvar(provider, effect_source_slot) != image ||
+		    ![image isValid]) return "Switcher Home cache skipped: snapshot not ready";
+	}
 	uint32_t free_pages = 0;
 	size_t n = sizeof(free_pages);
 	if (sysctlbyname("kern.memorystatus_available_pages", &free_pages, &n, NULL, 0) ||
@@ -249,6 +290,17 @@ install_switcher_cache(void)
 				install(HomeProvider, "PBUIPosterVariantViewController", false,
 				    "snapshotSourceProvider", "@16@0:8", (IMP)home_provider);
 			cache_inputs_ready = original[HomeProvider] != NULL;
+			Class variant = objc_lookUpClass("PBUIPosterVariantViewController");
+			Class source = objc_lookUpClass("PBUIURLBackedSnapshotSource");
+			if (cache_inputs_ready && variant && class_getSuperclass(home) == variant && source &&
+			    today_method(source, @selector(isValid), "B16@0:8")) {
+				home_effect_slot = home_object_slot(variant, "_snapshotProvider", "@\"PBUICachedSnapshotEffectProvider\"");
+				home_source_slot = home_object_slot(variant, "_snapshotSource", "@\"PBUIURLBackedSnapshotSource\"");
+				effect_source_slot = home_object_slot(cache, "_snapshotProvider", "@\"<PBUIPosterReplicaSnapshotProviding>\"");
+				if (home_effect_slot && home_source_slot && effect_source_slot)
+					install(HomeCacheSetup, "PBUIPosterVariantViewController", false,
+					    "_setupCachesIfNeeded", "v16@0:8", (IMP)home_cache_setup);
+			}
 		}
 	}
 	if (!profile_grids ||

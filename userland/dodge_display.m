@@ -62,7 +62,7 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ProfileClockLayout, ProfileClockFrames, ProfileClockAdaptive, ProfileClockCompact,
     ProfileClockSubtitle, ProfileClockWidth, ProfileClockMax, ProfileClockAlpha, ProfileClockRect,
     ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady,
-    HomeProvider, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped,
+    HomeProvider, HomeCacheSetup, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped,
     DateSubtitle, DateAlternate, DateTemplateLookup, DateUsed, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
