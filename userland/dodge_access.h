@@ -1,4 +1,5 @@
-/* Observation only. A row describes one generation of private texture
+/* Observation only. Framebuffer-fetch counters are diagnostic as well.
+ * A row describes one generation of private texture
  * storage between explicit AIR flushes. No references, waits or commands.
  * As in NativeMetal's access summaries, combine reads and writes of the
  * same root before comparing them with an earlier operation. Counts are
