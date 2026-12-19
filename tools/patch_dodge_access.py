@@ -79,7 +79,7 @@ fail:""")
        if (plan && render->finfo.fbfetch_targets) {
           for (unsigned i = 0; i < draw->color_count; i++)
              if (render->finfo.fbfetch_targets & (1u << i))
-                dodge_fetch_mark(plan, draw->color[i], draw->color_count == 1,
+                dodge_fetch_mark(plan, draw->color[i]->dodge_generation, draw->color_count == 1,
                                  render->shape.sample_count == 1);
        }
        dodge_end(plan);
