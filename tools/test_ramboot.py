@@ -549,6 +549,46 @@ class ResidentKernelTests(unittest.TestCase):
         diagnostic = self.build(*args, "--motion-profile", "--perf-trial", "compositor-air")[b"cmdline"]
         self.assertEqual(diagnostic.replace(b" dodge_perf=20 ", b" dodge_perf=4 "), diag)
 
+    def test_default_compositor_replay_and_independent_ui_options(self):
+        self.kernel.write_bytes(b"\0".join((
+            ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, ramboot.EXTENDED_MARKER,
+            ramboot.DOUBLE_BUFFER_MARKER, ramboot.FRAME_SOURCE_MARKER, *ramboot.ADAPTIVE_REFRESH_MARKERS,
+            *ramboot.DIRECT_MARKERS, b"dodge: no memory for signature blob", b"GPU recovery completed; submissions resumed",
+            ramboot.BATTERY_MARKER, b"dodge: shown ", b"dodge_timing", *ramboot.PERF_MARKERS,
+            b"dodge: native fit v1 ", b"dodge: page lead v1 ", b"dodge: paging v1 ", b"dodge: wire v1 ")))
+        args = ("adaptive-display", 16, "--adaptive-refresh", "--direct-display", "--gesture-test",
+                "--gesture-timing", "--gpu-max-mhz", "1100", "--battery-dsp")
+        markers = [b"org.hakios.dodge.gestures.plist", b"dodge-front-index-v1", b"dodge-compositor-air-v1",
+                   b"dodge-front-auto-v1", b"dodge-sb-options-v1", b"dodge-switcher-cache-v1",
+                   b"dodge-clock-pattern-v1", b"dodge-late-fp16-v1", b"dodge-poster-five-v1"]
+        self.root.write_bytes(b"\0".join(markers))
+        base = self.build(*args)
+        self.assertNotIn(b"dodge_perf=", base[b"cmdline"])
+        self.assertNotIn(b"dodge_air=", base[b"cmdline"])
+        control = self.build(*args, "--no-compositor-air")
+        self.assertEqual(control[b"ramdisk"], base[b"ramdisk"])
+        self.assertEqual(control[b"cmdline"].replace(b" dodge_air=0 ", b" "), base[b"cmdline"])
+        for trial in ("page-lead", "native-fit", "poster-five", "late-fp16"):
+            for i, flags in enumerate(((), ("--switcher-cache",), ("--clock-pattern",),
+                                       ("--clock-pattern", "--switcher-cache"))):
+                opts = ("--motion-profile", "--perf-trial", trial)
+                line = self.build(*args, *opts, *flags)[b"cmdline"]
+                self.assertIn(b"gpu_tl=1 gpu_log=1", line)
+                self.assertIn(f"dodge_perf={ramboot.PERF_TRIALS[trial]} ".encode(), line)
+                self.assertEqual(b"dodge_sb=" in line, bool(i))
+                if i:
+                    self.assertIn(f"dodge_sb={i} ".encode(), line)
+        for bad in ("dodge_sb=0", "dodge_sb=4", "dodge_sb=03", "dodge_air=1", "dodge_air=0 dodge_perf=20",
+                    "dodge_perf=8", "dodge_burst=7", "dodge_haptic=3", "dodge_sb=3 dodge_perf=17",
+                    "dodge_air=0 dodge_air=0", "dodge_sb=1 dodge_sb=2", "adreno8_preempt=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ramboot.encode_xnup_payload(self.kernel, self.root, base[b"cmdline"][:-1].decode() + " " + bad,
+                                            memsize_hex="400000000")
+        for missing in markers[1:7]:
+            self.root.write_bytes(b"\0".join(m for m in markers if m != missing))
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                self.build(*args, "--switcher-cache", "--clock-pattern", "--no-compositor-air")
+
     def test_legacy_cli_matches_new_payload_and_rejects_ambiguous_settings(self):
         self.kernel.write_bytes(b"\0".join((
             ramboot.ADAPTIVE_MARKER, ramboot.KMEM_MARKER, b"dodge: no memory for signature blob",

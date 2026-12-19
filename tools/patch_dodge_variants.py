@@ -77,9 +77,13 @@ dodge_front_open(const uint8_t *bytes, size_t size)
 	char args[1024] = {0};
 	size_t n = sizeof(args);
 	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) || !n || n > sizeof(args) || args[n - 1] ||
-	    !dodge_has_flag(args, "dodge_perf=20") || !dodge_has_flag(args, "dodge_direct=1") ||
+	    !dodge_has_flag(args, "dodge_direct=1") || dodge_has_flag(args, "dodge_air=0") ||
 	    !dodge_has_flag(args, "dodge_gestures=1") || !dodge_has_flag(args, "dodge_timing=1") ||
 	    !dodge_has_flag(args, "dodge_ui_scale=4") || !dodge_has_flag(args, "batt_dsp=4")) return NULL;
+	/* Only a helper packaged with both new Metal entry points and a
+	 * validated index opts in. Older helpers still require trial 20. */
+	if (!dodge_has_flag(args, "dodge_perf=20") &&
+	    access("/annibale/share/dodge-front-auto-v1", F_OK) != 0) return NULL;
 	@autoreleasepool {
 		NSData *index = [NSData dataWithContentsOfFile:@DODGE_FRONT_PATH options:0 error:NULL];
 		struct dodge_front_build *b = dodge_front_parse(index, bytes, size);

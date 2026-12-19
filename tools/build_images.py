@@ -1865,6 +1865,8 @@ def build_helper_vtree(
             v_put_bytes(root, "share/dodge-switcher-cache-v1", b"1\n", mode=0o444)
         if all(s in display for s in (b"dodge_perf=17\0", b"Cover date pattern reused", b"dodge: date v1 ")):
             v_put_bytes(root, "share/dodge-clock-pattern-v1", b"1\n", mode=0o444)
+        if all(s in display for s in (b"dodge_sb=1\0", b"dodge_sb=2\0", b"dodge_sb=3\0")):
+            v_put_bytes(root, "share/dodge-sb-options-v1", b"1\n", mode=0o444)
     if gesture_test:
         if b"dodge: AIR poster five v1" in air:
             v_put_bytes(root, "share/dodge-poster-five-v1", b"1\n", mode=0o444)
@@ -1935,6 +1937,10 @@ def build_helper_vtree(
             index = compositor_air.build_index(seeds["backboardd"][0], compositor_air_logs)
             v_put_bytes(root, "share/dodge-compositor-air-v1", index, mode=0o444)
             v_put_bytes(root, "share/dodge-front-index-v1", b"1\n", mode=0o444)
+            if all(b"/annibale/share/dodge-front-auto-v1\0" in client and b"dodge_air=0\0" in client
+                   for client in clients):
+                v_put_bytes(root, "share/dodge-front-auto-v1", b"1\n", mode=0o444)
+                print("[helper] verified compositor replay on by default", flush=True)
             print(f"[helper] matched {struct.unpack_from('<I', index, 12)[0]} compositor functions", flush=True)
         if ir3_seed:
             if (ir3_seed.stat().st_size > ir3_cache.MAX_BYTES or

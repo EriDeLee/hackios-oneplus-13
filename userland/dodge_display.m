@@ -299,11 +299,12 @@ dodge_display_start(void)
 	springboard = !strcmp(name, "SpringBoard");
 	bool timed = display_arg(args, "dodge_timing=1") && display_arg(args, "dodge_gestures=1");
 	profile_grids = springboard && timed && display_arg(args, "xfm_log=1");
-	/* Userland-only A/B. The plain timed group has no PaperBoard hooks. */
-	warm_switcher = springboard && timed && display_arg(args, "dodge_perf=15") &&
-	    display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
-	reuse_date = springboard && timed && display_arg(args, "dodge_perf=17") &&
-	    display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
+	/* Keep the old single trials. A separate option lets a measured
+	 * SpringBoard configuration stay fixed across a VM or GPU comparison. */
+	bool enabled = springboard && timed && display_arg(args, "dodge_direct=1") && display_arg(args, "batt_dsp=4");
+	bool both = enabled && display_arg(args, "dodge_sb=3");
+	warm_switcher = enabled && (both || display_arg(args, "dodge_sb=1") || display_arg(args, "dodge_perf=15"));
+	reuse_date = enabled && (both || display_arg(args, "dodge_sb=2") || display_arg(args, "dodge_perf=17"));
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
 	if ((springboard || preferences) && timed && display_arg(args, "xfm_log=1") &&
