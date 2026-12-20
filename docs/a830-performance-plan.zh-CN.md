@@ -88,6 +88,8 @@ R225 用 G148 训练并成功封存了 701 项 IR3 cache：`dodge.ir3` 为 1,360
 
 这批真实绘制没有出现 iDroid 修复针对的单颜色、单采样、首次 `LOAD` 或 `CLEAR` 后首读。当前链路保留原有 framebuffer 绑定、清除和同步行为，暂不移植 iDroid 的 subpass / barrier 修复。`same_op` 和 `after_write` 仅作为观察结果，不能单独证明存在像素错误或同步故障；R226 同时没有 GPU fault、恢复事件、渲染管线错误或系统崩溃。
 
+R229 用同一 G148 cache 做 timed 全动作对照。它包含诊断库，结果用于定位停顿，不能替代最终生产基线：控制中心 **73.03 FPS / 17.26 1% Low**，通知中心 **63.87 / 17.25**；设置启动最长间隔 **355.886 ms**，资源库滑入 **97.01 FPS、314.637 ms**。长停顿仍集中在提交、主线程和资源准备阶段。
+
 复算用 [`gesture_timing.py`](../tools/gesture_timing.py)、[`motion_profile.py`](../tools/motion_profile.py) 和 [`dispatch_profile.py`](../tools/dispatch_profile.py)。按同一启动的完整送屏批次合并重叠快照。GPU 频率计数只取停止请求前的日志，停机回放的旧计数会造成倒序。面板短测为序号 1、2，设置为 3，第二页和资源库为 9、10。资源库统一观察到松手后 350 ms。
 
 ## 专用指令与壁纸编译
