@@ -72,7 +72,21 @@ iDroid 的 `metal2vulkan` 记录了 Adreno 830 在 framebuffer fetch 上的一�
 - AIR access 记录有完整的读写配对，`next_read=0`，但没有记录 framebuffer fetch 的单颜色、首次 LOAD、CLEAR 后首读等字段；
 - 因此现阶段只采纳 iDroid 的问题模型，暂不改变 framebuffer 绑定、清除、同步或 subpass 行为。
 
-已加入只读诊断 `dodge: AIR fetch v1`，统计单颜色/单采样 framebuffer fetch 的首次 LOAD、CLEAR 后读取、同一绘制内读写和写后读取。主机 C 测试、138 个 Python 测试均通过。显示构建仍需手动 Actions 编译后才能在 PJZ110 上取得这些新字段；拿到真机证据后再决定是否做最小屏障修复。
+已加入只读诊断 `dodge: AIR fetch v1`，统计单颜色/单采样 framebuffer fetch 的首次 LOAD、CLEAR 后读取、同一绘制内读写和写后读取。主机 C 测试、138 个 Python 测试均通过。
+
+R225 用 G148 训练并成功封存了 701 项 IR3 cache：`dodge.ir3` 为 1,360,593 字节，SHA-256 为 `8915f17801daf2a5850a4c830a0f3ac5e63ba1408254109c157c71d42e1c1b37`。R226 使用同一 cache、内核 #144、显示 #146 和 G148，安全返回 RR A。真实日志去重后有 11 个 fetch 组、364 次 framebuffer fetch：
+
+| 字段 | 总数 |
+|---|---:|
+| `single_color` | 0 |
+| `single_sample` | 0 |
+| `first_load` | 0 |
+| `after_clear` | 0 |
+| `same_op` | 33 |
+| `after_write` | 364 |
+| `incomplete` | 0 |
+
+这批真实绘制没有出现 iDroid 修复针对的单颜色、单采样、首次 `LOAD` 或 `CLEAR` 后首读。当前链路保留原有 framebuffer 绑定、清除和同步行为，暂不移植 iDroid 的 subpass / barrier 修复。`same_op` 和 `after_write` 仅作为观察结果，不能单独证明存在像素错误或同步故障；R226 同时没有 GPU fault、恢复事件、渲染管线错误或系统崩溃。
 
 复算用 [`gesture_timing.py`](../tools/gesture_timing.py)、[`motion_profile.py`](../tools/motion_profile.py) 和 [`dispatch_profile.py`](../tools/dispatch_profile.py)。按同一启动的完整送屏批次合并重叠快照。GPU 频率计数只取停止请求前的日志，停机回放的旧计数会造成倒序。面板短测为序号 1、2，设置为 3，第二页和资源库为 9、10。资源库统一观察到松手后 350 ms。
 
