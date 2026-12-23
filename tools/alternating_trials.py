@@ -55,7 +55,7 @@ def _metrics(row):
     for name in ("contact_fps", "low_1_fps", "low_0_1_fps", "worst_second_fps", "worst_input_late_ms",
                  "max_edge_wait_ms", "max_first_completion_ms", "release_350_max_us", "across_lift_max_us",
                  "move_fps", "move_low_1_fps", "first_completion_us", "first_after_up_us", "input_late_us",
-                 "first_new_submit_us", "first_new_completion_us",
+                 "first_new_submit_us", "first_new_completion_us", "lift_new_submit_us", "lift_new_completion_us",
                  "move_max_us", "hold_max_us", "across_stop_us", "across_lift_us", "release_max_us"):
         if row.get(name) is not None:
             yield name, row[name]

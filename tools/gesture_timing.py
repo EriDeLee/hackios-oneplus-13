@@ -313,25 +313,32 @@ def first_stages(lines, touches):
         }
 
 
-def first_new_swap(lines, touch):
-    """First completion requested since down. A missing stage breaks the proof, even for fast frames."""
+def first_new_swap(lines, touch, *, lift=None):
+    """First completion requested since down or lift. Missing intermediate stages break the proof."""
     result = {"first_in_flight": None, "first_new_submit_us": None, "first_new_completion_us": None}
-    if not touch.frames:
+    edge = touch.down if lift is None else lift
+    if not touch.down <= edge <= touch.up:
+        raise ValueError("edge outside observed span")
+    # The frame exactly at lift is counted as a contact frame, never twice.
+    frames = touch.frames if lift is None else touch.frames[bisect_right(touch.frames, lift):]
+    if not frames:
         return result
-    stages = {row[6]: row for row in _stage_records(lines, set(touch.frames))}
+    stages = {row[6]: row for row in _stage_records(lines, set(frames))}
     previous = None
-    for end in touch.frames:
+    for end in frames:
         if end not in stages:
             break
         _, prev, submitted, *_ = stages[end]
         if previous is None:
-            if prev >= touch.down:
-                raise ValueError("missing earlier completion after down")
-            result["first_in_flight"] = submitted < touch.down
+            if prev > edge or (lift is None and prev == edge):
+                raise ValueError("missing earlier completion after edge")
+            if lift is not None and touch.frames[0] <= edge and prev != touch.frames[bisect_right(touch.frames, edge)-1]:
+                raise ValueError("wrong last completion before lift")
+            result["first_in_flight"] = submitted < edge
         elif prev != previous:
             raise ValueError("nonconsecutive transfer in first-swap chain")
-        if submitted >= touch.down:
-            result.update(first_new_submit_us=submitted-touch.down, first_new_completion_us=end-touch.down)
+        if submitted >= edge:
+            result.update(first_new_submit_us=submitted-edge, first_new_completion_us=end-edge)
             break
         previous = end
     return result

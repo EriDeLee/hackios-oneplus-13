@@ -155,6 +155,9 @@ def measure(folder, e):
             item["window_after_up_us"] = window
             spans = [gt.Touch(touch.down, touch.up+window, touch.frames+post)]
             item.update(gt.first_new_swap(logs, spans[0]))
+            if name in ("action-settings", "action-resume"):
+                since_lift = gt.first_new_swap(logs, spans[0], lift=touch.up)
+                item.update({"lift_" + k.removeprefix("first_"): v for k, v in since_lift.items()})
         elif name in gt.SCENES:
             touches = gt.capture(logs, seq, name)
             spans = touches

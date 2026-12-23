@@ -434,6 +434,32 @@ def preparation_phases(items, touch, stop):
     return result
 
 
+def tap_release(lines, span, lift, samples, cpu, trace, gaps, recordings):
+    """Bracket the delay to a *new* swap request. Overlapping producer and GPU views are not additive."""
+    result = timing.first_new_swap(lines, span, lift=lift)
+    delay = result["first_new_submit_us"]
+    if not delay:
+        return result
+    end = lift + delay
+    region = timing.Touch(lift, end, ())
+    result["sampled_main_turns"] = sampled_turns(samples, region)
+    result["springboard_thread_windows"] = thread_windows(cpu, region)
+    result["compositor"] = commit_window(gaps, lift, end)
+    result["functions"] = function_overlap(recordings, lift, end)
+    if trace.jobs and trace.clock["mode"] == "bracketed":
+        result["wall_us"] = dict(partition(trace, lift, end))
+        # Q timestamps are host-side observations, not GPU start times.
+        # A job queued here can finish after the swap request. Its clipped
+        # execution time is part of wall_us, never an additional delay.
+        result["queue_reports"] = [
+            {"client": job.client, "from_lift_us": job.queued-lift,
+             "words": trace.words[job.fence],
+             "busy_in_window_us": max(0, min(end, job.end)-max(lift, job.start))}
+            for job in trace.jobs if lift <= job.queued < end
+        ]
+    return result
+
+
 def motion(lines, sequence, scene, post_us=None):
     """The requested action is a label, never evidence of the page reached."""
     if post_us is None:
@@ -483,6 +509,8 @@ def motion(lines, sequence, scene, post_us=None):
             edge = commit_window(gaps, touch.down, touch.down + first[i]["before_swap_us"])
             if edge:
                 entry["before_first_swap"] = edge
+        if scene in ("action-settings", "action-resume"):
+            entry["tap_release"] = tap_release(lines, span, touch.up, samples, cpu, trace, gaps, recordings)
         if stop is not None:
             entry["hold"] = segment(stop, touch.up, touch.frames[len(moving):],
                                     moving[-1] if moving else None, rows, trace)

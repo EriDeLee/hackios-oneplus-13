@@ -111,3 +111,26 @@ class CompositorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_index(self.seed, [self.log], paired_logs=[second])
         self.assertEqual(self.index(self.lines[:-1]), primary)
+
+    def test_pair_rejects_conflicting_unresolved_key_and_combined_overflow(self):
+        second = self.log.with_name("other-boot")
+        self.index(self.lines)
+        other = ("\n".join(self.lines) + "\n").replace("1234 ", "5678 ")
+        # A shared vertex still resolves. An unknown fragment for the same
+        # specialization must not disappear silently during module selection.
+        old = hashlib.sha256(self.fragment).hexdigest()
+        second.write_text(other.replace(old, "0" * 64), encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            build_index(self.seed, [self.log], paired_logs=[second])
+
+        fragment = b"BC\xc0\xde" + bytes(600 << 10)
+        seed = packet(self.vertex, fragment)
+        original = f"2 {len(self.fragment)} {1:064x} {old}"
+        def render(key):
+            return f"2 {len(fragment)} {key:064x} {hashlib.sha256(fragment).hexdigest()}"
+        first = [line.replace(original, render(1)) for line in self.lines]
+        self.assertEqual(len(self.index(first, seed)), 80 + 2 * 104)
+        second.write_text(other.replace(original, render(3)), encoding="ascii")
+        self.assertEqual(len(build_index(seed, [second])), 80 + 2 * 104)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            build_index(seed, [self.log], paired_logs=[second])

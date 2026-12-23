@@ -18,6 +18,33 @@ def tap():
 
 
 class MotionTests(unittest.TestCase):
+    def test_release_frame_already_requested_before_lift(self):
+        # One contact frame finishes exactly at lift, then an in-flight one.
+        data = [l.replace("1100000 1101000", "1069000 1071000") for l in tap()]
+        data += ["dodge: stages 12 1130000 1133000 1134000 1135000 1136000 1141000 1100000",
+                 "dodge: producer v1 1 4 1060000 1138000 1140000 0 0 0",
+                 "tl: R clock ao 90000 mach 91000", "dodge: ao 996000 997000 997001",
+                 *job(1, "backboardd", 960000, 975000, 980000),
+                 *job(2, "SpringBoard", 1110000, 1120000, 1122000),
+                 *job(3, "backboardd", 1131000, 1132000, 1137000),
+                 *job(4, "Other", 1980000, 1990000, 2000000)]
+        def release(lines):
+            return motion(lines, 10, "action-settings")["actions"][0]["tap_release"]
+        row = release(data)
+        self.assertTrue(row["first_in_flight"])
+        self.assertEqual((row["first_new_submit_us"], row["first_new_completion_us"]), (63000, 71000))
+        self.assertEqual(sum(row["wall_us"].values()), 63000)
+        self.assertEqual(row["queue_reports"], [
+            dict(client="SpringBoard", from_lift_us=40000, words=42, busy_in_window_us=2000),
+            dict(client="backboardd", from_lift_us=61000, words=42, busy_in_window_us=1000)])
+        self.assertEqual(row["sampled_main_turns"][0]["pre_ca_overlap_us"], 63000)
+        self.assertEqual(row["springboard_thread_windows"], [])
+        missing = release([l for l in data if "stages 11 " not in l])
+        self.assertNotIn("wall_us", missing)
+        self.assertIsNone(missing["first_new_completion_us"])
+        with self.assertRaises(ValueError):
+            release([l.replace("11 1070000", "11 1069999") for l in data])
+
     def test_late_pull_crossing_release_uses_confirmed_source_and_clipped_commit(self):
         t = timing.Touch(1000000, 1450000, (1100000, 1340000, 1382000))
         post = (1490000, 1502000)
