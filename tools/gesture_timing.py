@@ -101,6 +101,10 @@ def capture(lines, sequence, scene):
     return capture_motion(lines, sequence, scene, 0)[0]
 
 
+class MissingReleaseCoverage(ValueError):
+    """The contact may be complete while its requested release tail is not."""
+
+
 def capture_motion(lines, sequence, scene, post_us):
     """Return contact, separate post-release completions and any stationary hold."""
     if not 0 <= post_us <= 900000:
@@ -164,7 +168,7 @@ def capture_motion(lines, sequence, scene, post_us):
         raise ValueError("release window would include another contact")
     if not batches or batches[0][1][0] > start or batches[-1][1][-1] < finish:
         if post_us:
-            raise ValueError("need a later confirmed transfer to cover the release window")
+            raise MissingReleaseCoverage("need a later confirmed transfer to cover the release window")
         raise ValueError("capture must cover the first down and final release")
     for (i, a), (j, b) in pairwise(batches):
         if i >= j or a[-1] >= b[0]:

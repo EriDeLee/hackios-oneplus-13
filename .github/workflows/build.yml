@@ -4,7 +4,8 @@ run-name: OnePlus 13 · ${{ inputs.targets || 'userland-graphics' }} · ${{ gith
 on:
   push:
     branches: [main]
-    paths: ['tools/patch_dodge_access.py', 'userland/dodge_access.h', 'userland/dodge_air_access.inc']
+    paths: ['tools/patch_dodge_access.py', 'userland/dodge_access.h', 'userland/dodge_air_access.inc',
+            'tools/test_dodge_access.c', 'tools/test_dodge_air_access.c']
   workflow_dispatch:
     inputs:
       image:
@@ -815,6 +816,10 @@ jobs:
             xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror \
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_access.c" -o "$RUNNER_TEMP/test-dodge-access"
             "$RUNNER_TEMP/test-dodge-access"
+            xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \
+              "$GITHUB_WORKSPACE/repo/tools/test_dodge_air_access.c" -o "$RUNNER_TEMP/test-dodge-air-access"
+            "$RUNNER_TEMP/test-dodge-air-access" | tee "$RUNNER_TEMP/dodge-air-access.log"
+            grep -Fx 'dodge: AIR fetch v2 1 2 1 1 1 0 1 0 2 4 1 2 2 1 1' "$RUNNER_TEMP/dodge-air-access.log"
             xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror \
               "$GITHUB_WORKSPACE/repo/tools/test_dodge_bindings.c" -o "$RUNNER_TEMP/test-dodge-bindings"
             "$RUNNER_TEMP/test-dodge-bindings"
@@ -989,7 +994,7 @@ jobs:
             grep -aq 'kern.memorystatus_available_pages' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR access v1 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR follow v1 ' "$dist/libannibaleair.dylib"
-            grep -aq 'dodge: AIR fetch v1 ' "$dist/libannibaleair.dylib"
+            grep -aq 'dodge: AIR fetch v2 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR stages 8192 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: AIR mesh 512 ' "$dist/libannibaleair.dylib"
             grep -aq 'dodge: surface close retries ' "$dist/libannibaleair.dylib"
@@ -1056,9 +1061,8 @@ jobs:
           retention-days: 7
 
       - name: Replay frame timing and endurance cases
-        if: matrix.part == 'kernel' || matrix.part == 'display-audio'
         working-directory: repo/tools
-        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile test_pm4_pair test_haptic_profile test_ir3_cache
+        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile test_pm4_pair test_haptic_profile test_ir3_cache test_replay_interactions test_compositor_air
 
       - name: Check A830 pixel oracles and cross-build the standalone Metal reference
         if: matrix.part == 'kernel'

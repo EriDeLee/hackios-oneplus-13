@@ -237,6 +237,31 @@ class FrameTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access_stats([rows[0], bad], times)
 
+    def test_fetch_uses_matching_timed_groups_and_counts_incomplete_windows(self):
+        contacts = [Touch(110, 210, ()), Touch(260, 440, ())]
+        rows = [f"[backboardd 33] dodge: AIR access v1 {n} {a} {b} 64 2 40 3 9 6 4 1 1 0 28000 0 0 0"
+                for n, a, b in [(1, 80, 120), (2, 120, 200), (3, 200, 270), (4, 270, 340), (5, 340, 450)]]
+        fetch = "[backboardd 33] dodge: AIR fetch v1 {} 6 2 1 1 2 5 4 2"
+        trace = rows + [fetch.format(n) for n in (1, 2, 2, 3, 5, 6)]
+        report = access_stats(trace, contacts)
+        self.assertEqual([(r["group"], r["contact"], r["incomplete"]) for r in report["fetch"]],
+                         [(2, 1, 2), (3, None, 2)])
+        self.assertEqual(report["fetch_groups_missing"], 1)
+        self.assertEqual(report["fetch_untimed_excluded_in_trace"], 1)
+        self.assertEqual(access_stats(trace, [Touch(500, 600, ())])["fetch"], [])
+        for bad in ("6 2 1 1 2 5 4 1", "6 2 1 1 2 5 4 65", "6 2 1 1 5 5 4 2",
+                    "6 2 1 3 2 5 4 2", "7 2 1 1 2 7 4 2", "6 2 1 1 2 5 4", "6 2 1 1 2 5 5 2"):
+            with self.assertRaisesRegex(ValueError, "fetch"):
+                access_stats(rows + ["dodge: AIR fetch v1 2 " + bad], contacts)
+        for conflict in (fetch.format(2).replace("33]", "34]"), fetch.format(2).replace("6 2", "7 2")):
+            with self.assertRaises(ValueError):
+                access_stats(trace + [conflict], contacts)
+        v2 = "dodge: AIR fetch v2 2 6 2 1 1 2 5 4 2 9 2 3 5 1 2"
+        self.assertEqual(access_stats(rows + [v2], contacts)["fetch"][0]["view_slots"], 3)
+        for bad in (v2.replace("9 2 3", "7 2 3"), v2.replace("5 1 2", "5 2 2"), fetch.format(3)):
+            with self.assertRaises(ValueError):
+                access_stats(rows + [v2, bad], contacts)
+
     def test_fp16_lifetimes_cross_groups_and_preserve_pending_layouts(self):
         touch = [Touch(100, 510, (120, 220))]
         groups = [f"dodge: AIR access v1 {i} {i*100} {i*100+100} 64 0 22 0 0 0 0 0 0 0 0 0 0 0"

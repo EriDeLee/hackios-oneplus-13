@@ -17,6 +17,12 @@ on the timed native profile. First response and sustained delivery still
 miss the target: R219 averaged 116.27 FPS on a 40-second drag, with a
 51.48 FPS 1% low and 110 presentations in the worst rolling second.
 
+[Replaying the captured interactions](docs/a830-performance-plan.zh-CN.md#r219r233-交互复算)
+separates going to the second Home page (R229: 97.01 FPS) from entering
+App Library (39.86 FPS). R231 was the owner's preferred hands-on build.
+It has no scored run. The profiling captures R232 and R233 do not establish
+a performance ranking between graphics builds #148 and #142.
+
 ## Build names and outputs
 
 In [Actions](.github/workflows/build.yml), choose `native-ramboot` to build
@@ -24,6 +30,9 @@ the USB RAM loader, XNU and graphics for use with verified screen firmware.
 `build-dodge-ramboot` runs on Ubuntu. `build-dodge-ios` runs the kernel and
 graphics jobs on macOS. Download names include the run number and attempt,
 for example `dodge-ram-loader-run24-1`.
+
+Pushes to `main` that change the AIR access instrumentation or its C
+tests automatically build `userland-graphics` on Xcode 27.
 
 | Target | Download prefix | Contents |
 | --- | --- | --- |

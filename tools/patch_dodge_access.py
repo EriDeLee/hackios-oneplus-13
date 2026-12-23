@@ -69,20 +69,20 @@ fail:""")
    struct rwa_bound fbound = { 0 }, vbound = { 0 };""")
     change(draw, "   draw_phase_add(5, mark);", """   if (plan) {
       if (fragment_cso != render->fs_cso) plan->incomplete = true;
+      unsigned targets = render->finfo.fbfetch_targets;
+      unsigned colors = 0;
+      for (unsigned i = 0; targets && i < draw->color_count; i++)
+         colors += draw->color && draw->color[i];
+      if (targets >> draw->color_count) plan->incomplete = true;
       for (unsigned i = 0; i < draw->color_count; i++) {
          unsigned mask = (render->dodge_masks >> (4 * i)) & 15u;
-         bool reads = (render->finfo.fbfetch_targets & (1u << i)) ||
-                      (mask && (render->dodge_blends & (1u << i)));
-         dodge_texture_use(plan, draw->color[i],
-                           (mask ? DODGE_WRITE : 0) | (reads ? DODGE_READ : 0));
+         bool fetch = targets & (1u << i);
+         bool reads = fetch || (mask && (render->dodge_blends & (1u << i)));
+         dodge_color_use(plan, draw->color ? draw->color[i] : NULL,
+                         (mask ? DODGE_WRITE : 0) | (reads ? DODGE_READ : 0),
+                         fetch, colors, fb.samples, device->bound.dodge_single_bound);
       }
-       if (plan && render->finfo.fbfetch_targets) {
-          for (unsigned i = 0; i < draw->color_count; i++)
-             if (render->finfo.fbfetch_targets & (1u << i))
-                dodge_fetch_mark(plan, draw->color[i]->dodge_generation, draw->color_count == 1,
-                                 render->shape.sample_count == 1);
-       }
-       dodge_end(plan);
+      dodge_end(plan);
    }
    draw_phase_add(5, mark);""")
     # Only real clears qualify. A discard hint, a zero write mask or

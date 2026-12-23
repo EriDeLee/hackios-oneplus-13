@@ -28,6 +28,16 @@ WIRE_PHASES = ("lookup_and_reap_us", "descriptor_and_retry_us", "ownership_us", 
 PAGING = re.compile(r"dodge: paging v1 ((?:\d+ ){10}\d+)\s*$")
 ACCESS = re.compile(r"dodge: AIR access v1 ((?:\d+ ){16}\d+)\s*$")
 FETCH = re.compile(r"dodge: AIR fetch v1 ((?:\d+ ){8}\d+)\s*$")
+FETCH_V2 = re.compile(r"dodge: AIR fetch v2 ((?:\d+ ){14}\d+)\s*$")
+FETCH_FIELDS = ("draws", "single_color", "single_sample", "first_load",
+                "after_clear", "same_op", "after_write", "incomplete")
+# v1 field names are retained for archived reports. Neither version
+# observes Metal load actions or the values returned by the GPU.
+FETCH_FIELDS_V2 = ("root_ops", "single_color", "single_color_one_sample", "first_use",
+                   "after_clear", "same_op", "after_write", "incomplete",
+                   "slots", "untracked_slots", "view_slots", "physical_one_sample_slots",
+                   "single_first_use", "clear_in_op")
+AIR_OWNER = re.compile(r"\[([^\s\]]+) (\d+)\] dodge: AIR (?:access|fetch|follow|fp16) v")
 ACCESS_FIELDS = ("flushes", "incomplete", "operations", "roots", "reads", "writes",
                  "raw", "war", "waw", "pairs", "root_kib", "pair_kib",
                  "released_initialized_kib", "released_pending_zero_kib")
@@ -73,11 +83,35 @@ def surface_roles(payload):
     return roles
 
 
-def access_stats(lines, touches):
-    """Only whole 64-flush groups inside a scene. Never prorate across touches."""
+def _fetch_counts(version, match):
+    seq, *counts = map(int, match[1].split())
+    roots, one, single, first, clear, same, written, invalid = counts[:8]
+    if (not seq or max(seq, *counts) > 0xffffffff or invalid > 64 or
+            not single <= one <= roots or not clear <= written <= roots or
+            first + written > roots or same > roots or (invalid == 64 and roots)):
+        raise ValueError("invalid AIR framebuffer-fetch counters")
+    if version == 2:
+        slots, untracked, views, physical, single_first, folded = counts[8:]
+        if (max(roots, views) > slots - untracked or not single <= physical <= slots or
+                single_first > min(single, first) or folded > same or folded + first > roots or
+                (invalid == 64 and slots)):
+            raise ValueError("invalid AIR fetch coverage")
+    return seq, counts
+
+
+def access_records(lines):
+    """Deduplicate within one compositor lifetime, before applying scene bounds."""
     groups, follow, fp16 = {}, {}, {}
     fetch = {}
+    version = None
+    owners = set()
     for line in lines:
+        if "dodge: AIR " not in line:
+            continue
+        if client := AIR_OWNER.search(line):
+            owners.add((client[1], int(client[2])))
+            if client[1] != COMPOSITOR or not int(client[2]) or len(owners) != 1:
+                raise ValueError("mixed AIR access owners")
         if "dodge: AIR fp16 " in line and (m := FP16.search(line)):
             seq, mode, *counts, peak, pending = map(int, m[1].split())
             requests, creation, plans, planned, backed, allocated, drops, dropped, failures, spent = counts
@@ -90,10 +124,15 @@ def access_stats(lines, touches):
                 raise ValueError("invalid AIR fp16 counters")
             unique(fp16, seq, (mode, counts, peak, pending))
             continue
-        if "dodge: AIR fetch " in line and (m := FETCH.search(line)):
-            seq, *counts = map(int, m[1].split())
-            if not seq or counts[-1] > 1 or counts[1] > counts[0] or counts[2] > counts[1]:
-                raise ValueError("invalid AIR framebuffer-fetch counters")
+        if "dodge: AIR fetch " in line:
+            m = FETCH.search(line) or FETCH_V2.search(line)
+            if not m:
+                raise ValueError("malformed AIR fetch record")
+            current = 1 if m.re is FETCH else 2
+            if version and version != current:
+                raise ValueError("mixed AIR fetch versions")
+            version = current
+            seq, counts = _fetch_counts(version, m)
             unique(fetch, seq, counts)
             continue
         if "dodge: AIR follow " in line and (m := FOLLOW.search(line)):
@@ -118,7 +157,26 @@ def access_stats(lines, touches):
                 bool(roots) != bool(kib) or bool(pairs) != bool(paired)):
             raise ValueError("invalid AIR access counters")
         unique(groups, seq, (begin, end, counts))
+    prior_end = prior_seq = 0
+    for seq, (begin, end, counters) in sorted(groups.items()):
+        if begin < prior_end or (prior_seq and seq == prior_seq + 1 and begin != prior_end):
+            raise ValueError("inconsistent AIR access timeline")
+        prior_end, prior_seq = end, seq
+        if seq in fetch:
+            f = fetch[seq]
+            if (f[7] != counters[1] or f[0] > counters[4] or f[3] > counters[3] or
+                    f[5] > counters[5] or f[6] > counters[6] or
+                    (version == 2 and f[8] > 8 * counters[2])):
+                raise ValueError("AIR fetch does not match the access group")
+    return groups, follow, fp16, fetch, version
+
+
+def access_stats(lines, touches):
+    """Only whole 64-flush groups inside a scene. Never prorate across touches."""
+    groups, follow, fp16, fetch, version = access_records(lines)
     if not groups:
+        if fetch:
+            raise ValueError("AIR fetch without access timestamps")
         return None
     if len({row[0] for row in fp16.values()}) > 1:
         raise ValueError("mixed AIR fp16 trials")
@@ -130,12 +188,10 @@ def access_stats(lines, touches):
             if pending != prior + counts[3] - counts[5] - counts[7]:
                 raise ValueError("unbalanced AIR fp16 timeline")
     scene, contact = Counter(), Counter()
-    fp16_rows = []
+    fp16_rows, fetch_rows = [], []
     prior_end = prior_seq = missing = boundary = 0
     downs = [t.down for t in touches]
     for seq, (begin, end, counts) in sorted(groups.items()):
-        if begin < prior_end or (prior_seq and seq == prior_seq + 1 and begin != prior_end):
-            raise ValueError("inconsistent AIR access timeline")
         if prior_seq and prior_end >= downs[0] and begin <= touches[-1].up:
             missing += seq - prior_seq - 1
         prior_end, prior_seq = end, seq
@@ -145,6 +201,12 @@ def access_stats(lines, touches):
             boundary += 1
             continue
         values = dict(zip(ACCESS_FIELDS, counts, strict=True), duration_us=end - begin)
+        i = bisect_right(downs, begin) - 1
+        if seq in fetch:
+            fields = FETCH_FIELDS if version == 1 else FETCH_FIELDS_V2
+            fetch_rows.append(dict(zip(fields, fetch[seq], strict=True), group=seq,
+                                   begin_us=begin, end_us=end,
+                                   contact=i + 1 if end <= touches[i].up else None))
         if seq in fp16:
             mode, counters, peak, pending = fp16[seq]
             fp16_rows.append(dict(zip(FP16_FIELDS, counters, strict=True), group=seq, begin_us=begin,
@@ -158,7 +220,6 @@ def access_stats(lines, touches):
         elif values["pairs"]:
             values["pairs_without_follow_record"] = values["pairs"]
         scene.update(values)
-        i = bisect_right(downs, begin) - 1
         if end <= touches[i].up:
             contact.update(values)
     report = {"scene_with_gaps": dict(scene) or None, "single_contact_groups": dict(contact) or None,
@@ -167,12 +228,10 @@ def access_stats(lines, touches):
         report["fp16"] = fp16_rows
         report["fp16_groups_missing"] = scene["flushes"] // 64 - len(fp16_rows)
     if fetch:
-        report["fetch"] = [
-            dict(zip(("draws", "single_color", "single_sample", "first_load",
-                      "after_clear", "same_op", "after_write", "incomplete"), counts, strict=True),
-                 group=seq)
-            for seq, counts in sorted(fetch.items())
-        ]
+        report["fetch_version"] = version
+        report["fetch"] = fetch_rows
+        report["fetch_groups_missing"] = scene["flushes"] // 64 - len(fetch_rows)
+        report["fetch_untimed_excluded_in_trace"] = len(fetch.keys() - groups.keys())
     return report
 
 
