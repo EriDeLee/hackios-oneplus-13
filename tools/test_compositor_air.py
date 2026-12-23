@@ -92,3 +92,22 @@ class CompositorTests(unittest.TestCase):
         raw = self.index([self.down.replace("1000", "2000"), *self.lines[1:]])
         self.assertEqual(len(raw), 184)
         self.assertEqual(raw[80:112], (1).to_bytes(32, "big"))
+
+    def test_pair_native_boots_without_joining_their_recording_clocks(self):
+        complete = self.index(self.lines)
+        second = self.log.with_name("second")
+        second.write_text(("\n".join(self.lines) + "\n").replace("1234 ", "5678 "), encoding="ascii")
+        primary = self.index(self.lines[:-1])
+        self.assertEqual(len(primary), 184)
+        self.assertEqual(build_index(self.seed, [self.log], paired_logs=[second]), complete)
+        self.assertEqual(build_index(self.seed, [second], paired_logs=[self.log]), complete)
+        with self.assertRaisesRegex(ValueError, "separate"):
+            build_index(self.seed, [self.log], paired_logs=[self.log])
+        other = second.read_text("ascii")
+        for bad in (other + "annibalemetal[backboardd 33]: dodge: compositor AIR hits 1\n",
+                    other.replace(hashlib.sha256(self.vertex).hexdigest(), "0" * 64),
+                    other.replace("front time v1 7", "front time v1 17")):
+            second.write_text(bad, encoding="ascii")
+            with self.assertRaises(ValueError):
+                build_index(self.seed, [self.log], paired_logs=[second])
+        self.assertEqual(self.index(self.lines[:-1]), primary)

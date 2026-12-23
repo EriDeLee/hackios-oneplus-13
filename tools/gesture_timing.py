@@ -313,6 +313,30 @@ def first_stages(lines, touches):
         }
 
 
+def first_new_swap(lines, touch):
+    """First completion requested since down. A missing stage breaks the proof, even for fast frames."""
+    result = {"first_in_flight": None, "first_new_submit_us": None, "first_new_completion_us": None}
+    if not touch.frames:
+        return result
+    stages = {row[6]: row for row in _stage_records(lines, set(touch.frames))}
+    previous = None
+    for end in touch.frames:
+        if end not in stages:
+            break
+        _, prev, submitted, *_ = stages[end]
+        if previous is None:
+            if prev >= touch.down:
+                raise ValueError("missing earlier completion after down")
+            result["first_in_flight"] = submitted < touch.down
+        elif prev != previous:
+            raise ValueError("nonconsecutive transfer in first-swap chain")
+        if submitted >= touch.down:
+            result.update(first_new_submit_us=submitted-touch.down, first_new_completion_us=end-touch.down)
+            break
+        previous = end
+    return result
+
+
 PHASES = ("before_swap", "queue", "gpu_wait", "launch", "transfer")
 
 

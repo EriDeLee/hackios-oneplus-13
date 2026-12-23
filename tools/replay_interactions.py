@@ -96,19 +96,23 @@ def classify(evidence):
         return "no-measured-gestures"
     if not all(evidence.info[k] for k in ("ready", "ltpo", "hz120", "closed", "telemetry_samples", "return_log")):
         return "partial"
+    if commands in (TRAINING, FORMAL, INTERACTIONS) and any(not evidence.frames.get(i) for i in range(len(commands))):
+        return "missing-frame"
     if commands == TRAINING:
+        if any(r["event"] == "ui-pipelines-saved" for r in evidence.events):
+            return "ui-training"
         return "training" if any(r["event"] == "ir3-saved" for r in evidence.events) else "training-no-cache"
     if commands not in (FORMAL, INTERACTIONS):
         return "partial"
-    if any(not evidence.frames.get(i) for i in range(len(commands))):
-        return "missing-frame"
     flags = evidence.config["transfer_inputs"]["cmdline"].split()
     profile = {"gpu_tl=1", "gpu_log=1", "xfm_log=1"} & set(flags)
     require(len(profile) in (0, 3), "mixed profiling flags")
     if profile:
         return "diagnostic"
-    require(not any("tl: Q " in l or "dodge: AIR access " in l or "dodge: AIR fetch " in l
-                    for _, lines in evidence.snapshots for l in lines), "profile records in timed run")
+    markers = ("tl: Q ", "dodge: AIR access ", "dodge: AIR fetch ", "dodge: compositor gap v1 ",
+               "dodge: front time v1 ", "dodge: icon expiry v1 ")
+    require(not any(any(tag in l for tag in markers) for _, lines in evidence.snapshots for l in lines),
+            "profile records in timed run")
     return "formal" if commands == FORMAL else "timed-interactions"
 
 
@@ -142,14 +146,15 @@ def measure(folder, e):
             if name in ("action-settings", "action-resume", "action-icon-menu", "action-camera"):
                 for key in list(item):
                     if key.startswith("move_"):
-                        item["press_" + key[5:]] = item.pop(key)
+                        value = item.pop(key)
+                        if "fps" not in key and "low_1" not in key:
+                            item["press_" + key[5:]] = value
             if name == "action-library":
                 short = phases(touch, tuple(t for t in post if t <= touch.up+350000), stop)
                 item["release_350_max_us"] = short["release_max_us"]
             item["window_after_up_us"] = window
             spans = [gt.Touch(touch.down, touch.up+window, touch.frames+post)]
-            first = next(gt.first_stages(logs, spans), None)
-            item["first_in_flight"] = first["in_flight"] if first else None
+            item.update(gt.first_new_swap(logs, spans[0]))
         elif name in gt.SCENES:
             touches = gt.capture(logs, seq, name)
             spans = touches
@@ -159,6 +164,8 @@ def measure(folder, e):
                 item["directions"] = gt.panel_stages(name, touches,
                     {s["contact"]: s for s in gt.first_stages(logs, touches)}, gt.slow_frames(logs, touches, 12000))
                 item["first_pull"] = phases(touches[0], posts[0], None)
+                item["first_pull"].update(gt.first_new_swap(logs, gt.Touch(
+                    touches[0].down, touches[0].up + 350000, touches[0].frames + posts[0])))
                 item["release_350_max_us"] = max((b-a for p in posts for a, b in pairwise(p)), default=None)
                 item["across_lift_max_us"] = max((p[0]-t.frames[-1] for t, p in zip(touches, posts)
                                                   if p and t.frames), default=None)

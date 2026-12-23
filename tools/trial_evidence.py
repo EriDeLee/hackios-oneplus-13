@@ -78,17 +78,41 @@ def verify_launch(rows, config):
     require([(r["block"], r["received"]) for r in rows if r["event"] == "confirmed"] ==
             [(i, min(i * block, size)) for i in range(1, n + 1)], "incomplete system transfer")
     boot, handoff, loader = events[keys[1]], events[keys[3]], events[keys[4]]
+    reply = events["stock-fastboot-reply"]["output"]
+    require("Booting" in reply and reply.count("OKAY") >= 2 and "FAILED" not in reply and
+            config["transport"] == events["r2-system-start"]["transport"] == events["stage-once"]["transport"]
+            == "WinUSB", "unconfirmed boot or transfer transport")
     require(rows[0]["trial"] == config["trial"] == events["r2-system-start"]["trial"]
             and rows[0]["old_boot"] == config["rr_boot"] and rows[0]["slot"] == "_a" and boot["slot"] == "a"
             and rows[0]["image_sha256"] == config["boot_sha256"] == boot["sha256"], "wrong boot identity")
     require(handoff["guard"] == "helper-off-v1" and loader["build"] == handoff["commit"]
             and loader["version"] == handoff["version"] and loader["watchdog"] == "armed"
             and loader["boot-menu"] == "off" and loader["screen"] == "1440 3168 5760 bgra"
-            and loader["ui_scale"] == 4 and loader["ram16"] == 1, "unexpected loader")
+            and loader["ui_scale"] == 4 and loader["ram16"] == 1
+            and loader["ramdisk-state"] == "idle 0 0 0", "unexpected loader")
     allocation, window = events[keys[5]], events[keys[6]]
     require(allocation["total"] == size and allocation["window"] == window["size"] == 16 << 30
             and int(window["end"], 16) - int(window["start"], 16) == 16 << 30
             and window["state"] == f"receiving 0 {size:x} 400000000", "unverified RAM window")
+    start, end = int(window["start"], 16), int(window["end"], 16)
+    require(one(rows, "efi-claims")["claims"] == [[start, window["size"], 0]] and
+            one(rows, "eligible-free-descriptors")["ranges"] == [[hex(start), hex(end + window["remaining_in_descriptor"])]]
+            and (start, end) == (0x8c0000000, 0xcc0000000) and window["received"] == 0
+            and window["remaining_in_descriptor"] == 5 << 30,
+            "unverified EFI reservation")
+    maps = [e for e in rows if e["event"] == "efi-map"]
+    require([m["phase"] for m in maps] == ["pre-usb", "pre-allocation", "post-allocation"] and
+            rows[rows.index(loader)+1:rows.index(window)] ==
+            [*maps[:2], one(rows, "eligible-free-descriptors"), allocation, maps[2], one(rows, "efi-claims")],
+            "wrong reservation order")
+    for m in maps:
+        ranges = [(int(a, 16), int(b, 16), kind, mib) for a, b, kind, mib in m["ranges"]]
+        require(all(a < b and (b-a) >> 20 == mib for a, b, _, mib in ranges)
+                and [r for r in ranges if r[0] < 0xff300000 and r[1] > 0xfc800000] ==
+                [(0xfc800000, 0xff300000, 0, 43)], "invalid EFI map or display reservation")
+        span = [r for r in ranges if r[0] < end and r[1] > start]
+        expected = (start, end, 2, 16384) if m["phase"] == "post-allocation" else (start, 0xe00000000, 7, 21504)
+        require(span == [expected], "wrong physical RAM ownership")
     args = inputs["cmdline"].split()
     require(len({a.partition("=")[0] for a in args}) == len(args) and
             {"rootdev=md0", "dodge_ui_scale=4", "dodge_direct=1", "dodge_adaptive_refresh=1",
@@ -109,7 +133,8 @@ FAULTS = ("panic(cpu", "Panicked task", "THE KERNEL HUNG", "EARLY KERNEL EXCEPTI
           "dodge: direct stopped", "dodge: frame source changed", "submissions closed", "adsp: FAIL",
           "failed to specialize", "shader failed", "render pipeline failed", "dodge-test: failed",
           "crashed: SpringBoard", "crashed: backboardd", "crashed: Preferences",
-          "dodge: display exit SpringBoard", "dodge: display exit backboardd")
+          "dodge: display exit SpringBoard", "dodge: display exit backboardd", "SMMU fault 0x",
+          "dodge: native overlap stopped", "dodge: LTPO transfer timeout")
 GAUGE = re.compile(r"^op13-battery: live sample (\d+) SOC=(\d+)/10000 voltage=(\d+) uV .*?"
                    r"temperature=(\d+)/100C external=(\d+)\b")
 
@@ -154,9 +179,12 @@ def inspect(folder: Path, digest=None):
     require(rows[-2:] == [reboot, end] and end["slot"] == "_a" and end["boot_id"] != config["rr_boot"]
             and stop["state"].startswith("running ") and
             re.fullmatch(r"returned(?:-held)? \d+ 0", reboot["result"]), "unconfirmed normal return")
-    live = rows[rows.index(one(rows, "run-ack")) + 1:rows.index(stop)]
+    start = rows.index(one(rows, "run-ack")) + 1
+    boundary = rows.index(stop)
+    live = rows[start:boundary]
     require(live and all(e["status"].startswith("running ") for e in live if e["event"] == "result")
-            and all(e in live for e in rows if e["event"] in ("gesture", "frame", "ir3-saved")),
+            and all(start <= i < boundary for i, e in enumerate(rows)
+                    if e["event"] in ("gesture", "frame", "ir3-saved", "ui-pipelines-saved")),
             "measurement outside live run")
     cache = [e for e in live if e["event"] == "ir3-saved"]
     if cache:
@@ -164,7 +192,14 @@ def inspect(folder: Path, digest=None):
         data = checked(folder, "dodge.ir3", event["sha256"])
         require(event["source"] == "live-ir3-outbox" and event["bytes"] == len(data)
                 and ir3_cache.archive(data).count == event["count"], "invalid training export")
-    tail = rows[rows.index(stop)+1:-2]
+    if any(e["event"] == "ui-pipelines-saved" for e in live):
+        from pipeline_seed import pipeline_seeds
+        event = one(live, "ui-pipelines-saved")
+        data = checked(folder, "dodge-ui.harvest", event["sha256"])
+        require(not cache and event["source"] == "live-ui-outbox" and event["bytes"] == len(data)
+                and [n for _, n in pipeline_seeds(data).values()] == event["counts"]
+                and len(event["counts"]) == 4, "invalid UI training export")
+    tail = rows[boundary+1:-2]
     require(one(tail, "result")["status"] == reboot["result"], "return status mismatch")
     final_saved = reboot["final"] != "manual-return"
     if final_saved:
@@ -175,7 +210,7 @@ def inspect(folder: Path, digest=None):
         require(not any(e["event"] == "log" for e in tail), "unexpected manual return log")
     snapshots, schedule, frames, files, warnings = [], {}, {}, set(), set()
     sequence = logs = 0
-    for event in rows:
+    for pos, event in enumerate(rows):
         key = event["event"]
         if key == "gesture":
             sequence += 1
@@ -195,7 +230,7 @@ def inspect(folder: Path, digest=None):
         raw = checked(folder, name, event["saved_sha256"])
         lines = raw.decode("utf-8").splitlines()
         warnings.update(k for k in FAULTS if any(k in line for line in lines))
-        if event in live:
+        if start <= pos < boundary:
             snapshots.append((sequence, lines))
         elif final_saved and event == final:
             require(b"--- kernel message buffer ---" in raw and raw.rstrip().endswith(b"== END OF LOG =="),
@@ -203,11 +238,10 @@ def inspect(folder: Path, digest=None):
         else:
             raise ValueError("unaccounted log")
     text = set(line for _, lines in snapshots for line in lines)
-    if any(e["event"] == "gesture" for e in rows):
-        require(sum(e["event"] == "gesture" for e in live) == len(schedule), "out of order gesture")
-        for i, cmd in schedule.items():
-            if cmd != "done":
-                require(any(l.endswith(f"dodge-test: complete {i}") for l in text), "missing gesture completion")
+    for i, cmd in schedule.items():
+        if cmd != "done":
+            require(any(l.endswith(f"dodge-test: complete {i}") for seq, ls in snapshots if seq == i for l in ls),
+                    "missing gesture completion before next command")
     samples = gauges(text)
     if samples:
         check_power(samples)

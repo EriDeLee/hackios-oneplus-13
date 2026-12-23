@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 @protocol DodgeScreen <NSObject>
 - (BOOL)_isEmbeddedScreen;
@@ -64,10 +65,10 @@ enum { SystemBar, AppBar, ProgressLogo, CalendarLayer, CalendarImage, LeafLayer,
     ControlBarInit, ControlBarTaken, ProfileScene, ProfileFlush, TurnReady,
     HomePosterLoaded, HomePosterActive, SnapshotRequest, SnapshotInvalidate, SnapshotRender, SnapshotPrimed, SnapshotSkipped,
     SnapshotLater, DateSubtitle, DateAlternate, DateTemplateLookup, DateUsed, AlternateUsed,
-    ControlInitial, ControlInitialTaken, Count };
+    ControlInitial, ControlInitialTaken, ControlRenewed, ControlRenewedTaken, Count };
 static IMP original[Count];
 static bool springboard, backboard, preferences, suppress, ready;
-static bool profile_grids, warm_switcher, reuse_date, warm_header;
+static bool profile_grids, warm_switcher, reuse_date, warm_header, renew_header;
 static unsigned shift = 10;
 
 static void
@@ -311,6 +312,8 @@ dodge_display_start(void)
 	    display_arg(args, "dodge_perf=17"));
 	warm_header = enabled && (all || display_arg(args, "dodge_sb=4") || display_arg(args, "dodge_sb=5") ||
 	    display_arg(args, "dodge_sb=6"));
+	renew_header = all && display_arg(args, "rootdev=md0") &&
+	    access("/annibale/share/dodge-header-renew-v1", F_OK) == 0;
 	backboard = !strcmp(name, "backboardd");
 	preferences = !strcmp(name, "Preferences");
 	if ((springboard || preferences) && timed && display_arg(args, "xfm_log=1") &&

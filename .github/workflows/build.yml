@@ -6,7 +6,8 @@ on:
     branches: [main]
     paths: ['tools/patch_dodge_access.py', 'userland/dodge_access.h', 'userland/dodge_air_access.inc',
             'tools/test_dodge_access.c', 'tools/test_dodge_air_access.c',
-            'tools/pipeline_seed.py', 'tools/test_compositor_air.py']
+            'tools/pipeline_seed.py', 'tools/compositor_air.py', 'tools/test_compositor_air.py',
+            'userland/dodge_display.m', 'userland/dodge_today.inc', 'userland/dodge_control_bar.inc']
   workflow_dispatch:
     inputs:
       image:
@@ -719,6 +720,9 @@ jobs:
             for mode in 1 2 3 4 5 6 7; do grep -aq "dodge_sb=$mode" "dist-out/$display"; done
             grep -aq 'Control initial header prepared' "dist-out/$display"
             grep -aq 'Control initial header consumed' "dist-out/$display"
+            grep -aq '/annibale/share/dodge-header-renew-v1' "dist-out/$display"
+            grep -aq 'Control renewed header prepared' "dist-out/$display"
+            grep -aq 'Control renewed header consumed' "dist-out/$display"
             grep -aq 'Switcher Home cache waiting for native source' "dist-out/$display"
             grep -aq 'Cover date pattern reused' "dist-out/$display"
             grep -aq 'Cover lunar formatter reused' "dist-out/$display"
@@ -1049,7 +1053,8 @@ jobs:
           set -o pipefail
           python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile \
             test_driver_profile test_poster_profile test_pm4_pair test_haptic_profile test_ir3_cache \
-            test_replay_interactions test_compositor_air 2>&1 | tee "$GITHUB_WORKSPACE/dist-logs/replay.log"
+            test_replay_interactions test_compositor_air test_compositor_candidates test_alternating_trials \
+            2>&1 | tee "$GITHUB_WORKSPACE/dist-logs/replay.log"
 
       - name: Hash and archive binaries
         run: |

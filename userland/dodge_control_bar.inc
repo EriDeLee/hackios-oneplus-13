@@ -28,6 +28,7 @@ typedef struct {
 
 static OpeningBar *opening_bar;
 static bool header_opened;
+static unsigned expired_header;
 static struct {
 	unsigned generation;
 	NSHashTable *owners;
@@ -38,14 +39,16 @@ static struct {
 	UITraitCollection *traits;
 	ControlBar fresh;
 	double prepared;
-	bool initial;
+	bool initial, renewed;
 } next_bar;
 
 static void
 forget_bar(void)
 {
 	next_bar.generation++;
+	expired_header = 0;
 	next_bar.initial = false;
+	next_bar.renewed = false;
 	[next_bar.owners removeAllObjects];
 	[next_bar.traits release];
 	next_bar.traits = nil;
@@ -86,7 +89,8 @@ control_bar_init(id obj, SEL cmd, CGRect frame, id screen)
 		next_bar.fresh = nil;
 		[obj release];
 		request->took = true;
-		if (next_bar.initial) note_once(ControlInitialTaken, "Control initial header consumed");
+		if (next_bar.renewed) note_once(ControlRenewedTaken, "Control renewed header consumed");
+		else if (next_bar.initial) note_once(ControlInitialTaken, "Control initial header consumed");
 		note_once(ControlBarTaken, "Control fresh header consumed");
 	} else {
 		bar = init(obj, cmd, frame, screen);
@@ -132,7 +136,10 @@ prepare_bar(unsigned generation)
 	next_bar.prepared = CACurrentMediaTime();
 	if (profile_grids) grid_sample("fresh", "control", start, next_bar.mode, 0, 1);
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (next_bar.initial ? 24 : 3) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		if (generation == next_bar.generation) forget_bar();
+		if (generation != next_bar.generation) return;
+		bool expired = renew_header && next_bar.initial && !next_bar.renewed && !header_opened;
+		forget_bar();
+		if (expired && next_bar.generation == generation + 1) expired_header = next_bar.generation;
 	});
 }
 
@@ -141,11 +148,11 @@ prepare_bar(unsigned generation)
  * owns its real pocket. No activation or visibility transitions. The init
  * hook rechecks all dimensions, traits, owners, mode and orientation. */
 static void
-prepare_initial_header(unsigned generation, unsigned visibility)
+prepare_initial_header(unsigned generation, unsigned visibility, unsigned expected)
 {
 	if (!ready || !launch_attempted || header_opened || generation != home_generation ||
 	    visibility != visibility_generation || !original[ControlBarInit] || !original[ProfilePocket] ||
-	    !original[HomeVisibility] || next_bar.generation || next_bar.fresh || opening_bar ||
+	    !original[HomeVisibility] || next_bar.generation != expected || next_bar.fresh || opening_bar ||
 	    loaded_panels.count != 1 || home_managers.count != 1) return;
 	id<DodgeHomeManager> manager = [home_managers anyObject];
 	if (![manager isRootFolderContentVisible] || [manager isEditing] || [manager isRootFolderScrolling] ||
@@ -167,6 +174,8 @@ prepare_initial_header(unsigned generation, unsigned visibility)
 	    n != sizeof(pages) || pages == UINT32_MAX || pages < 65536 ||
 	    [NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious) return;
 	Class<DodgeBar> cls = objc_lookUpClass("CCUIStatusBar");
+	if (header_opened || generation != home_generation || visibility != visibility_generation ||
+	    next_bar.generation != expected || next_bar.fresh || opening_bar) return;
 	if (!next_bar.owners) next_bar.owners = [[NSHashTable weakObjectsHashTable] retain];
 	[next_bar.owners addObject:pocket];
 	[next_bar.owners addObject:pocket.window];
@@ -177,6 +186,7 @@ prepare_initial_header(unsigned generation, unsigned visibility)
 	next_bar.style = [cls statusBarClass];
 	next_bar.traits = [pocket.traitCollection copy];
 	next_bar.initial = true;
+	next_bar.renewed = expected != 0;
 	prepare_bar(++next_bar.generation);
 	if (!next_bar.fresh && next_bar.initial) forget_bar();
 }
@@ -188,12 +198,44 @@ schedule_initial_header(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		[[NSRunLoop mainRunLoop] performInModes:@[NSDefaultRunLoopMode] block:^{
 			@autoreleasepool {
-				prepare_initial_header(generation, visibility);
+				prepare_initial_header(generation, visibility, 0);
 				note_once(ControlInitial, next_bar.initial && next_bar.fresh ?
 				    "Control initial header prepared" : "Control initial header skipped");
 			}
 		}];
 	});
+}
+
+/* R219: the first header expired during desktop motion, long before the
+ * first Control pull. Only a settled Home restoration can spend this one
+ * opportunity. Never retain a view across expiry or extend the 24 s TTL. */
+static void
+renew_expired_header(void)
+{
+	unsigned expected = expired_header;
+	if (!expected || expected != next_bar.generation || header_opened || !renew_header) return;
+	expired_header = 0;
+	unsigned generation = home_generation, visibility = visibility_generation;
+	[[NSRunLoop mainRunLoop] performInModes:@[NSDefaultRunLoopMode] block:^{
+		@autoreleasepool {
+			if (generation != home_generation || visibility != visibility_generation ||
+			    expected != next_bar.generation || header_opened || home_managers.count != 1 || !ready) return;
+			id<DodgeHomeManager> manager = [home_managers anyObject];
+			id<DodgeRootController> controller = [manager rootFolderController];
+			if (![controller isKindOfClass:objc_lookUpClass("SBRootFolderController")] ||
+			    ![controller isViewLoaded]) return;
+			id<DodgeHomePages> pages = [controller rootFolderView];
+			if (![pages isKindOfClass:objc_lookUpClass("SBRootFolderView")] || !home_pair_active(pages) ||
+			    [pages contentVisibility] || [pages isScrolling] || [pages currentPageIndex] != [pages firstIconPageIndex])
+				return;
+			UIWindow *window = [(UIView *)pages window];
+			if (!window || window.hidden || !window.windowScene ||
+			    window.windowScene.activationState != UISceneActivationStateForegroundActive) return;
+			prepare_initial_header(generation, visibility, expected);
+			note_once(ControlRenewed, next_bar.renewed && next_bar.fresh ?
+			    "Control renewed header prepared" : "Control renewed header skipped");
+		}
+	}];
 }
 
 static void

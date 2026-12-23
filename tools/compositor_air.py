@@ -140,8 +140,8 @@ def pipeline_modules(seed):
     return {k: v for k, v in modules.items() if len(names[k]) == 1}
 
 
-def build_index(seed: bytes, logs: list[Path]) -> bytes:
-    """Only native successes during interaction. Log text never supplies executable bytes."""
+def _training(logs, modules):
+    """Validate one native boot in isolation; never join serials or timestamps across boots."""
     if not 1 <= len(logs) <= 64:
         raise ValueError("use 1 to 64 logs from one compositor training run")
     lines, downs = [], []
@@ -153,15 +153,18 @@ def build_index(seed: bytes, logs: list[Path]) -> bytes:
                 if not raw.endswith(b"\n") or len(raw) > 512:
                     continue
                 line = raw.decode("ascii", "replace").rstrip("\r\n")
+                if "dodge: compositor AIR hits " in line or "dodge: compositor AIR ready " in line:
+                    raise ValueError("compositor training contains indexed replay")
                 if m := DOWN.fullmatch(line):
                     downs.append(int(m[1]))
                 elif "backboardd" in line and "dodge:" in line and any(
                         rx.fullmatch(line) for rx in (KEY, TIME, RECORD, GAP)):
+                    if (m := TIME.fullmatch(line)) and int(m[2].split()[-1]):
+                        raise ValueError("compositor training contains indexed replay")
                     lines.append(line)
     if not downs:
         raise ValueError("compositor training requires a confirmed gesture timestamp")
     first = min(downs) * 24
-    modules = pipeline_modules(seed)
     matched, elapsed = {}, {}
     for costs in observations(lines).values():
         if costs.hits:
@@ -180,6 +183,25 @@ def build_index(seed: bytes, logs: list[Path]) -> bytes:
             break
     if not selected:
         raise ValueError("no complete, matching compositor AIR requests")
+    epoch, = {int(m[2].split()[1]) for line in lines if (m := TIME.fullmatch(line))}
+    return epoch, matched, selected
+
+
+def build_index(seed: bytes, logs: list[Path], *, paired_logs: list[Path] | None = None) -> bytes:
+    """Use native successes only. Both boots must resolve against the same verified pipeline bytes."""
+    modules = pipeline_modules(seed)
+    epoch, matched, selected = _training(logs, modules)
+    if paired_logs is not None:
+        other_epoch, other_matched, extra = _training(paired_logs, modules)
+        if epoch == other_epoch or not selected.keys() & extra.keys():
+            raise ValueError("expected separate compositor boots with shared native mappings")
+        for key, identity in other_matched.items():
+            _unique(matched, key, identity)
+        for key, row in extra.items():
+            _unique(selected, key, row)
+        # Never evict a primary entry to accommodate additional observations.
+        if len(selected) > MAX_ENTRIES or sum(matched[k][1] for k in selected) > MAX_BYTES:
+            raise ValueError("combined compositor index exceeds the native budget")
     rows = b"".join(selected[k] for k in sorted(selected))
     return struct.pack("<8sII32s32s", b"DGFRONT1", len(seed), len(selected),
                        hashlib.sha256(seed).digest(), hashlib.sha256(rows).digest()) + rows

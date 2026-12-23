@@ -1676,6 +1676,8 @@ def build_helper_vtree(
     ir3_paired_seed: Path | None = None,
     compositor_air_logs: list[Path] | None = None,
     warm_air_dir: Path | None = None,
+    compositor_paired_logs: list[Path] | None = None,
+    renew_control_header: bool = False,
 ) -> VNode:
     os_vol = volumes["os"]
     sys_vol = volumes["systemos"]
@@ -1756,6 +1758,8 @@ def build_helper_vtree(
         raise ValueError("UI pipeline collection requires a finite --gesture-test helper")
     if ir3_paired_seed and not ir3_seed:
         raise ValueError("paired IR3 training requires a first --ir3-seed")
+    if compositor_paired_logs is not None and not compositor_air_logs:
+        raise ValueError("paired compositor training requires primary compositor logs")
     if compositor_air_logs:
         if not gesture_test or not ir3_seed or offscreen_reference or camera_phy_module:
             raise ValueError("compositor replay requires a dedicated gesture helper and a warm IR3 seed")
@@ -1813,6 +1817,8 @@ def build_helper_vtree(
     # as a directory entry only when both Metal entry points implement it.
     if gesture_test and all(b"dodge: per-commit draw slots enabled" in data for data in clients):
         v_put_bytes(root, "share/dodge-draw-slots-v1", b"1\n", mode=0o444)
+    if renew_control_header and not (gesture_test and with_audio and include_on_demand_jobs):
+        raise ValueError("control header renewal requires a display and a gesture helper")
     if gesture_test and with_audio:
         display = v_lookup(root, f"lib/{DISPLAY_COMPAT_LIB}").source.read_all()
         if all(s in display for s in (b"dodge_perf=15\0", b"Switcher Home cache requested", b"dodge: backdrop v1 ")):
@@ -1824,6 +1830,13 @@ def build_helper_vtree(
             if (all(f"dodge_sb={i}\0".encode() in display for i in range(4, 8)) and
                     b"Control initial header prepared\0" in display and b"Control initial header consumed\0" in display):
                 v_put_bytes(root, "share/dodge-control-header-v1", b"1\n", mode=0o444)
+        if renew_control_header:
+            if (v_lookup(root, "share/dodge-control-header-v1") is None or
+                    not all(tag in display for tag in (b"/annibale/share/dodge-header-renew-v1\0",
+                                                       b"Control renewed header prepared\0",
+                                                       b"Control renewed header consumed\0"))):
+                raise ValueError("display library lacks expiry-triggered header renewal")
+            v_put_bytes(root, "share/dodge-header-renew-v1", b"1\n", mode=0o444)
     if gesture_test:
         if b"dodge: AIR poster five v1" in air:
             v_put_bytes(root, "share/dodge-poster-five-v1", b"1\n", mode=0o444)
@@ -1891,7 +1904,8 @@ def build_helper_vtree(
                 v_put_bytes(root, source, data, mode=0o600)
             print(f"[helper] seed {len(variants)} native SpringBoard AIR functions", flush=True)
         if compositor_air_logs:
-            index = compositor_air.build_index(seeds["backboardd"][0], compositor_air_logs)
+            index = compositor_air.build_index(seeds["backboardd"][0], compositor_air_logs,
+                                               paired_logs=compositor_paired_logs)
             v_put_bytes(root, "share/dodge-compositor-air-v1", index, mode=0o444)
             v_put_bytes(root, "share/dodge-front-index-v1", b"1\n", mode=0o444)
             if all(b"/annibale/share/dodge-front-auto-v1\0" in client and b"dodge_air=0\0" in client
@@ -2248,6 +2262,8 @@ def main() -> int:
                           help="Match specialized AIR in the UI seed to a private training log (repeat for rolling logs)")
     ap.add_argument("--compositor-air-log", type=Path, action="append", dest="compositor_air_logs",
                     help="Index backboardd functions observed in a single motion-profile boot (repeat for rolling logs)")
+    ap.add_argument("--compositor-paired-log", type=Path, action="append", dest="compositor_paired_logs",
+                    help="Add native lookups from a second independently verified, unindexed boot using the same UI seed")
     ap.add_argument("--collect-ui-pipelines", action="store_true",
                     help="Export four UI pipeline caches together in a diagnostic gesture boot")
     ir3 = ap.add_mutually_exclusive_group()
@@ -2259,6 +2275,8 @@ def main() -> int:
     ap.add_argument("--warm-air-dir", type=Path,
                     help="Use the checked #134 AIR runtime with #138/#140 Metal and the original R142 cache")
     ap.add_argument("--gesture-test", action="store_true", help="Include a finite page and volume test for a RAM boot")
+    ap.add_argument("--renew-control-header", action="store_true",
+                    help="Allow one fresh Control header after initial expiry and settled Home restoration (dodge_sb=7)")
     ap.add_argument("--offscreen-reference", type=Path,
                     help="Stage the standalone dodge-offscreen E0/E1 executable in a diagnostic gesture helper")
     ap.add_argument("--offscreen-pair", action="store_true",
@@ -2292,10 +2310,14 @@ def main() -> int:
         ap.error("--offscreen-reference requires --gesture-test outside cache collection")
     if args.collect_ui_pipelines and not args.gesture_test:
         ap.error("--collect-ui-pipelines requires --gesture-test")
+    if args.renew_control_header and (not args.gesture_test or args.target == "system" or args.core_jobs_only):
+        ap.error("--renew-control-header requires a gesture helper with on-demand jobs")
     if (args.collect_ir3 or args.ir3_seed) and (not args.pipeline_cache or args.target == "system"):
         ap.error("IR3 cache options require a helper and a four-client --pipeline-cache")
     if args.ir3_paired_seed and not args.ir3_seed:
         ap.error("--ir3-paired-seed requires --ir3-seed")
+    if args.compositor_paired_logs and not args.compositor_air_logs:
+        ap.error("--compositor-paired-log requires --compositor-air-log")
     if args.warm_air_dir and (not args.ir3_seed or not args.gesture_test or
                              args.ir3_paired_seed or args.offscreen_reference):
         ap.error("--warm-air-dir needs --gesture-test and one matching --ir3-seed")
@@ -2346,6 +2368,8 @@ def main() -> int:
                 collect_ui_pipelines=args.collect_ui_pipelines,
                 record_air_variants=args.record_air_variants, air_variant_logs=args.air_variant_logs,
                 compositor_air_logs=args.compositor_air_logs,
+                compositor_paired_logs=args.compositor_paired_logs,
+                renew_control_header=args.renew_control_header,
                 warm_air_dir=args.warm_air_dir,
                 collect_ir3=args.collect_ir3, ir3_seed=args.ir3_seed, ir3_paired_seed=args.ir3_paired_seed,
                 offscreen_reference=args.offscreen_reference, icon_expiry=args.icon_expiry, offscreen_pair=args.offscreen_pair,

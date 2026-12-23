@@ -698,6 +698,7 @@ control_cells(id<DodgeTodayList> list, SEL cmd, NSInteger mode, NSIndexSet *visi
 /* R66 first registered the second grid during the drag. Set up the same
  * explicit partition at idle, only on an already loaded, settled pair. */
 static bool can_prime_pair;
+static void renew_expired_header(void);
 
 static void
 prime_home_pair(id<DodgeRootController> controller, bool returning)
@@ -719,8 +720,10 @@ prime_home_pair(id<DodgeRootController> controller, bool returning)
 		snprintf(line, sizeof(line), "Home primed adjacent page %lu views",
 		    (unsigned long)[next numberOfDisplayedIconViews]);
 		note_once(HomeGridPrimed, line);
-		if (returning && [next numberOfDisplayedIconViews])
+		if (returning && [next numberOfDisplayedIconViews]) {
 			note_once(HomeReprimed, "Home restored adjacent grid after occlusion");
+			if (renew_header) renew_expired_header();
+		}
 	}
 }
 

@@ -2,12 +2,25 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from gesture_timing import Touch
+from gesture_timing import Touch, first_new_swap
 from replay_interactions import INTERACTIONS, action_name, classify, fetch_totals, phases
 from trial_evidence import Evidence, checked, check_power, gauges
 
 
 class Replay(TestCase):
+    def test_in_flight_completion_does_not_establish_post_input_submission(self):
+        span = Touch(100, 400, (110, 250, 270))
+        early = "dodge: stages 1 10 65 68 80 85 110 20"
+        fresh = "dodge: stages 2 110 205 210 212 218 250 45"
+        later = "dodge: stages 3 250 251 255 259 262 270 50"
+        result = first_new_swap([early, fresh, later], span)
+        self.assertTrue(result["first_in_flight"])
+        self.assertEqual((result["first_new_submit_us"], result["first_new_completion_us"]), (105, 150))
+        self.assertIsNone(first_new_swap([early, later], span)["first_new_completion_us"])
+        self.assertIsNone(first_new_swap([fresh, later], span)["first_in_flight"])
+        with self.assertRaises(ValueError):
+            first_new_swap([early, fresh.replace("2 110", "2 111")], span)
+
     def test_slow_release_is_not_drag(self):
         r = phases(Touch(100, 300, (101, 110, 138, 220, 245)), (340, 491), 200)
         self.assertEqual((r["move_max_us"], r["hold_max_us"], r["release_max_us"]), (28, 25, 151))
