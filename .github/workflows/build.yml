@@ -5,7 +5,8 @@ on:
   push:
     branches: [main]
     paths: ['tools/patch_dodge_access.py', 'userland/dodge_access.h', 'userland/dodge_air_access.inc',
-            'tools/test_dodge_access.c', 'tools/test_dodge_air_access.c']
+            'tools/test_dodge_access.c', 'tools/test_dodge_air_access.c',
+            'tools/pipeline_seed.py', 'tools/test_compositor_air.py']
   workflow_dispatch:
     inputs:
       image:
@@ -1042,6 +1043,14 @@ jobs:
             df -h "$GITHUB_WORKSPACE"
           } > "$GITHUB_WORKSPACE/dist-logs/userland-graphics.log" 2>&1
 
+      - name: Replay frame timing and endurance cases
+        working-directory: repo/tools
+        run: |
+          set -o pipefail
+          python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile \
+            test_driver_profile test_poster_profile test_pm4_pair test_haptic_profile test_ir3_cache \
+            test_replay_interactions test_compositor_air 2>&1 | tee "$GITHUB_WORKSPACE/dist-logs/replay.log"
+
       - name: Hash and archive binaries
         run: |
           cp dist-logs/toolchain.txt dist-out/
@@ -1059,10 +1068,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-
-      - name: Replay frame timing and endurance cases
-        working-directory: repo/tools
-        run: python3 -B -m unittest test_gesture_timing test_frame_profile test_endurance_capture test_motion_profile test_driver_profile test_poster_profile test_pm4_pair test_haptic_profile test_ir3_cache test_replay_interactions test_compositor_air
 
       - name: Check A830 pixel oracles and cross-build the standalone Metal reference
         if: matrix.part == 'kernel'

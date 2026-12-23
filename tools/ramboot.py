@@ -787,10 +787,10 @@ def collect_pipelines(loader: RamLoader, folder: Path) -> None:
     """After an orderly return the staged log must be saved before replacing it."""
     if __package__:
         from . import ir3_cache
-        from .build_images import pipeline_seeds
+        from .pipeline_seed import pipeline_seeds
     else:
         import ir3_cache
-        from build_images import pipeline_seeds
+        from pipeline_seed import pipeline_seeds
     if loader.getvar("product") != "xnuloader" or not loader.getvar("result").startswith("returned "):
         raise RuntimeError("pipeline export requires a returned RAM boot")
     log = folder / "final.log"

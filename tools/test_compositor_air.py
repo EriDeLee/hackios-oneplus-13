@@ -4,7 +4,7 @@ import struct
 import tempfile
 import unittest
 
-from build_images import pipeline_count
+from pipeline_seed import pipeline_count
 from compositor_air import build_index, observations
 from motion_profile import compositor_gaps
 
